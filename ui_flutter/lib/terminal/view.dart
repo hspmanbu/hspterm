@@ -797,9 +797,10 @@ class TerminalViewState extends State<TerminalView>
       _run(c.clickTmuxCursor(frame, cell, mouseForwarded: mouseForwarded));
       return;
     }
-    if (frame.mouseReporting ||
-        (!frame.cursorVisible &&
-            (frame.alternateScreen || cell.y != frame.cursorRow))) {
+    // Alternate-screen TUIs, hidden carets and mouse-reporting programs get
+    // no synthetic keys; a visible caret on the primary screen can still be
+    // a line editor's input line, which moveCaret verifies before sending.
+    if (frame.mouseReporting || frame.alternateScreen || !frame.cursorVisible) {
       return;
     }
     _run(c.moveCaret(frame, cell));

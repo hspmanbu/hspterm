@@ -44,6 +44,8 @@ rust.RenderFrame frame(
   bool mouse = false,
   bool alternate = false,
   List<rust.RenderCell>? row1,
+  List<rust.RenderCell>? row2,
+  bool cursorVisible = true,
   int revision = 1,
 }) {
   final blank = List.generate(row0.length, (_) => cell(' '));
@@ -55,15 +57,16 @@ rust.RenderFrame frame(
     searchRevision: null,
     searchSpans: [],
     columns: row0.length,
-    rows: 2,
+    rows: row2 == null ? 2 : 3,
     full: true,
     changedRows: [
       rust.RenderRow(index: 0, cells: row0),
       rust.RenderRow(index: 1, cells: row1 ?? blank),
+      if (row2 != null) rust.RenderRow(index: 2, cells: row2),
     ],
     cursorColumn: cursorColumn,
     cursorRow: cursorRow,
-    cursorVisible: true,
+    cursorVisible: cursorVisible,
     cursorShape: 0,
     cursorBlink: false,
     cursorColor: 0xffffffff,
@@ -159,8 +162,89 @@ void main() {
     },
   );
 
+  test('input-line gate distinguishes prompt shapes from painted output', () {
+    final prompt = [
+      [cell(r'$'), cell(' '), cell('h'), cell('i'), cell(' '), cell(' ')],
+      [cell(' '), cell(' '), cell(' '), cell(' '), cell(' '), cell(' ')],
+    ];
+    const caret = Point(4, 0);
+    // A prompt awaiting input at the bottom of the screen qualifies.
+    expect(
+      caretClickTargetsInputLine(prompt, caret, const Point(2, 0)),
+      isTrue,
+    );
+    // A caret sitting mid-text needs the shell proof, not just the shape.
+    final midline = [
+      [cell('a'), cell('b'), cell('c'), cell('d'), cell(' '), cell(' ')],
+      [cell(' '), cell(' '), cell(' '), cell(' '), cell(' '), cell(' ')],
+    ];
+    expect(
+      caretClickTargetsInputLine(midline, const Point(1, 0), const Point(3, 0)),
+      isFalse,
+    );
+    expect(
+      caretClickTargetsInputLine(
+        midline,
+        const Point(1, 0),
+        const Point(3, 0),
+        shellProof: true,
+      ),
+      isTrue,
+    );
+    // Output painted below the caret row marks a full-screen application;
+    // terminal chrome (tmux status line) below it does not.
+    final painted = [
+      [cell('m'), cell('e'), cell('n'), cell('u'), cell(' '), cell(' ')],
+      [cell('n'), cell('a'), cell('m'), cell('e'), cell(' '), cell(' ')],
+      [cell('f'), cell('o'), cell('o'), cell('t'), cell(' '), cell(' ')],
+    ];
+    expect(
+      caretClickTargetsInputLine(painted, const Point(5, 1), const Point(2, 1)),
+      isFalse,
+    );
+    expect(
+      caretClickTargetsInputLine(
+        painted,
+        const Point(5, 1),
+        const Point(2, 1),
+        chromeBelow: true,
+      ),
+      isTrue,
+    );
+    // Cross-row clicks need the verified multiline edit region.
+    final wrap = [
+      [cell('1'), cell('2'), cell('3'), cell('4', flags: 16)],
+      [cell('5'), cell(' ')],
+    ];
+    expect(
+      caretClickTargetsInputLine(wrap, const Point(1, 1), const Point(2, 0)),
+      isFalse,
+    );
+  });
+
+  test('a same-row click in the blank tail clamps to the used input', () {
+    final rows = [
+      [
+        cell(r'$'),
+        cell(' '),
+        cell('h'),
+        cell('i'),
+        cell(' '),
+        cell(' '),
+        cell(' '),
+        cell(' '),
+      ],
+      List.generate(8, (_) => cell(' ')),
+    ];
+    // Click far right of the typed input: nothing to walk over, so the
+    // echo stream cannot fill with ^[[C pairs.
+    expect(caretDistance(rows, const Point(4, 0), const Point(7, 0)), 0);
+    // A click past the used text still bounds the walk to that text.
+    expect(caretDistance(rows, const Point(2, 0), const Point(7, 0)), 2);
+  });
+
   for (final tmux in [false, true]) {
-    testWidgets('default click crosses a soft wrap with tmux=$tmux', (
+    testWidgets('unproved cross-row click sends nothing with tmux=$tmux', (
       tester,
     ) async {
       final backend = PointerBackend();
@@ -213,17 +297,145 @@ void main() {
       await click.up();
       await tester.pump();
       if (tmux) {
-        final click = backend.clicks.single.$4;
-        expect((click.row, click.column, click.steps), (0, 2, 6));
+        // The probe still runs; the movement carries no steps, so the
+        // guarded remote script cannot inject keys into a non-shell pane.
+        final movement = backend.clicks.single.$4;
+        expect((movement.row, movement.column, movement.steps), (0, 2, 0));
         expect(backend.keys, isEmpty);
         expect(backend.mouseActions, isEmpty);
       } else {
-        expect(backend.keys.map((key) => key.key), List.filled(6, 'ArrowLeft'));
+        expect(backend.keys, isEmpty);
       }
       await tester.pumpWidget(const SizedBox());
       c.dispose();
     });
   }
+
+  testWidgets('clicks above the prompt or in its blank tail send no keys', (
+    tester,
+  ) async {
+    final backend = FakeBackend();
+    final controller = TerminalController(backend);
+    await controller.start();
+    controller.phase = 'Connected';
+    controller.generation = 1;
+    final key = GlobalKey<TerminalViewState>();
+    // The shape a non-raw CLI leaves behind: output rows above, a prompt
+    // row at the bottom with the caret after the typed input.
+    controller.applyFrame(
+      frame(
+        [
+          for (final value in 'output1'.split('')) cell(value),
+          ...List.generate(3, (_) => cell(' ')),
+        ],
+        row1: [
+          for (final value in 'output2'.split('')) cell(value),
+          ...List.generate(3, (_) => cell(' ')),
+        ],
+        row2: [
+          cell(r'$'),
+          cell(' '),
+          cell('h'),
+          cell('i'),
+          ...List.generate(6, (_) => cell(' ')),
+        ],
+        cursorRow: 2,
+        cursorColumn: 4,
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TerminalView(key: key, controller: controller),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final origin = tester.getTopLeft(find.byType(TerminalView));
+    final cellSize = key.currentState!.cellSize;
+    Offset at(int column, int row) =>
+        origin +
+        Offset((column + .5) * cellSize.width, (row + .5) * cellSize.height);
+    Future<void> click(Offset position) async {
+      final gesture = await tester.startGesture(
+        position,
+        kind: ui.PointerDeviceKind.mouse,
+        buttons: kPrimaryMouseButton,
+      );
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+    }
+
+    // Clicking an output row above the prompt: not the input line.
+    await click(at(5, 0));
+    // Clicking the blank tail right of the typed input: nothing to walk.
+    await click(at(8, 2));
+    expect(backend.keys, isEmpty);
+    // Clicking inside the typed input still moves the line editor's caret.
+    await click(at(2, 2));
+    expect(backend.keys.map((input) => input.key), List.filled(2, 'ArrowLeft'));
+
+    await tester.pumpWidget(const SizedBox());
+    controller.dispose();
+  });
+
+  testWidgets('a full-screen primary-screen painter gets no caret keys', (
+    tester,
+  ) async {
+    final backend = FakeBackend();
+    final c = TerminalController(backend);
+    await c.start();
+    c.phase = 'Connected';
+    c.generation = 1;
+    final key = GlobalKey<TerminalViewState>();
+    // A TUI painting the whole primary screen: content below and around
+    // the caret, indistinguishable from a line editor only by cursor
+    // visibility — which is not enough.
+    c.applyFrame(
+      frame(
+        [
+          for (final value in 'menu01'.split('')) cell(value),
+          cell(' '),
+          cell(' '),
+        ],
+        row1: [
+          for (final value in 'name:'.split('')) cell(value),
+          cell(' '),
+          cell(' '),
+          cell(' '),
+        ],
+        row2: [
+          for (final value in 'footer'.split('')) cell(value),
+          cell(' '),
+          cell(' '),
+        ],
+        cursorRow: 1,
+        cursorColumn: 5,
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TerminalView(key: key, controller: c),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final origin = tester.getTopLeft(find.byType(TerminalView));
+    final cellSize = key.currentState!.cellSize;
+    final gesture = await tester.startGesture(
+      origin + Offset(2.5 * cellSize.width, 1.5 * cellSize.height),
+      kind: ui.PointerDeviceKind.mouse,
+      buttons: kPrimaryMouseButton,
+    );
+    await tester.pump();
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(backend.keys, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+    c.dispose();
+  });
 
   testWidgets(
     'fresh multiline paste confirms cross-line clicks until another edit',
@@ -266,7 +478,9 @@ void main() {
           c.generation = 1;
           c.tmuxReadonly = false;
           c.tmuxLocalSelection = localSelection;
-          c.reportTmuxShell('%3', false);
+          // The pane runs a shell at its prompt, so a same-row click is
+          // caret movement for its line editor.
+          c.reportTmuxShell('%3', true);
           c.applyFrame(
             frame(
               [...promptRow(), cell(' '), cell(' ')],
@@ -312,38 +526,83 @@ void main() {
       );
     }
   }
-  testWidgets(
-    'non-mouse alternate-screen TUI gets same-row keyboard fallback',
-    (tester) async {
-      final backend = FakeBackend();
+  testWidgets('non-mouse alternate-screen TUI click stays inert', (
+    tester,
+  ) async {
+    final backend = FakeBackend();
+    final c = TerminalController(backend);
+    await c.start();
+    c.phase = 'Connected';
+    c.generation = 1;
+    c.applyFrame(frame(promptRow(), cursorColumn: 2, alternate: true));
+    final key = GlobalKey<TerminalViewState>();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TerminalView(key: key, controller: c),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final size = key.currentState!.cellSize;
+    final origin = tester.getTopLeft(find.byType(TerminalView));
+    final gesture = await tester.startGesture(
+      origin + Offset(4.5 * size.width, .5 * size.height),
+      kind: ui.PointerDeviceKind.mouse,
+      buttons: kPrimaryMouseButton,
+    );
+    await tester.pump();
+    await gesture.up();
+    await tester.pumpAndSettle();
+    // Fullscreen applications own their own input; a synthesized arrow
+    // stream would only feed literal echo noise or a TUI's key bindings.
+    expect(backend.keys, isEmpty);
+    expect(backend.mouseActions, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+    c.dispose();
+  });
+  test(
+    'tmux caret steps need the pane shell proof for a mid-line caret',
+    () async {
+      final backend = PointerBackend()..route = 'handled';
       final c = TerminalController(backend);
       await c.start();
-      c.phase = 'Connected';
-      c.generation = 1;
-      c.applyFrame(frame(promptRow(), cursorColumn: 2, alternate: true));
-      final key = GlobalKey<TerminalViewState>();
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: TerminalView(key: key, controller: c),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      final size = key.currentState!.cellSize;
-      final origin = tester.getTopLeft(find.byType(TerminalView));
-      final gesture = await tester.startGesture(
-        origin + Offset(4.5 * size.width, .5 * size.height),
-        kind: ui.PointerDeviceKind.mouse,
-        buttons: kPrimaryMouseButton,
-      );
-      await tester.pump();
-      await gesture.up();
-      await tester.pumpAndSettle();
-      expect(backend.keys.map((v) => v.key), ['ArrowRight']);
-      expect(backend.mouseActions, isEmpty);
-      await tester.pumpWidget(const SizedBox());
-      c.dispose();
+      try {
+        c.phase = 'Connected';
+        c.generation = 1;
+        c.tmuxReadonly = false;
+        final original = frame([
+          cell('a'),
+          cell('b'),
+          cell('c'),
+          cell('d'),
+          cell(' '),
+          cell(' '),
+        ], cursorColumn: 1);
+        c.applyFrame(original);
+        // The pane runs a non-shell program (a plain CLI): the caret sits
+        // mid-text with no proof, so the click cannot become key presses.
+        c.reportTmuxShell('%3', false);
+        await c.clickTmuxCursor(
+          original,
+          const Point(3, 0),
+          mouseForwarded: false,
+        );
+        expect(backend.clicks.single.$4.steps, 0);
+        expect(backend.keys, isEmpty);
+        expect(backend.mouseActions, isEmpty);
+        // The pane reporting its foreground shell authorizes the move.
+        c.reportTmuxShell('%3', true);
+        await c.clickTmuxCursor(
+          original,
+          const Point(3, 0),
+          mouseForwarded: false,
+        );
+        expect(backend.clicks[1].$4.steps, 2);
+        expect(backend.keys, isEmpty);
+      } finally {
+        c.dispose();
+      }
     },
   );
   test(
@@ -415,6 +674,9 @@ void main() {
     await controller.start();
     controller.phase = 'Connected';
     controller.generation = 1;
+    // The caret sits mid-line (text after it), which only a proven line
+    // editor may reposition by click.
+    controller.shellInputReady = true;
     final key = GlobalKey<TerminalViewState>();
     controller.applyFrame(frame(promptRow(), cursorColumn: 2));
     await tester.pumpWidget(
@@ -463,6 +725,9 @@ void main() {
     await controller.start();
     controller.phase = 'Connected';
     controller.generation = 1;
+    // Caret at the row start with text after it: proven line editor, or
+    // the gate would read the row as painted output.
+    controller.shellInputReady = true;
     final key = GlobalKey<TerminalViewState>();
     controller.applyFrame(frame(promptRow(), cursorColumn: 0));
     await tester.pumpWidget(

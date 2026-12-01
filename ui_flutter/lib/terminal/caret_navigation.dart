@@ -20,6 +20,54 @@ int _snap(List<RenderCell> row, int x) {
 int _compare(Point<int> a, Point<int> b) =>
     a.y == b.y ? a.x.compareTo(b.x) : a.y.compareTo(b.y);
 
+bool _rowBlank(List<RenderCell> row) {
+  for (final cell in row) {
+    if (cell.text.trim().isNotEmpty) return false;
+  }
+  return true;
+}
+
+/// Whether a plain click at [click] targets the line editor's current input
+/// line, so synthesized caret keys are meaningful for it. The screen alone
+/// cannot tell a shell prompt from a program that merely printed one, so
+/// every unproved case fails closed: no keys are sent, and programs that
+/// never entered raw mode cannot echo them as literal `^[[C` noise.
+///
+/// An unproved click qualifies only when the visible caret shares its row
+/// (readline edits one line), nothing is painted below that row (the input
+/// line is the bottom-most content, not a full-screen application), and the
+/// caret ends the row's text (a line awaiting input; a caret sitting
+/// mid-text needs proof that the foreground program is the line editor).
+/// A [ConfirmedCaretEdit] region proves the clicked span is echoed input and
+/// allows crossing its rows. [shellProof] is the plain-shell integration
+/// proof, or a tmux pane whose foreground command is a shell; [chromeBelow]
+/// lets terminal chrome (tmux's status line) sit under the input row.
+bool caretClickTargetsInputLine(
+  List<List<RenderCell>> rows,
+  Point<int> cursor,
+  Point<int> click, {
+  ConfirmedCaretEdit? edit,
+  bool shellProof = false,
+  bool chromeBelow = false,
+}) {
+  if (!_validRow(rows, cursor.y) || !_validRow(rows, click.y)) return false;
+  final verified =
+      edit != null && edit.contains(rows, cursor) && edit.contains(rows, click);
+  if (verified) return true;
+  if (click.y != cursor.y) return false;
+  if (!chromeBelow) {
+    for (var y = cursor.y + 1; y < rows.length; y++) {
+      if (!_rowBlank(rows[y])) return false;
+    }
+  }
+  if (shellProof) return true;
+  final row = rows[cursor.y];
+  for (var x = cursor.x; x < row.length; x++) {
+    if (row[x].text.trim().isNotEmpty) return false;
+  }
+  return true;
+}
+
 /// Signed number of horizontal key presses. A soft wrap contributes no key.
 /// A hard break contributes one only inside a verified multiline edit.
 int caretDistance(
@@ -51,9 +99,11 @@ int caretDistance(
     final row = rows[y];
     final start = y == first.y ? first.x : 0;
     var end = y == last.y ? last.x : row.length;
-    if (!verified && y == last.y && y != first.y && !_wraps(row)) {
+    if (!verified && y == last.y && !_wraps(row)) {
       // A click in the unused tail of the final visual row can land at end
-      // of input, but must not send extra keys (which can accept suggestions).
+      // of input, but must not send extra keys (which can accept
+      // suggestions). The same bound applies to a same-row click: the blank
+      // tail of the input line is not a walk target.
       var used = row.length;
       while (used > start &&
           row[used - 1].flags & _nonCharacter == 0 &&

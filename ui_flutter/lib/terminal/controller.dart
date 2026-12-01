@@ -846,6 +846,23 @@ class TerminalController extends ChangeNotifier {
     edit: _caretEdit,
   );
 
+  /// The pane's foreground command was a shell in the latest tmux snapshot;
+  /// bounded freshness keeps a stale report from authorizing caret keys.
+  bool get _tmuxShellProof =>
+      _tmuxShell &&
+      _tmuxShellAt != null &&
+      DateTime.now().difference(_tmuxShellAt!) < const Duration(seconds: 4);
+
+  /// Whether a plain-shell click may become caret keys for this frame.
+  bool _caretClickEditsInput(rust.RenderFrame frame, Point<int> cell) =>
+      caretClickTargetsInputLine(
+        rows,
+        Point(frame.cursorColumn, frame.cursorRow),
+        cell,
+        edit: _caretEdit,
+        shellProof: shellInputReady,
+      );
+
   bool _currentCaretFrame(rust.RenderFrame frame) {
     final current = metadata;
     return visible &&
@@ -866,7 +883,16 @@ class TerminalController extends ChangeNotifier {
       _ordered((id) async {
         if (!_currentCaretFrame(frame) ||
             tmuxReadonly != null ||
-            frame.mouseReporting) {
+            frame.mouseReporting ||
+            frame.alternateScreen ||
+            !frame.cursorVisible) {
+          return;
+        }
+        // Only a click on the current input line may become caret keys: a
+        // program that never entered raw mode would echo them literally as
+        // `^[[C` text. Alternate-screen TUIs, full-screen painters and
+        // cross-row output walks all fail closed here.
+        if (!_caretClickEditsInput(frame, cell)) {
           return;
         }
         final steps = _caretSteps(frame, cell);
@@ -1068,9 +1094,23 @@ class TerminalController extends ChangeNotifier {
         row: cell.y,
         cursorColumn: frame.cursorColumn,
         cursorRow: frame.cursorRow,
-        steps: !frame.cursorVisible && cell.y != frame.cursorRow
-            ? 0
-            : _caretSteps(frame, cell).abs(),
+        // Same input-line proof as the plain-shell path: the inner
+        // application must look like a line editor awaiting input, else the
+        // pane's program would echo the keys literally. The status line
+        // under the pane is chrome, not program output. Inner mouse
+        // applications route 'mouse' before steps are consulted.
+        steps:
+            frame.cursorVisible &&
+                caretClickTargetsInputLine(
+                  rows,
+                  Point(frame.cursorColumn, frame.cursorRow),
+                  cell,
+                  edit: _caretEdit,
+                  shellProof: _tmuxShellProof,
+                  chromeBelow: true,
+                )
+            ? _caretSteps(frame, cell).abs()
+            : 0,
       );
       final route = await (pointer as TerminalTmuxPointerBackend)
           .tmuxClickCursor(id, expected, pane, click);
