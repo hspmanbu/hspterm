@@ -27,6 +27,16 @@ bool _rowBlank(List<RenderCell> row) {
   return true;
 }
 
+/// Index of the first row at or after [from] that does not continue the
+/// wrapped line (the caret row's run ends there).
+int _wrapRunEnd(List<List<RenderCell>> rows, int from) {
+  var y = from;
+  while (_validRow(rows, y) && _wraps(rows[y])) {
+    y++;
+  }
+  return y;
+}
+
 /// Whether a plain click at [click] targets the line editor's current input
 /// line, so synthesized caret keys are meaningful for it. The screen alone
 /// cannot tell a shell prompt from a program that merely printed one, so
@@ -40,7 +50,14 @@ bool _rowBlank(List<RenderCell> row) {
 /// arrow-key walk — it always does, so demanding blank text right of it
 /// would allow exactly one click per prompt before the gate sealed itself
 /// shut. A [ConfirmedCaretEdit] region proves the clicked span is echoed
-/// input and allows crossing its rows. [shellProof] is the plain-shell
+/// input and allows crossing its rows. A soft-wrapped input line admits
+/// exactly one more unproved walk: forward (the target row below the caret
+/// row, reached over the caret row's wrap chain onto the continuation
+/// text), because readline traverses a wrapped line one character per
+/// pure ArrowRight press (pty-verified against real bash). Backward and
+/// hard-break targets stay edit-region-only: a canonical-mode program
+/// parks its caret at the end of a wrapped echo, so an upward click would
+/// spray literal arrow noise there. [shellProof] is the plain-shell
 /// integration proof, or a tmux pane whose foreground command is a shell;
 /// a proved line editor is trusted even when the rows below the caret are
 /// not blank (background-job output), so it waives the shape check.
@@ -58,8 +75,27 @@ bool caretClickTargetsInputLine(
   final verified =
       edit != null && edit.contains(rows, cursor) && edit.contains(rows, click);
   if (verified) return true;
-  // Cross-row walks stay gated on the verified edit region alone.
-  if (click.y != cursor.y) return false;
+  // Cross-row walks: the verified edit region anywhere, or one unproved
+  // forward walk over the caret row's soft-wrap chain.
+  if (click.y != cursor.y) {
+    if (click.y < cursor.y) return false;
+    for (var y = cursor.y; y < click.y; y++) {
+      if (!_validRow(rows, y) || !_wraps(rows[y])) return false;
+    }
+    // The target row must carry input text: a blank row under a wrapping
+    // caret row is the deferred-wrap edge (or plain empty screen), never a
+    // walk target — walking it would send keys for the full rows above.
+    if (_rowBlank(rows[click.y])) return false;
+    if (!chromeBelow && !shellProof) {
+      // The wrapped run is the bottom-most content: nothing painted below
+      // the input line's last row.
+      final end = _wrapRunEnd(rows, click.y);
+      for (var y = end + 1; y < rows.length; y++) {
+        if (!_rowBlank(rows[y])) return false;
+      }
+    }
+    return true;
+  }
   if (!chromeBelow && !shellProof) {
     for (var y = cursor.y + 1; y < rows.length; y++) {
       if (!_rowBlank(rows[y])) return false;
@@ -68,8 +104,12 @@ bool caretClickTargetsInputLine(
   return true;
 }
 
-/// Signed number of horizontal key presses. A soft wrap contributes no key.
-/// A hard break contributes one only inside a verified multiline edit.
+/// Signed number of horizontal key presses. A soft wrap contributes no key:
+/// readline walks one character per pure Left/Right press across wrapped
+/// display rows (pty-verified), so the count is the flat character distance
+/// over the wrap chain. A hard break contributes one only inside a verified
+/// multiline edit. An unproved walk onto an entirely blank final row counts
+/// nothing: blank space under a (possibly deferred) wrap is not input text.
 int caretDistance(
   List<List<RenderCell>> rows,
   Point<int> cursor,
@@ -110,6 +150,9 @@ int caretDistance(
           row[used - 1].text.trim().isEmpty) {
         used--;
       }
+      // A cross-row walk onto an entirely blank row targets empty space,
+      // never input text: the full rows above it must not become a burst.
+      if (last.y != first.y && used == 0) return 0;
       end = min(end, max(used, cursor.y == y ? cursor.x : 0));
     }
     final hardEnd = y < last.y && !_wraps(row);

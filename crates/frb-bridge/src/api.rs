@@ -884,89 +884,94 @@ async fn connect_terminal_run(
     let scope = attempt.scope();
     let requests = entry.host_sender.clone();
     let display_entry = entry.clone();
-    let (profile, auth, prepared, restore_rules) = tokio::task::spawn_blocking(move || {
-        with_vault(|v| {
-            if profile_id.starts_with("host-") {
-                let mut h = if let Some((source, _)) = &temporary {
-                    anyhow::ensure!(source.host_id == profile_id, "本次连接来源主机不匹配");
-                    source.check(v)?
-                } else {
-                    hspterm_storage_sync::Repository::new(v)
-                        .host(&profile_id)?
-                        .context("请先正式保存主机配置")?
-                };
-                let override_auth = if let Some((_, once)) = temporary {
-                    once.target.apply(&mut h)?;
-                    // Consent belongs to the saved endpoint, never a one-time
-                    // override or its credentials/history namespace.
-                    h.shell_integration = false;
-                    match once.target.method {
-                        crate::connections::temporary::Method::Saved => {}
-                        crate::connections::temporary::Method::Password => {
-                            h.auth = hspterm_storage_sync::AuthMethod::Password
+    let (profile, auth, prepared, restore_rules, auto_start_rules) =
+        tokio::task::spawn_blocking(move || {
+            with_vault(|v| {
+                if profile_id.starts_with("host-") {
+                    let mut h = if let Some((source, _)) = &temporary {
+                        anyhow::ensure!(source.host_id == profile_id, "本次连接来源主机不匹配");
+                        source.check(v)?
+                    } else {
+                        hspterm_storage_sync::Repository::new(v)
+                            .host(&profile_id)?
+                            .context("请先正式保存主机配置")?
+                    };
+                    let override_auth = if let Some((_, once)) = temporary {
+                        once.target.apply(&mut h)?;
+                        // Consent belongs to the saved endpoint, never a one-time
+                        // override or its credentials/history namespace.
+                        h.shell_integration = false;
+                        match once.target.method {
+                            crate::connections::temporary::Method::Saved => {}
+                            crate::connections::temporary::Method::Password => {
+                                h.auth = hspterm_storage_sync::AuthMethod::Password
+                            }
+                            crate::connections::temporary::Method::PrivateKey => {
+                                h.auth = hspterm_storage_sync::AuthMethod::PrivateKey
+                            }
                         }
-                        crate::connections::temporary::Method::PrivateKey => {
-                            h.auth = hspterm_storage_sync::AuthMethod::PrivateKey
+                        once.authentication
+                    } else {
+                        None
+                    };
+                    let repo = hspterm_storage_sync::Repository::new(v);
+                    let auth = match override_auth {
+                        Some(auth) => auth,
+                        None => crate::connections::authentication(
+                            repo.credential(&profile_id)?.context("主机凭据缺失")?,
+                            h.auth == hspterm_storage_sync::AuthMethod::PrivateKey,
+                        ),
+                    };
+                    let profile = Profile {
+                        id: h.id.clone(),
+                        name: h.name.clone(),
+                        address: h.address.clone(),
+                        port: h.port,
+                        username: h.username.clone(),
+                        private_key: h.auth == hspterm_storage_sync::AuthMethod::PrivateKey,
+                    };
+                    let config = crate::connections::configuration(&repo, &h)?;
+                    // Read once for both automatic-start paths: the explicit
+                    // manual-reconnect restoration below, and the start-after-
+                    // connect rules that begin on every successful connection.
+                    let rules =
+                        hspterm_storage_sync::forwarding_rules::ForwardingConfig::load(v, &h.id)
+                            .map(|config| config.rules)
+                            .map_err(|_| {
+                                "无法读取已保存转发配置；SSH已连接，请打开转发面板检查配置"
+                                    .to_owned()
+                            });
+                    let restore = (restoring_host.as_deref() == Some(&h.id)).then(|| rules.clone());
+                    let display = crate::display::capture(v, Some(&h.id))?;
+                    let prepared = config.prepare(v, &scope, requests)?;
+                    bind_display(&display_entry, display);
+                    Ok((profile, auth, prepared, restore, rules))
+                } else {
+                    anyhow::ensure!(temporary.is_none(), "请先使用主机管理器正式保存主机");
+                    let raw = v.get(&profile_id)?.context("请先保存主机配置")?;
+                    let mut saved: SavedProfile = serde_json::from_slice(&raw)?;
+                    let config = ConnectConfig::new(
+                        saved.profile.address.clone(),
+                        saved.profile.port,
+                        saved.profile.username.clone(),
+                    );
+                    let prepared =
+                        crate::connections::Route::direct(config).prepare(v, &scope, requests)?;
+                    let secret = Zeroizing::new(std::mem::take(&mut saved.secret));
+                    let auth = if saved.profile.private_key {
+                        Authentication::PrivateKey {
+                            openssh: secret,
+                            passphrase: saved.passphrase.take().map(Zeroizing::new),
                         }
-                    }
-                    once.authentication
-                } else {
-                    None
-                };
-                let repo = hspterm_storage_sync::Repository::new(v);
-                let auth = match override_auth {
-                    Some(auth) => auth,
-                    None => crate::connections::authentication(
-                        repo.credential(&profile_id)?.context("主机凭据缺失")?,
-                        h.auth == hspterm_storage_sync::AuthMethod::PrivateKey,
-                    ),
-                };
-                let profile = Profile {
-                    id: h.id.clone(),
-                    name: h.name.clone(),
-                    address: h.address.clone(),
-                    port: h.port,
-                    username: h.username.clone(),
-                    private_key: h.auth == hspterm_storage_sync::AuthMethod::PrivateKey,
-                };
-                let config = crate::connections::configuration(&repo, &h)?;
-                let restore = (restoring_host.as_deref() == Some(&h.id)).then(|| {
-                    hspterm_storage_sync::forwarding_rules::ForwardingConfig::load(v, &h.id)
-                        .map(|config| config.rules)
-                        .map_err(|_| {
-                            "无法读取已保存转发配置；SSH已连接，请打开转发面板检查配置".to_owned()
-                        })
-                });
-                let display = crate::display::capture(v, Some(&h.id))?;
-                let prepared = config.prepare(v, &scope, requests)?;
-                bind_display(&display_entry, display);
-                Ok((profile, auth, prepared, restore))
-            } else {
-                anyhow::ensure!(temporary.is_none(), "请先使用主机管理器正式保存主机");
-                let raw = v.get(&profile_id)?.context("请先保存主机配置")?;
-                let mut saved: SavedProfile = serde_json::from_slice(&raw)?;
-                let config = ConnectConfig::new(
-                    saved.profile.address.clone(),
-                    saved.profile.port,
-                    saved.profile.username.clone(),
-                );
-                let prepared =
-                    crate::connections::Route::direct(config).prepare(v, &scope, requests)?;
-                let secret = Zeroizing::new(std::mem::take(&mut saved.secret));
-                let auth = if saved.profile.private_key {
-                    Authentication::PrivateKey {
-                        openssh: secret,
-                        passphrase: saved.passphrase.take().map(Zeroizing::new),
-                    }
-                } else {
-                    Authentication::Password(secret)
-                };
-                bind_display(&display_entry, crate::display::capture(v, None)?);
-                Ok((saved.profile.clone(), auth, prepared, None))
-            }
+                    } else {
+                        Authentication::Password(secret)
+                    };
+                    bind_display(&display_entry, crate::display::capture(v, None)?);
+                    Ok((saved.profile.clone(), auth, prepared, None, Ok(Vec::new())))
+                }
+            })
         })
-    })
-    .await??;
+        .await??;
     let crate::connections::Prepared {
         mut config,
         policy,
@@ -1045,6 +1050,22 @@ async fn connect_terminal_run(
             entry
                 .forwardings
                 .restore(id, status.generation, entry.session.clone(), rules)
+                .await;
+        }
+        // Rules marked start-after-connect begin on every successful
+        // connection of the formally saved host through the same bounded start
+        // chain as the manual-reconnect restoration above; no SSH is created
+        // for them. One-off temporary targets keep consent explicit and never
+        // auto-start.
+        if !is_temporary {
+            entry
+                .forwardings
+                .start_after_connect(
+                    id,
+                    status.generation,
+                    entry.session.clone(),
+                    auto_start_rules,
+                )
                 .await;
         }
         if same_target && !is_temporary && !was_temporary {
@@ -2718,6 +2739,35 @@ pub async fn export_terminal_history(id: u32, path: String) -> Result<()> {
         })
         .await??;
         Ok(())
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
+
+/// Device-local directory of the last terminal-history export; null until the
+/// first successful pick. Convenience metadata only: never synced, never backed
+/// up, and never proof that the directory still exists.
+pub async fn load_export_last_directory() -> Result<Option<String>> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        tokio::task::spawn_blocking(move || {
+            with_vault(|v| Ok(hspterm_storage_sync::export_last_dir::load(v)?))
+        })
+        .await?
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
+
+/// Remembers the directory picked by the last terminal-history export. An
+/// unreadable record is never silently overwritten.
+pub async fn save_export_last_directory(directory: String) -> Result<()> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        tokio::task::spawn_blocking(move || {
+            with_vault(|v| Ok(hspterm_storage_sync::export_last_dir::save(v, &directory)?))
+        })
+        .await?
     })
     .await;
     crate::public_errors::finish(outcome)

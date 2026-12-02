@@ -404,6 +404,17 @@ Future<TerminalMetrics> terminalMetrics({required int id}) =>
 Future<void> exportTerminalHistory({required int id, required String path}) =>
     RustLib.instance.api.crateApiExportTerminalHistory(id: id, path: path);
 
+/// Device-local directory of the last terminal-history export; null until the
+/// first successful pick. Convenience metadata only: never synced, never backed
+/// up, and never proof that the directory still exists.
+Future<String?> loadExportLastDirectory() =>
+    RustLib.instance.api.crateApiLoadExportLastDirectory();
+
+/// Remembers the directory picked by the last terminal-history export. An
+/// unreadable record is never silently overwritten.
+Future<void> saveExportLastDirectory({required String directory}) =>
+    RustLib.instance.api.crateApiSaveExportLastDirectory(directory: directory);
+
 String newHostId() => RustLib.instance.api.crateApiNewHostId();
 
 Future<List<SftpBookmark>> listSftpBookmarks({required String hostId}) =>

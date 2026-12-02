@@ -54,6 +54,11 @@ Future<void> showSavedForwardings(
       sessions: List.unmodifiable(sources),
     ),
   );
+  // The dialog may have added, edited or removed rules; every live session of
+  // this host reloads the metadata that drives the tab markers.
+  for (final source in model.sessions.cast<LiveTerminalSession>()) {
+    if (source.host.id == host.id) unawaited(source.forwardings.loadRules());
+  }
 }
 
 /// An explicit original terminal binding; selecting another tab later cannot
@@ -528,7 +533,7 @@ class _ForwardingDialogState extends State<ForwardingDialog> {
                 child: ListView(
                   children: [
                     const Text(
-                      '保存不联网或改变现有实例。运行操作只作用于明确选择的终端；首次连接请手动启动；明确重连成功后按规则恢复，失败单独显示。',
+                      '保存不联网或改变现有实例。运行操作只作用于明确选择的终端；勾选“连接后即启动”的已启用规则在连接成功后自动启动；明确重连成功后按规则恢复，失败单独显示。',
                     ),
                     const SizedBox(height: 10),
                     Wrap(
@@ -767,7 +772,7 @@ class _RuleEditorState extends State<_RuleEditor> {
   final form = GlobalKey<FormState>();
   late final TextEditingController name, bind, port, target, targetPort;
   late String kind;
-  late bool enabled, restore;
+  late bool enabled, restore, startAfterConnect;
   late int revision;
   RuleConfig? original;
   Timer? _timer;
@@ -798,6 +803,7 @@ class _RuleEditorState extends State<_RuleEditor> {
     kind = d?.kind ?? r?.kind ?? 'local';
     enabled = d?.enabled ?? r?.enabled ?? true;
     restore = d?.restoreOnReconnect ?? r?.restoreOnReconnect ?? false;
+    startAfterConnect = d?.startAfterConnect ?? r?.startAfterConnect ?? false;
     _lastTexts = [
       name.text,
       bind.text,
@@ -836,6 +842,7 @@ class _RuleEditorState extends State<_RuleEditor> {
     targetPort: targetPort.text,
     enabled: enabled,
     restoreOnReconnect: restore,
+    startAfterConnect: startAfterConnect,
   );
   void _textChanged() {
     final texts = [
@@ -980,14 +987,15 @@ class _RuleEditorState extends State<_RuleEditor> {
   Future<void> save() async {
     if (_busy) return;
     if (!form.currentState!.validate()) return;
-    if (restore && !InternetAddress(bind.text).isLoopback) {
+    if ((restore || startAfterConnect) &&
+        !InternetAddress(bind.text).isLoopback) {
       final accepted = await showAppDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
           scrollable: true,
-          title: const Text('允许重连后恢复非回环监听？'),
+          title: const Text('允许自动启动非回环监听？'),
           content: const Text(
-            '每次明确手动重连成功后，此规则会尝试启动，可能允许其他设备访问。远端 R 的实际暴露范围还取决于服务器 GatewayPorts 策略；动态 D 没有 SOCKS 认证。',
+            '此规则会在每次连接成功后自动尝试启动，可能允许其他设备访问。远端 R 的实际暴露范围还取决于服务器 GatewayPorts 策略；动态 D 没有 SOCKS 认证。',
           ),
           actions: [
             TextButton(
@@ -1157,6 +1165,17 @@ class _RuleEditorState extends State<_RuleEditor> {
                   value: restore,
                   onChanged: (v) {
                     setState(() => restore = v);
+                    _changed();
+                  },
+                ),
+                SwitchListTile(
+                  key: const ValueKey('forward-start-after-connect'),
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('连接后即启动转发'),
+                  subtitle: const Text('连接成功后自动启动此已启用规则，不限于手动重连；不会自动建立 SSH。'),
+                  value: startAfterConnect,
+                  onChanged: (v) {
+                    setState(() => startAfterConnect = v);
                     _changed();
                   },
                 ),

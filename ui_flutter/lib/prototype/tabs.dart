@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../src/rust/forwardings/runtime.dart' show RunStatus;
@@ -391,9 +393,10 @@ class _TerminalTabStripState extends State<TerminalTabStrip> {
   }) {
     final active = _activeTab(t);
     final session = model.session(t);
+    final liveModel = model;
     final live =
         !model.isMock &&
-            model is LiveWorkbenchModel &&
+            liveModel is LiveWorkbenchModel &&
             session is LiveTerminalSession
         ? session
         : null;
@@ -451,28 +454,13 @@ class _TerminalTabStripState extends State<TerminalTabStrip> {
                     : Desk.accent,
               ),
               const SizedBox(width: 7),
-              // Event-driven forwarding state: a warning mark survives as long
-              // as a start failed; hover lists every listener and its phase.
-              if (live != null)
-                ValueListenableBuilder<List<RunStatus>>(
-                  valueListenable: live.forwardings.runs,
-                  builder: (context, runs, _) {
-                    if (runs.isEmpty) return const SizedBox.shrink();
-                    final failed = forwardingFailedCount(runs),
-                        running = forwardingRunningCount(runs);
-                    return Tooltip(
-                      message: failed > 0
-                          ? '端口转发：$running 个运行中 · $failed 个启动失败\n${describeForwardingRuns(runs)}'
-                          : '端口转发：$running 个运行中\n${describeForwardingRuns(runs)}',
-                      child: Icon(
-                        Icons.alt_route,
-                        size: 12,
-                        color: failed > 0 ? Desk.warning : Desk.accent,
-                      ),
-                    );
-                  },
-                ),
-              if (live != null) const SizedBox(width: 6),
+              // Event-driven forwarding state: hosts with at least one saved
+              // rule always show a marker (gray without a running listener,
+              // accent with one); hosts without rules show nothing. The
+              // marker opens the forwarding dialog; hover lists every
+              // listener and its phase.
+              if (live != null && liveModel is LiveWorkbenchModel)
+                _ForwardingTabMark(model: liveModel, live: live),
               Expanded(
                 child: Text(
                   terminalTabLabel(model, t),
@@ -490,6 +478,85 @@ class _TerminalTabStripState extends State<TerminalTabStrip> {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Forwarding marker inside a terminal tab. Visibility follows saved-rule
+/// metadata of the session's host; the color follows the runtime runs of the
+/// current generation. Clicking the marker opens the forwarding settings
+/// dialog for the same terminal, exactly like the tab context menu entry.
+class _ForwardingTabMark extends StatefulWidget {
+  const _ForwardingTabMark({required this.model, required this.live});
+  final LiveWorkbenchModel model;
+  final LiveTerminalSession live;
+  @override
+  State<_ForwardingTabMark> createState() => _ForwardingTabMarkState();
+}
+
+class _ForwardingTabMarkState extends State<_ForwardingTabMark> {
+  @override
+  void initState() {
+    super.initState();
+    widget.live.forwardings.rules.addListener(_changed);
+    widget.live.forwardings.runs.addListener(_changed);
+  }
+
+  @override
+  void dispose() {
+    widget.live.forwardings.rules.removeListener(_changed);
+    widget.live.forwardings.runs.removeListener(_changed);
+    super.dispose();
+  }
+
+  void _changed() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _open() async {
+    final live = widget.live;
+    if (!mounted) return;
+    await showSavedForwardings(
+      context,
+      widget.model,
+      live.host.snapshot(),
+      terminal: live,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final monitor = widget.live.forwardings;
+    final rules = monitor.rules.value;
+    // Hidden while rule metadata is unknown and for hosts with no rules;
+    // guessing a marker for a rule-less host would be noise.
+    if (rules == null || rules.isEmpty) return const SizedBox.shrink();
+    final runs = monitor.runs.value;
+    final running = forwardingRunningCount(runs),
+        failed = forwardingFailedCount(runs);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => unawaited(_open()),
+          child: Tooltip(
+            message: failed > 0
+                ? '端口转发：$running 个运行中 · $failed 个启动失败\n${describeForwardingRuns(runs)}'
+                : '端口转发：$running 个运行中${runs.isEmpty ? '' : '\n${describeForwardingRuns(runs)}'}\n点击管理端口转发',
+            child: Icon(
+              Icons.alt_route,
+              size: 12,
+              // Any running listener keeps the accent color; none running
+              // (stopped, failed or disconnected) keeps the marker gray.
+              color: running > 0
+                  ? Desk.accent
+                  : Theme.of(context).disabledColor,
+            ),
+          ),
+        ),
+        const SizedBox(width: 6),
+      ],
     );
   }
 }

@@ -3,25 +3,33 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../src/rust/api.dart' as rust;
+import '../src/rust/forwardings.dart' show RuleConfig;
 import '../src/rust/forwardings/runtime.dart' show RunStatus;
 import 'model.dart' show LiveTerminalSession;
 
 /// Terminal forwarding summaries for the tab strip and notices. The only data
-/// source is the existing [rust.terminalForwardings] query; it runs on session
-/// forwarding events ([TerminalController.forwardingChanges], coalesced) or an
-/// explicit [TerminalForwardingMonitor.refresh] such as opening a tab menu.
-/// No periodic polling.
+/// sources are the existing [rust.terminalForwardings] runtime query (session
+/// forwarding events, coalesced, or an explicit refresh such as opening a tab
+/// menu) and the saved-rule metadata of the session's host. No periodic
+/// polling.
 class TerminalForwardingMonitor {
   TerminalForwardingMonitor(this._session) {
     _session.controller.forwardingChanges.addListener(_events);
     _session.controller.addListener(_status);
+    unawaited(loadRules());
   }
 
   final LiveTerminalSession _session;
   final runs = ValueNotifier<List<RunStatus>>(const []);
 
-  /// Emitted once per restoration failure token ([RunStatus.token] starting
-  /// with `restore-error-`) so reconnect-restore failures stop being silent.
+  /// Saved rules of this session's host. The tab marker appears for hosts
+  /// with at least one configured rule regardless of runtime state; null
+  /// means the bounded metadata read has not finished (marker hidden).
+  final rules = ValueNotifier<List<RuleConfig>?>(null);
+
+  /// Emitted once per automatic-start failure token ([RunStatus.token] starting
+  /// with `restore-error-` or `connect-error-`) so reconnect-restore and
+  /// connect-time auto-start failures stop being silent.
   void Function(RunStatus run)? _onRestorationFailure;
   final _unreported = <RunStatus>[];
   final _reported = <String>{};
@@ -107,9 +115,23 @@ class TerminalForwardingMonitor {
     }
   }
 
+  /// Reloads saved-rule metadata; the tab marker visibility follows it. The
+  /// same bounded vault read as the forwarding dialog — no SSH, no listener.
+  Future<void> loadRules() async {
+    if (_disposed) return;
+    final host = _session.host.id;
+    try {
+      final value = await rust.forwardingRules(hostId: host);
+      if (!_disposed) rules.value = List.unmodifiable(value);
+    } catch (_) {
+      // Metadata only. The forwarding dialog surfaces its own load errors;
+      // the marker stays hidden rather than guessing a rules state.
+    }
+  }
+
   void _reportRestorationFailures(List<RunStatus> list) {
     for (final run in list) {
-      if (run.phase != 'failed' || !run.token.startsWith('restore-error-')) {
+      if (run.phase != 'failed' || !isAutomaticStartFailure(run.token)) {
         continue;
       }
       if (!_reported.add(run.token)) continue;
@@ -129,8 +151,15 @@ class TerminalForwardingMonitor {
     _session.controller.forwardingChanges.removeListener(_events);
     _session.controller.removeListener(_status);
     runs.dispose();
+    rules.dispose();
   }
 }
+
+/// Failure records produced by automatic rule starts after a connection:
+/// the manual-reconnect restoration (`restore-error-`) and the connect-time
+/// auto-start (`connect-error-`) paths.
+bool isAutomaticStartFailure(String token) =>
+    token.startsWith('restore-error-') || token.startsWith('connect-error-');
 
 /// Runs that still own a listener; ended metadata keeps history until retire.
 bool forwardingRunActive(RunStatus run) =>

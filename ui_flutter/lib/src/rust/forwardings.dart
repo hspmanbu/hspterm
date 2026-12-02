@@ -17,6 +17,7 @@ class DraftFields {
   final String targetPort;
   final bool enabled;
   final bool restoreOnReconnect;
+  final bool startAfterConnect;
 
   const DraftFields({
     this.original,
@@ -28,6 +29,7 @@ class DraftFields {
     required this.targetPort,
     required this.enabled,
     required this.restoreOnReconnect,
+    required this.startAfterConnect,
   });
 
   @override
@@ -40,7 +42,8 @@ class DraftFields {
       targetAddress.hashCode ^
       targetPort.hashCode ^
       enabled.hashCode ^
-      restoreOnReconnect.hashCode;
+      restoreOnReconnect.hashCode ^
+      startAfterConnect.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -55,7 +58,8 @@ class DraftFields {
           targetAddress == other.targetAddress &&
           targetPort == other.targetPort &&
           enabled == other.enabled &&
-          restoreOnReconnect == other.restoreOnReconnect;
+          restoreOnReconnect == other.restoreOnReconnect &&
+          startAfterConnect == other.startAfterConnect;
 }
 
 class RuleConfig {
@@ -70,6 +74,10 @@ class RuleConfig {
   final bool enabled;
   final bool restoreOnReconnect;
 
+  /// Starts automatically after every successful connection of the saved
+  /// host (first connect included); never creates SSH by itself.
+  final bool startAfterConnect;
+
   const RuleConfig({
     required this.id,
     required this.name,
@@ -80,6 +88,7 @@ class RuleConfig {
     this.targetPort,
     required this.enabled,
     required this.restoreOnReconnect,
+    required this.startAfterConnect,
   });
 
   @override
@@ -92,7 +101,8 @@ class RuleConfig {
       targetAddress.hashCode ^
       targetPort.hashCode ^
       enabled.hashCode ^
-      restoreOnReconnect.hashCode;
+      restoreOnReconnect.hashCode ^
+      startAfterConnect.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -107,7 +117,8 @@ class RuleConfig {
           targetAddress == other.targetAddress &&
           targetPort == other.targetPort &&
           enabled == other.enabled &&
-          restoreOnReconnect == other.restoreOnReconnect;
+          restoreOnReconnect == other.restoreOnReconnect &&
+          startAfterConnect == other.startAfterConnect;
 }
 
 class RuleDraft {

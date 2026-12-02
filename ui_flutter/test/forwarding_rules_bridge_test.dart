@@ -25,6 +25,7 @@ RuleConfig rule({
   targetPort: targetPort,
   enabled: true,
   restoreOnReconnect: false,
+  startAfterConnect: false,
 );
 
 void main() {
@@ -170,6 +171,35 @@ void main() {
         await model.shutdown();
         await requests.cancel();
         await endpoint.close();
+        await directory.delete(recursive: true);
+      }
+    },
+    skip: !Platform.isLinux,
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+  test(
+    'device-local export directory preference roundtrips and stays bounded',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'hspterm-export-dir-',
+      );
+      try {
+        final path = '${directory.path}/export-dir.vault';
+        await rust.unlockVault(path: path, password: 'synthetic-export-master');
+        expect(await rust.loadExportLastDirectory(), isNull);
+        const value = 'C:\\Exports\\终端历史';
+        await rust.saveExportLastDirectory(directory: value);
+        expect(await rust.loadExportLastDirectory(), value);
+        await rust.saveExportLastDirectory(directory: '/tmp/exports');
+        expect(await rust.loadExportLastDirectory(), '/tmp/exports');
+        await expectLater(
+          rust.saveExportLastDirectory(directory: '/with\ndirectory'),
+          throwsA(anything),
+        );
+        expect(await rust.loadExportLastDirectory(), '/tmp/exports');
+        final raw = await File(path).readAsBytes();
+        expect(raw, isNot(contains('/tmp/exports'.codeUnits)));
+      } finally {
         await directory.delete(recursive: true);
       }
     },

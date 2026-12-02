@@ -9,6 +9,7 @@ pub mod command_history;
 pub mod display_settings;
 pub mod edit_blobs;
 pub mod export_cache;
+pub mod export_last_dir;
 pub mod external_edits;
 pub mod file_open_settings;
 pub mod forwarding_drafts;

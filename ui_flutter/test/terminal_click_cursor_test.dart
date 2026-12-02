@@ -224,7 +224,9 @@ void main() {
       ),
       isTrue,
     );
-    // Cross-row clicks need the verified multiline edit region.
+    // Backward cross-row clicks still need the verified multiline edit
+    // region: a canonical-mode program parks its caret at a wrapped line's
+    // end, where an upward click would only spray literal arrow noise.
     final wrap = [
       [cell('1'), cell('2'), cell('3'), cell('4', flags: 16)],
       [cell('5'), cell(' ')],
@@ -254,6 +256,112 @@ void main() {
     expect(caretDistance(rows, const Point(4, 0), const Point(7, 0)), 0);
     // A click past the used text still bounds the walk to that text.
     expect(caretDistance(rows, const Point(2, 0), const Point(7, 0)), 2);
+  });
+
+  test('a forward cross-row click walks the soft wrap with ArrowRight', () {
+    // '$ abcd' soft-wraps; 'ef' continues the input on row 1; the caret
+    // sits mid-line after 'a' (one click or an arrow walk in). Readline
+    // walks one character per Right press across the wrapped boundary, so
+    // the click becomes a pure ArrowRight burst of the flat distance.
+    final rows = [
+      [
+        cell(r'$'),
+        cell(' '),
+        cell('a'),
+        cell('b'),
+        cell('c'),
+        cell('d', flags: 16),
+      ],
+      [cell('e'), cell('f'), cell(' '), cell(' '), cell(' '), cell(' ')],
+    ];
+    const caret = Point(2, 0);
+    expect(caretClickTargetsInputLine(rows, caret, const Point(1, 1)), isTrue);
+    expect(caretDistance(rows, caret, const Point(1, 1)), 5);
+    // The blank tail of the continuation row clamps to the used text.
+    expect(caretClickTargetsInputLine(rows, caret, const Point(4, 1)), isTrue);
+    expect(caretDistance(rows, caret, const Point(4, 1)), 6);
+    // A backward (upward) target still needs the verified edit region.
+    expect(
+      caretClickTargetsInputLine(rows, const Point(1, 1), const Point(2, 0)),
+      isFalse,
+    );
+  });
+
+  test('forward walks fail closed off the wrap chain or onto blank rows', () {
+    // No wrap flag: the caret row ends the line; row 1 is separate output.
+    final hard = [
+      [cell(r'$'), cell(' '), cell('a'), cell('b'), cell(' '), cell(' ')],
+      [cell('x'), cell(' '), cell(' '), cell(' '), cell(' '), cell(' ')],
+    ];
+    expect(
+      caretClickTargetsInputLine(hard, const Point(2, 0), const Point(1, 1)),
+      isFalse,
+    );
+    // Deferred wrap: the full row wraps but the row below is blank — a
+    // click there must not burst over the full rows above it.
+    final deferred = [
+      [cell('a'), cell('b'), cell('c'), cell('d', flags: 16)],
+      [cell(' '), cell(' '), cell(' '), cell(' ')],
+    ];
+    expect(
+      caretClickTargetsInputLine(
+        deferred,
+        const Point(1, 0),
+        const Point(2, 1),
+      ),
+      isFalse,
+    );
+    expect(caretDistance(deferred, const Point(1, 0), const Point(2, 1)), 0);
+    // Painted rows below the run: a full-screen application, not an input.
+    final painted = [
+      [cell('a'), cell('b'), cell('c'), cell('d', flags: 16)],
+      [cell('e'), cell('f'), cell(' '), cell(' ')],
+      [cell('o'), cell('u'), cell('t'), cell(' ')],
+    ];
+    expect(
+      caretClickTargetsInputLine(painted, const Point(1, 0), const Point(1, 1)),
+      isFalse,
+    );
+    // chromeBelow (tmux status line) and shellProof waive exactly that
+    // below-run check — never the wrap chain itself.
+    expect(
+      caretClickTargetsInputLine(
+        painted,
+        const Point(1, 0),
+        const Point(1, 1),
+        chromeBelow: true,
+      ),
+      isTrue,
+    );
+    expect(
+      caretClickTargetsInputLine(
+        painted,
+        const Point(1, 0),
+        const Point(1, 1),
+        shellProof: true,
+      ),
+      isTrue,
+    );
+    expect(caretDistance(painted, const Point(1, 0), const Point(1, 1)), 4);
+    expect(
+      caretClickTargetsInputLine(
+        painted,
+        const Point(1, 0),
+        const Point(1, 2),
+        chromeBelow: true,
+      ),
+      isFalse,
+    );
+    // A chain interrupted by a hard row end never reaches the row below it.
+    final gap = [
+      [cell('a'), cell('b'), cell('c'), cell('d', flags: 16)],
+      [cell('e'), cell(' '), cell(' '), cell(' ')],
+      [cell('g'), cell(' '), cell(' '), cell(' ')],
+    ];
+    expect(
+      caretClickTargetsInputLine(gap, const Point(1, 0), const Point(1, 2)),
+      isFalse,
+    );
   });
 
   for (final tmux in [false, true]) {
@@ -463,6 +571,118 @@ void main() {
       hasLength(1),
     );
     expect(backend.keys, hasLength(3));
+
+    await tester.pumpWidget(const SizedBox());
+    controller.dispose();
+  });
+
+  testWidgets('a cross-row click on the wrapped input sends ArrowRight', (
+    tester,
+  ) async {
+    final backend = FakeBackend();
+    final controller = TerminalController(backend);
+    await controller.start();
+    controller.phase = 'Connected';
+    controller.generation = 1;
+    final key = GlobalKey<TerminalViewState>();
+    // '$ abcd' soft-wraps onto 'ef'; the caret sits mid-line after 'a'.
+    // Clicking the continuation row below must walk the caret there with
+    // pure ArrowRight presses — never ArrowUp/Down, which readline binds
+    // to history browsing.
+    controller.applyFrame(
+      frame(
+        [
+          cell(r'$'),
+          cell(' '),
+          cell('a'),
+          cell('b'),
+          cell('c'),
+          cell('d', flags: 16),
+        ],
+        cursorColumn: 2,
+        row1: [
+          cell('e'),
+          cell('f'),
+          cell(' '),
+          cell(' '),
+          cell(' '),
+          cell(' '),
+        ],
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TerminalView(key: key, controller: controller),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final origin = tester.getTopLeft(find.byType(TerminalView));
+    final cellSize = key.currentState!.cellSize;
+    final gesture = await tester.startGesture(
+      origin + Offset(1.5 * cellSize.width, 1.5 * cellSize.height),
+      kind: ui.PointerDeviceKind.mouse,
+      buttons: kPrimaryMouseButton,
+    );
+    await tester.pump();
+    await gesture.up();
+    await tester.pumpAndSettle();
+    // b, c, d on the wrapped row plus e on the continuation: five presses.
+    expect(
+      backend.keys.map((input) => input.key),
+      List.filled(5, 'ArrowRight'),
+    );
+
+    await tester.pumpWidget(const SizedBox());
+    controller.dispose();
+  });
+
+  testWidgets('a click on the blank row under a full wrap sends nothing', (
+    tester,
+  ) async {
+    final backend = FakeBackend();
+    final controller = TerminalController(backend);
+    await controller.start();
+    controller.phase = 'Connected';
+    controller.generation = 1;
+    final key = GlobalKey<TerminalViewState>();
+    // 'abcdef' exactly fills the row (deferred wrap): the row below is
+    // blank. A click on that blank row is not caret movement — walking it
+    // would replay the literal `^[[C` echo bug into non-raw programs.
+    controller.applyFrame(
+      frame(
+        [
+          cell('a'),
+          cell('b'),
+          cell('c'),
+          cell('d'),
+          cell('e'),
+          cell('f', flags: 16),
+        ],
+        cursorColumn: 1,
+        row1: List.generate(6, (_) => cell(' ')),
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TerminalView(key: key, controller: controller),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final origin = tester.getTopLeft(find.byType(TerminalView));
+    final cellSize = key.currentState!.cellSize;
+    final gesture = await tester.startGesture(
+      origin + Offset(2.5 * cellSize.width, 1.5 * cellSize.height),
+      kind: ui.PointerDeviceKind.mouse,
+      buttons: kPrimaryMouseButton,
+    );
+    await tester.pump();
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(backend.keys, isEmpty);
 
     await tester.pumpWidget(const SizedBox());
     controller.dispose();
@@ -692,6 +912,55 @@ void main() {
         );
         expect(backend.clicks[1].$4.steps, 2);
         expect(backend.keys, isEmpty);
+      } finally {
+        c.dispose();
+      }
+    },
+  );
+  test(
+    'tmux forward cross-row click carries the flat wrap distance as steps',
+    () async {
+      final backend = PointerBackend()..route = 'handled';
+      final c = TerminalController(backend);
+      await c.start();
+      try {
+        c.phase = 'Connected';
+        c.generation = 1;
+        c.tmuxReadonly = false;
+        // The pane is not a proved shell; the click is the forward
+        // soft-wrap walk, so the guarded remote script receives the flat
+        // character distance as Right steps (it re-verifies geometry,
+        // mouse flags and pane mode itself before sending).
+        c.reportTmuxShell('%3', false);
+        final original = frame(
+          [
+            cell(r'$'),
+            cell(' '),
+            cell('a'),
+            cell('b'),
+            cell('c'),
+            cell('d', flags: 16),
+          ],
+          cursorColumn: 2,
+          row1: [
+            cell('e'),
+            cell('f'),
+            cell(' '),
+            cell(' '),
+            cell(' '),
+            cell(' '),
+          ],
+        );
+        c.applyFrame(original);
+        await c.clickTmuxCursor(
+          original,
+          const Point(1, 1),
+          mouseForwarded: false,
+        );
+        final movement = backend.clicks.single.$4;
+        expect((movement.row, movement.column, movement.steps), (1, 1, 5));
+        expect(backend.keys, isEmpty);
+        expect(backend.mouseActions, isEmpty);
       } finally {
         c.dispose();
       }

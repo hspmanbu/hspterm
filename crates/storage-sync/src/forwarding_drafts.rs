@@ -41,6 +41,8 @@ pub struct Fields {
     pub target_port: String,
     pub enabled: bool,
     pub restore_on_reconnect: bool,
+    #[serde(default)]
+    pub start_after_connect: bool,
 }
 impl Fields {
     fn bounded(&self, host: &str) -> bool {
@@ -84,6 +86,7 @@ impl Fields {
         rule.bind = SocketAddr::new(ip, port);
         rule.enabled = self.enabled;
         rule.restore_on_reconnect = self.restore_on_reconnect;
+        rule.start_after_connect = self.start_after_connect;
         Ok(rule)
     }
 }
@@ -255,6 +258,7 @@ mod tests {
             target_port: "443".into(),
             enabled: true,
             restore_on_reconnect: true,
+            start_after_connect: false,
         }
     }
     #[test]
@@ -283,9 +287,14 @@ mod tests {
         let mut v = Vault::open(&path, b"synthetic-draft-master").unwrap();
         assert_eq!(Draft::load(&mut v, &host).unwrap().fields, Some(text));
         let saved = Draft::save(&mut v, &host, saved.revision, Some(fields())).unwrap();
+        let mut auto = fields();
+        auto.start_after_connect = true;
+        auto.restore_on_reconnect = false;
+        let saved = Draft::save(&mut v, &host, saved.revision, Some(auto)).unwrap();
         let config = Draft::commit(&mut v, &host, saved.revision).unwrap();
         assert_eq!(config.rules.len(), 1);
-        assert!(config.rules[0].restore_on_reconnect);
+        assert!(!config.rules[0].restore_on_reconnect);
+        assert!(config.rules[0].start_after_connect);
         assert_eq!(config.rules[0].bind.port(), 0);
         assert!(Draft::load(&mut v, &host).unwrap().fields.is_none());
         assert!(matches!(

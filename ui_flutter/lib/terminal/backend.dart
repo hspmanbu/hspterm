@@ -144,6 +144,16 @@ abstract interface class TerminalSshPreferencesBackend {
   Future<SshNetworkDefaults> sshPreferences();
 }
 
+/// Device-local memory of the last terminal-history export directory. Backends
+/// without persistent preferences simply do not implement it.
+abstract interface class TerminalExportDirectoryBackend {
+  /// The directory of the last successful export pick; null until then.
+  Future<String?> exportDirectory();
+
+  /// Remembers the picked directory after a successful export.
+  Future<void> rememberExportDirectory(String directory);
+}
+
 class NativeTerminalBackend
     implements
         TerminalBackend,
@@ -152,7 +162,13 @@ class NativeTerminalBackend
         TerminalTmuxHistoryBackend,
         TerminalTmuxPointerBackend,
         TerminalReconnectNoticeBackend,
-        TerminalSuggestionsBackend {
+        TerminalSuggestionsBackend,
+        TerminalExportDirectoryBackend {
+  @override
+  Future<String?> exportDirectory() => rust.loadExportLastDirectory();
+  @override
+  Future<void> rememberExportDirectory(String directory) =>
+      rust.saveExportLastDirectory(directory: directory);
   @override
   Future<String> tmuxClickCursor(
     int id,

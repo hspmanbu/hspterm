@@ -331,16 +331,20 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     }
   }
 
-  /// A reconnect could not restore a forwarding rule. Previously this was
-  /// visible only inside the forwarding dialog; it now surfaces as a
-  /// terminal-scoped non-modal warning with the rule, its endpoint, a
-  /// readable reason, and retry/view actions.
+  /// An automatic rule start after a connection failed (manual-reconnect
+  /// restoration or connect-time auto-start). Previously this was visible
+  /// only inside the forwarding dialog; it now surfaces as a terminal-scoped
+  /// non-modal warning with the rule, its endpoint, a readable reason, and
+  /// retry/view actions.
   Future<void> _forwardingRestoreFailed(
     LiveTerminalSession s,
     RunStatus run,
   ) async {
     if (!mounted || !m.sessions.contains(s) || !s.controller.connected) return;
-    final name = run.name.replaceFirst(' · 恢复失败', '');
+    final autoStart = run.token.startsWith('connect-error-');
+    final name = run.name
+        .replaceFirst(' · 恢复失败', '')
+        .replaceFirst(' · 自动启动失败', '');
     var endpoint = '';
     if (run.ruleId.isNotEmpty) {
       try {
@@ -360,7 +364,7 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     if (context == null || !context.mounted) return;
     showAppNotice(
       context,
-      '端口转发恢复失败：$name$endpoint · ${run.lastError ?? '端口被占用或无权限监听'}',
+      '端口转发${autoStart ? '自动启动' : '恢复'}失败：$name$endpoint · ${run.lastError ?? '端口被占用或无权限监听'}',
       level: AppNoticeLevel.warning,
       action: SnackBarAction(
         label: '重试',

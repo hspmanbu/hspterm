@@ -854,6 +854,9 @@ class TerminalController extends ChangeNotifier {
       DateTime.now().difference(_tmuxShellAt!) < const Duration(seconds: 4);
 
   /// Whether a plain-shell click may become caret keys for this frame.
+  /// Same-row clicks and the one forward cross-row soft-wrap walk (target
+  /// row below the caret, over its wrap chain) qualify; see
+  /// [caretClickTargetsInputLine] for the full shape contract.
   bool _caretClickEditsInput(rust.RenderFrame frame, Point<int> cell) =>
       caretClickTargetsInputLine(
         rows,
@@ -891,9 +894,12 @@ class TerminalController extends ChangeNotifier {
         // Only a click on the current input line may become caret keys: a
         // program that never entered raw mode would echo them literally as
         // `^[[C` text. Alternate-screen TUIs, full-screen painters and
-        // cross-row output walks all fail closed here. The caret may sit
-        // mid-line (one click in, it always does); a proven shell or
-        // bracketed-paste edit region additionally vouches for the line.
+        // non-wrap cross-row output walks all fail closed here. The caret
+        // may sit mid-line (one click in, it always does); a proven shell or
+        // bracketed-paste edit region additionally vouches for the line, and
+        // a forward click over the caret row's soft-wrap chain walks the
+        // wrapped continuation with pure ArrowRight presses — one per
+        // character, never ArrowUp/Down (those browse history in readline).
         if (!_caretClickEditsInput(frame, cell)) {
           return;
         }
@@ -1097,10 +1103,11 @@ class TerminalController extends ChangeNotifier {
         cursorColumn: frame.cursorColumn,
         cursorRow: frame.cursorRow,
         // Same input-line proof as the plain-shell path: the pane's program
-        // must look like a line editor's input row (same row, shape-checked
-        // unless proved), else it would echo the keys literally. The status
-        // line under the pane is chrome, not program output. Inner mouse
-        // applications route 'mouse' before steps are consulted.
+        // must look like a line editor's input row (same row, or the forward
+        // soft-wrap walk below the caret), else it would echo the keys
+        // literally. The status line under the pane is chrome, not program
+        // output. Inner mouse applications route 'mouse' before steps are
+        // consulted.
         steps:
             frame.cursorVisible &&
                 caretClickTargetsInputLine(

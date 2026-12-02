@@ -1,14 +1,16 @@
 import 'paste_editor.dart';
 import '../prototype/design.dart';
 import 'application_keys.dart';
+import 'backend.dart';
 import 'ime_buffer.dart';
 import '../app_notice.dart';
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show Platform;
+import 'dart:io' show Directory, File, Platform;
 import 'dart:math';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -1022,41 +1024,74 @@ class TerminalViewState extends State<TerminalView>
   }
 
   Future<void> exportHistory() async {
-    final editor = TextEditingController();
-    final confirmed = await showAppDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        scrollable: true,
-        title: const Text('导出当前终端历史'),
-        content: TextField(
-          controller: editor,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: '保存为 UTF-8 文件路径',
-            helperText: '只写入新文件；不自动覆盖已有文件。',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('导出'),
-          ),
-        ],
-      ),
-    );
-    final path = editor.text;
-    editor.dispose();
     final id = c.id;
-    if (confirmed == true && id != null && path.isNotEmpty) {
+    if (id == null) return;
+    // The first export opens in the application root (the directory holding
+    // the executable, e.g. the Windows install folder); later exports reuse
+    // the directory of the last successful pick. A failed or missing
+    // preference read never blocks the export itself.
+    String? directory;
+    final preferences = c.backend;
+    if (preferences is TerminalExportDirectoryBackend) {
       try {
-        await c.backend.exportHistory(id, path);
-      } catch (error) {
-        c.report(error);
+        directory = await (preferences as TerminalExportDirectoryBackend)
+            .exportDirectory();
+      } catch (_) {
+        // Convenience only: fall back to the application root below.
       }
+    }
+    if (directory == null || !Directory(directory).existsSync()) {
+      directory = File(Platform.resolvedExecutable).parent.path;
+    }
+    final stamp = DateTime.now().toUtc().toIso8601String().replaceAll(
+      RegExp(r'[:.]'),
+      '-',
+    );
+    final path = await _pickExportDestination(
+      initialDirectory: directory,
+      suggestedName: 'HSPTerm-history-$stamp.txt',
+    );
+    if (path == null || path.isEmpty) return;
+    try {
+      await c.backend.exportHistory(id, path);
+    } catch (error) {
+      c.report(error);
+      return;
+    }
+    // Remember the picked directory only after the export actually wrote the
+    // file, so a cancelled or failed export cannot move the default.
+    if (preferences is TerminalExportDirectoryBackend) {
+      final used = File(path).parent.path;
+      if (used.isNotEmpty) {
+        try {
+          await (preferences as TerminalExportDirectoryBackend)
+              .rememberExportDirectory(used);
+        } catch (_) {
+          // Losing the memory never fails the completed export.
+        }
+      }
+    }
+  }
+
+  /// Native save dialog; cancel returns null. The backend still refuses to
+  /// overwrite an existing file, exactly as before.
+  Future<String?> _pickExportDestination({
+    required String initialDirectory,
+    required String suggestedName,
+  }) async {
+    try {
+      final location = await getSaveLocation(
+        initialDirectory: initialDirectory,
+        suggestedName: suggestedName,
+        confirmButtonText: '导出',
+        acceptedTypeGroups: [
+          const XTypeGroup(label: '终端历史文本', extensions: ['txt']),
+        ],
+      );
+      return location?.path;
+    } catch (error) {
+      c.report(error);
+      return null;
     }
   }
 

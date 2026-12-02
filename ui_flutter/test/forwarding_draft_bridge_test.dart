@@ -33,16 +33,18 @@ void main() {
           ),
           secret: 'synthetic-password',
         );
-        DraftFields fields(String port) => DraftFields(
-          name: 'private incomplete name',
-          kind: 'local',
-          bindAddress: '127.0.0.1',
-          bindPort: '0',
-          targetAddress: 'target.invalid',
-          targetPort: port,
-          enabled: true,
-          restoreOnReconnect: false,
-        );
+        DraftFields fields(String port, {bool startAfterConnect = false}) =>
+            DraftFields(
+              name: 'private incomplete name',
+              kind: 'local',
+              bindAddress: '127.0.0.1',
+              bindPort: '0',
+              targetAddress: 'target.invalid',
+              targetPort: port,
+              enabled: true,
+              restoreOnReconnect: false,
+              startAfterConnect: startAfterConnect,
+            );
         final initial = await rust.forwardingRuleDraft(hostId: host.id);
         expect(initial.fields, isNull);
         final saved = await rust.saveForwardingRuleDraft(

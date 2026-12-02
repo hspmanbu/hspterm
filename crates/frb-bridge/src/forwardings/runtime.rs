@@ -173,6 +173,40 @@ impl RuntimeInstance {
         Ok(())
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartMode {
+    /// Explicit successful manual reconnect of the same saved target.
+    Restore,
+    /// Any successful connection of the formally saved host.
+    Connect,
+}
+impl StartMode {
+    fn eligible(self, rule: &Rule) -> bool {
+        match self {
+            Self::Restore => rule.enabled && rule.restore_on_reconnect,
+            Self::Connect => rule.enabled && rule.start_after_connect,
+        }
+    }
+    /// Failure token prefixes are matched by the UI notice sink.
+    fn token_prefix(self) -> &'static str {
+        match self {
+            Self::Restore => "restore-error-",
+            Self::Connect => "connect-error-",
+        }
+    }
+    fn config_name(self) -> &'static str {
+        match self {
+            Self::Restore => "转发配置恢复",
+            Self::Connect => "转发配置自动启动",
+        }
+    }
+    fn rule_name(self, rule: &Rule) -> String {
+        match self {
+            Self::Restore => format!("{} · 恢复失败", rule.name),
+            Self::Connect => format!("{} · 自动启动失败", rule.name),
+        }
+    }
+}
 struct RuntimeCatalog {
     serial: u64,
     jobs: Vec<Arc<RuntimeInstance>>,
@@ -325,49 +359,77 @@ impl ForwardingRegistry {
         session: Arc<ManagedSession>,
         rules: Result<Vec<Rule>, String>,
     ) {
+        // A reconnect supersedes every earlier restoration report.
         self.state.lock().await.restoration_failures.clear();
+        self.start_eligible(terminal, generation, session, rules, StartMode::Restore)
+            .await;
+    }
+
+    /// Called after any successful connection of a formally saved host: every
+    /// enabled rule marked start-after-connect starts through the same bounded
+    /// chain as manual-reconnect restoration. Never creates SSH, and never
+    /// clears reports recorded by a restore pass of the same connection.
+    pub async fn start_after_connect(
+        self: &Arc<Self>,
+        terminal: u32,
+        generation: u64,
+        session: Arc<ManagedSession>,
+        rules: Result<Vec<Rule>, String>,
+    ) {
+        self.start_eligible(terminal, generation, session, rules, StartMode::Connect)
+            .await;
+    }
+
+    async fn start_eligible(
+        self: &Arc<Self>,
+        terminal: u32,
+        generation: u64,
+        session: Arc<ManagedSession>,
+        rules: Result<Vec<Rule>, String>,
+        mode: StartMode,
+    ) {
         let rules = match rules {
             Ok(rules) => rules,
             Err(message) => {
-                self.restoration_failed(terminal, generation, &session, None, message)
+                self.mode_failed(terminal, generation, &session, None, message, mode)
                     .await;
                 return;
             }
         };
-        for rule in rules
-            .into_iter()
-            .filter(|r| r.enabled && r.restore_on_reconnect)
-        {
+        for rule in rules.into_iter().filter(|r| mode.eligible(r)) {
             if let Err(error) = self
                 .start(terminal, generation, session.clone(), rule.clone())
                 .await
             {
                 // A user can explicitly start the same rule as Connected is
-                // published. Reuse that original instance, never duplicate it
-                // or label an already running rule as a restoration failure.
+                // published, or another mode already started it within this
+                // same connection. Reuse that original instance, never
+                // duplicate it or label an already running rule as a failure.
                 if self.state.lock().await.jobs.iter().any(|job| {
                     job.generation == generation && job.rule.id == rule.id && !job.ended()
                 }) {
                     continue;
                 }
-                self.restoration_failed(
+                self.mode_failed(
                     terminal,
                     generation,
                     &session,
                     Some(&rule),
                     error.to_string(),
+                    mode,
                 )
                 .await;
             }
         }
     }
-    async fn restoration_failed(
+    async fn mode_failed(
         &self,
         terminal: u32,
         generation: u64,
         session: &ManagedSession,
         rule: Option<&Rule>,
         message: String,
+        mode: StartMode,
     ) {
         let mut state = self.state.lock().await;
         let current = session.status();
@@ -377,19 +439,23 @@ impl ForwardingRegistry {
         {
             return;
         }
-        // These are failed restoration attempts, never fabricated listeners.
-        // There are at most 32 configured attempts (or one configuration error).
+        // These are failed automatic-start attempts, never fabricated
+        // listeners. There are at most 32 configured attempts (or one
+        // configuration error); a rule keeps at most one report per
+        // generation even when both automatic modes tried it.
+        let rule_id = rule.map_or("", |r| r.id.as_str());
+        state
+            .restoration_failures
+            .retain(|failure| failure.generation != generation || failure.rule_id != rule_id);
         state.restoration_failures.push(RunStatus {
             token: format!(
-                "restore-error-{terminal}-{generation}-{}",
+                "{}{terminal}-{generation}-{}",
+                mode.token_prefix(),
                 rule.map_or("config", |r| &r.id)
             ),
             generation,
             rule_id: rule.map_or_else(String::new, |r| r.id.clone()),
-            name: rule.map_or_else(
-                || "转发配置恢复".into(),
-                |r| format!("{} · 恢复失败", r.name),
-            ),
+            name: rule.map_or_else(|| mode.config_name().into(), |r| mode.rule_name(r)),
             kind: rule
                 .map_or("configuration", |r| match r.kind {
                     ForwardKind::Local => "local",
@@ -512,6 +578,43 @@ fn describe_bind_failure(io: std::io::Error, bind: std::net::SocketAddr) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn start_modes_select_their_own_eligible_rules_and_failure_labels() {
+        let mut restore_only = Rule::new("r".into(), ForwardKind::Local, None);
+        restore_only.enabled = true;
+        restore_only.restore_on_reconnect = true;
+        let mut connect_only = Rule::new("c".into(), ForwardKind::Local, None);
+        connect_only.enabled = true;
+        connect_only.start_after_connect = true;
+        let mut both = Rule::new("b".into(), ForwardKind::Local, None);
+        both.enabled = true;
+        both.restore_on_reconnect = true;
+        both.start_after_connect = true;
+        let mut disabled = Rule::new("d".into(), ForwardKind::Local, None);
+        disabled.enabled = false;
+        disabled.start_after_connect = true;
+        disabled.restore_on_reconnect = true;
+        let rules = [restore_only, connect_only.clone(), both, disabled];
+        let names = |mode: StartMode| {
+            rules
+                .iter()
+                .filter(|r| mode.eligible(r))
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        // Temporary links and disabled rules are never started automatically.
+        assert_eq!(names(StartMode::Restore), vec!["r", "b"]);
+        assert_eq!(names(StartMode::Connect), vec!["c", "b"]);
+        assert_eq!(StartMode::Restore.token_prefix(), "restore-error-");
+        assert_eq!(StartMode::Connect.token_prefix(), "connect-error-");
+        assert_eq!(StartMode::Restore.config_name(), "转发配置恢复");
+        assert_eq!(StartMode::Connect.config_name(), "转发配置自动启动");
+        assert_eq!(
+            StartMode::Connect.rule_name(&connect_only),
+            "c · 自动启动失败"
+        );
+        assert_eq!(StartMode::Restore.rule_name(&connect_only), "c · 恢复失败");
+    }
     #[test]
     fn overlapping_close_guards_resume_only_after_last_drop_and_permanent_close_never_reopens() {
         let registry = Arc::new(ForwardingRegistry::default());

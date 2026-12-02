@@ -66,6 +66,23 @@ Future<RunStatus> settled(int id, String token, String phase) async {
   return result!;
 }
 
+/// Like [settled] but keyed by rule name: the registration of an automatic
+/// start can trail the Connected event the caller already observed.
+Future<RunStatus> settledName(int id, String name, String phase) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 5));
+  while (true) {
+    final values = await rust.terminalForwardings(id: id);
+    final match = values
+        .where((v) => v.name == name && v.phase == phase)
+        .firstOrNull;
+    if (match != null) return match;
+    if (DateTime.now().isAfter(deadline)) {
+      throw TimeoutException('forward $name $phase');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(initializeRust);
@@ -128,6 +145,7 @@ void main() {
                 targetPort: kind == 'dynamic' ? null : server.port,
                 enabled: true,
                 restoreOnReconnect: false,
+                startAfterConnect: false,
               ),
           ],
         );
@@ -442,6 +460,7 @@ void main() {
           bool restore = true,
           bool enabled = true,
           int port = 0,
+          bool startAfterConnect = false,
         }) => RuleConfig(
           id: '',
           name: name,
@@ -452,6 +471,7 @@ void main() {
           targetPort: kind == 'dynamic' ? null : server.port,
           enabled: enabled,
           restoreOnReconnect: restore,
+          startAfterConnect: startAfterConnect,
         );
         final rules = await rust.saveForwardingRules(
           hostId: host.id,
@@ -563,6 +583,144 @@ void main() {
         await accepting.cancel();
         await server.close();
         if (!occupiedClosed) await occupied.close();
+        await ssh.close();
+      }
+    },
+    skip: !Platform.isLinux,
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+  test(
+    'start-after-connect rules begin on the first connection and again after reconnect',
+    () async {
+      final ssh = await LocalSshd.start();
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final sockets = <Socket>{};
+      final accepting = server.listen((socket) {
+        sockets.add(socket);
+        socket.listen(
+          socket.add,
+          onDone: () {
+            sockets.remove(socket);
+            socket.destroy();
+          },
+          onError: (Object _) {
+            sockets.remove(socket);
+            socket.destroy();
+          },
+        );
+      });
+      final model = LiveWorkbenchModel();
+      try {
+        await rust.unlockVault(
+          path: '${ssh.directory.path}/auto-start.vault',
+          password: 'synthetic-auto-start-master',
+        );
+        await model.load();
+        model.confirmHostKey = (_, _) async => true;
+        final host = await model.persistHost(
+          DemoHost(
+            model.nextId(),
+            'Auto-start fixture',
+            '127.0.0.1',
+            '未分组',
+            port: ssh.port,
+            user: ssh.username,
+            auth: '私钥',
+            openSftp: false,
+          ),
+          secret: ssh.privateKey,
+          passphrase: 'test-only-passphrase',
+        );
+        RuleConfig rule(
+          String name,
+          String kind, {
+          bool restore = false,
+          bool enabled = true,
+          bool startAfterConnect = false,
+        }) => RuleConfig(
+          id: '',
+          name: name,
+          kind: kind,
+          bindAddress: '127.0.0.1',
+          bindPort: 0,
+          targetAddress: kind == 'dynamic' ? null : '127.0.0.1',
+          targetPort: kind == 'dynamic' ? null : server.port,
+          enabled: enabled,
+          restoreOnReconnect: restore,
+          startAfterConnect: startAfterConnect,
+        );
+        final rules = await rust.saveForwardingRules(
+          hostId: host.id,
+          rules: [
+            rule('auto L', 'local', startAfterConnect: true),
+            rule(
+              'auto disabled',
+              'dynamic',
+              enabled: false,
+              startAfterConnect: true,
+            ),
+            rule('restore only', 'dynamic', restore: true),
+            rule('plain', 'local'),
+          ],
+        );
+        expect(rules, hasLength(4));
+        model.openHost(host);
+        final session = model.focus! as LiveTerminalSession;
+        await waitFor(
+          () =>
+              session.controller.connected || session.controller.error != null,
+          'auto-start SSH',
+        );
+        expect(
+          session.controller.connected,
+          true,
+          reason: session.controller.error,
+        );
+        final id = session.controller.id!,
+            firstGeneration = session.controller.generation;
+        // Only the enabled start-after-connect rule begins on the first
+        // connection; restore-only and plain rules stay untouched.
+        final started = await settledName(id, 'auto L', 'listening');
+        expect(started.generation, firstGeneration);
+        expect(
+          (await rust.terminalForwardings(id: id)).map((r) => r.name).toSet(),
+          {'auto L'},
+          reason: 'no other rule may start implicitly',
+        );
+        await echo(started, server.port);
+        await rust.disconnectTerminal(id: id);
+        await waitFor(
+          () => !session.controller.connected,
+          'auto-start disconnect',
+        );
+        await session.controller.reconnect();
+        await waitFor(
+          () => session.controller.connected,
+          'auto-start reconnect',
+        );
+        final secondGeneration = session.controller.generation;
+        expect(secondGeneration, greaterThan(firstGeneration));
+        // After the explicit reconnect both automatic modes run: the
+        // start-after-connect rule and the restore-only rule.
+        final autoAgain = await settledName(id, 'auto L', 'listening');
+        final restored = await settledName(id, 'restore only', 'listening');
+        expect(autoAgain.generation, secondGeneration);
+        expect(restored.generation, secondGeneration);
+        expect(
+          (await rust.terminalForwardings(id: id)).map((r) => r.name).toSet(),
+          {'auto L', 'restore only'},
+        );
+        await echo(autoAgain, server.port);
+        expect(session.controller.id, id);
+        expect(session.controller.connected, true);
+      } finally {
+        await model.shutdown();
+        model.dispose();
+        for (final socket in sockets.toList()) {
+          socket.destroy();
+        }
+        await accepting.cancel();
+        await server.close();
         await ssh.close();
       }
     },

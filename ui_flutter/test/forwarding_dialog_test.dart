@@ -21,6 +21,7 @@ RuleConfig config({
   targetPort: kind == 'dynamic' ? null : 8080,
   enabled: true,
   restoreOnReconnect: false,
+  startAfterConnect: false,
 );
 
 class FakeGateway implements ForwardingGateway {
@@ -59,6 +60,7 @@ class FakeGateway implements ForwardingGateway {
       targetPort: f.kind == 'dynamic' ? null : int.parse(f.targetPort),
       enabled: f.enabled,
       restoreOnReconnect: f.restoreOnReconnect,
+      startAfterConnect: f.startAfterConnect,
     );
     final saved = await save(host, [
       for (final r in rules)
@@ -91,6 +93,7 @@ class FakeGateway implements ForwardingGateway {
           targetPort: r.targetPort,
           enabled: r.enabled,
           restoreOnReconnect: r.restoreOnReconnect,
+          startAfterConnect: r.startAfterConnect,
         ),
     ];
     return rules;
@@ -430,12 +433,19 @@ void main() {
       await tester.ensureVisible(restore);
       await tester.tap(restore);
       await tester.pumpAndSettle();
+      final autoStart = find.byKey(
+        const ValueKey('forward-start-after-connect'),
+      );
+      await tester.ensureVisible(autoStart);
+      await tester.tap(autoStart);
+      await tester.pumpAndSettle();
       await tester.ensureVisible(save);
       await tester.tap(save);
       await tester.pumpAndSettle();
       expect(gateway.rules.single.name, '私有服务');
       expect(gateway.rules.single.targetPort, 80);
       expect(gateway.rules.single.restoreOnReconnect, true);
+      expect(gateway.rules.single.startAfterConnect, true);
       expect(gateway.starts, isEmpty);
       expect(tester.takeException(), isNull);
     },
@@ -459,7 +469,7 @@ void main() {
       await tester.ensureVisible(save);
       await tester.tap(save);
       await tester.pumpAndSettle();
-      expect(find.text('允许重连后恢复非回环监听？'), findsOneWidget);
+      expect(find.text('允许自动启动非回环监听？'), findsOneWidget);
       await tester.tap(find.text('取消').last);
       await tester.pumpAndSettle();
       expect(gateway.saved, 0);
@@ -469,7 +479,39 @@ void main() {
       await tester.pumpAndSettle();
       expect(gateway.saved, 1);
       expect(gateway.rules.single.restoreOnReconnect, true);
+      expect(gateway.rules.single.startAfterConnect, false);
       expect(gateway.rules.single.bindAddress, '0.0.0.0');
+      expect(gateway.starts, isEmpty);
+      expect(tester.takeException(), isNull);
+    },
+  );
+  testWidgets(
+    'start-after-connect alone also asks before saving a non-loopback listener',
+    (tester) async {
+      final gateway = FakeGateway();
+      await open(tester, gateway);
+      await tester.tap(find.byTooltip('编辑规则'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('forward-bind')),
+        '0.0.0.0',
+      );
+      final autoStart = find.byKey(
+        const ValueKey('forward-start-after-connect'),
+      );
+      await tester.ensureVisible(autoStart);
+      await tester.tap(autoStart);
+      await tester.pumpAndSettle();
+      final save = find.byKey(const ValueKey('forward-save'));
+      await tester.ensureVisible(save);
+      await tester.tap(save);
+      await tester.pumpAndSettle();
+      expect(find.text('允许自动启动非回环监听？'), findsOneWidget);
+      await tester.tap(find.text('允许并保存'));
+      await tester.pumpAndSettle();
+      expect(gateway.saved, 1);
+      expect(gateway.rules.single.startAfterConnect, true);
+      expect(gateway.rules.single.restoreOnReconnect, false);
       expect(gateway.starts, isEmpty);
       expect(tester.takeException(), isNull);
     },

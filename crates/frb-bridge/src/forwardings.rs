@@ -40,6 +40,7 @@ pub struct DraftFields {
     pub target_port: String,
     pub enabled: bool,
     pub restore_on_reconnect: bool,
+    pub start_after_connect: bool,
 }
 pub struct RuleDraft {
     pub revision: u64,
@@ -59,6 +60,7 @@ impl From<hspterm_storage_sync::forwarding_drafts::Draft> for RuleDraft {
                 target_port: fields.target_port,
                 enabled: fields.enabled,
                 restore_on_reconnect: fields.restore_on_reconnect,
+                start_after_connect: fields.start_after_connect,
             }),
         }
     }
@@ -78,6 +80,7 @@ impl DraftFields {
             target_port: self.target_port,
             enabled: self.enabled,
             restore_on_reconnect: self.restore_on_reconnect,
+            start_after_connect: self.start_after_connect,
         })
     }
 }
@@ -132,6 +135,9 @@ pub struct RuleConfig {
     pub target_port: Option<u32>,
     pub enabled: bool,
     pub restore_on_reconnect: bool,
+    /// Starts automatically after every successful connection of the saved
+    /// host (first connect included); never creates SSH by itself.
+    pub start_after_connect: bool,
 }
 impl From<Rule> for RuleConfig {
     fn from(rule: Rule) -> Self {
@@ -150,6 +156,7 @@ impl From<Rule> for RuleConfig {
             target_port: rule.target.map(|t| u32::from(t.port)),
             enabled: rule.enabled,
             restore_on_reconnect: rule.restore_on_reconnect,
+            start_after_connect: rule.start_after_connect,
         }
     }
 }
@@ -181,6 +188,7 @@ impl RuleConfig {
         rule.bind = SocketAddr::new(ip, port);
         rule.enabled = self.enabled;
         rule.restore_on_reconnect = self.restore_on_reconnect;
+        rule.start_after_connect = self.start_after_connect;
         Ok(rule)
     }
 }
@@ -230,6 +238,7 @@ mod tests {
             assert_eq!(rule.bind.port(), 0);
             assert_eq!(rule.kind, ForwardKind::Local);
             assert!(!rule.restore_on_reconnect);
+            assert!(!rule.start_after_connect);
         }
         for address in [
             "0.0.0.0",

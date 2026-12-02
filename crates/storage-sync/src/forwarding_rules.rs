@@ -48,6 +48,11 @@ pub struct Rule {
     pub enabled: bool,
     /// Applies only after an explicit successful manual reconnect, never boot.
     pub restore_on_reconnect: bool,
+    /// Applies after every successful connection of this formally saved host
+    /// (first connect included), not only manual reconnects. Starting never
+    /// creates an SSH connection by itself.
+    #[serde(default)]
+    pub start_after_connect: bool,
 }
 impl Rule {
     pub fn new(name: String, kind: ForwardKind, target: Option<Target>) -> Self {
@@ -59,6 +64,7 @@ impl Rule {
             target,
             enabled: true,
             restore_on_reconnect: false,
+            start_after_connect: false,
         }
     }
     fn valid(&self) -> bool {
@@ -216,6 +222,31 @@ mod tests {
                 port: 443,
             }),
         )
+    }
+    #[test]
+    fn start_after_connect_roundtrips_and_records_written_before_the_field_default_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::create(&dir.path().join("start.vault"), b"synthetic-only").unwrap();
+        let h = host(&mut vault);
+        let mut config = ForwardingConfig::empty(h.id.clone());
+        let mut auto = rule();
+        auto.start_after_connect = true;
+        config.rules.push(auto);
+        config.rules.push(rule());
+        config.save(&mut vault).unwrap();
+        let loaded = ForwardingConfig::load(&mut vault, &h.id).unwrap();
+        assert!(loaded.rules[0].start_after_connect);
+        assert!(!loaded.rules[1].start_after_connect);
+        // A record written before the field existed still opens, defaulted off.
+        let mut legacy = serde_json::to_value(&loaded).unwrap();
+        for rule in legacy["rules"].as_array_mut().unwrap() {
+            rule.as_object_mut().unwrap().remove("start_after_connect");
+        }
+        vault
+            .put(&record_key(&h.id), &serde_json::to_vec(&legacy).unwrap())
+            .unwrap();
+        let reopened = ForwardingConfig::load(&mut vault, &h.id).unwrap();
+        assert!(reopened.rules.iter().all(|r| !r.start_after_connect));
     }
     #[test]
     fn rules_reopen_encrypted_and_copy_between_hosts_with_independent_ids() {
