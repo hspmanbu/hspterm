@@ -41,9 +41,9 @@ import 'model.dart';
 import 'runtime_diagnostics.dart';
 import 'surface.dart';
 import 'queue.dart';
-import 'local_edit_launch.dart';
 import 'file_open_settings.dart';
 import 'file_editor.dart';
+import 'file_preview.dart';
 import 'file_search.dart';
 import 'remote_destination.dart';
 import 'terminal_links.dart';
@@ -652,15 +652,21 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
         sidebarBuilder: (_) => SftpSidebar(
           model: m,
           queueBuilder: (_) => LiveTransferQueue(model: m),
-          onOpenFile: (context, source, file) =>
-              openLocalEdit(context, m, source as LiveTerminalSession, file),
+          // The double-click open action: bounded files get the write-back
+          // local-edit session; larger ones fall back to the original
+          // download-to-temp-and-open semantics (no 16MiB rejection).
+          onOpenFile: (context, source, file) => openRemoteFile(
+            context,
+            m,
+            source as LiveTerminalSession,
+            file,
+            opener: widget.fileOpener,
+          ),
           onSearchFiles: showRemoteFileSearch,
           onTransferTo: (context, source, files, move) =>
               showRemoteDestination(context, m, source, files, move),
           onEditFile: (context, source, file) =>
               showRemoteFileEditor(context, m, source, file),
-          onEditRawFile: (context, source, file) =>
-              showRemoteFileEditor(context, m, source, file, rawMode: true),
           onEditFileWithEncoding: (context, source, file) =>
               showRemoteFileEditor(
                 context,

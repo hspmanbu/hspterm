@@ -9,6 +9,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../prototype/model.dart';
 import '../src/rust/api.dart' as rust;
 import '../src/rust/previews.dart' as data;
+import 'local_edit_launch.dart';
 import 'model.dart';
 
 abstract interface class FilePreviewBackend {
@@ -39,6 +40,27 @@ Future<void> openCachedFile(String path) async {
   )) {
     throw StateError('没有可用的系统关联程序；可使用下载另存');
   }
+}
+
+/// The SFTP double-click open action. Files within the local-edit write-back
+/// bound (maxLocalEditBytes) get the write-back session — download to a temp
+/// copy, open with the system association, watch and re-upload saves. Larger
+/// files do NOT hit that bound: they keep the original double-click semantics
+/// shared with binary/unknown-type files — the preview flow downloads to a
+/// local temp copy and opens it with the system association (its own
+/// large-file confirmation applies), with no upload back.
+Future<void> openRemoteFile(
+  BuildContext context,
+  LiveWorkbenchModel model,
+  LiveTerminalSession source,
+  DemoFile file, {
+  Future<void> Function(String)? opener,
+}) async {
+  if (file.byteSize != null && file.byteSize! > maxLocalEditBytes) {
+    await showFilePreview(context, model, source, file, opener: opener);
+    return;
+  }
+  await openLocalEdit(context, model, source, file);
 }
 
 Future<void> showFilePreview(

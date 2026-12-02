@@ -75,7 +75,6 @@ class SftpSidebar extends StatelessWidget {
     this.onOpenFile,
     this.onEditFile,
     this.onEditFileWithEncoding,
-    this.onEditRawFile,
     this.onSearchFiles,
     this.onTransferTo,
     this.onEditorDrafts,
@@ -85,7 +84,6 @@ class SftpSidebar extends StatelessWidget {
   final RemoteFileOpener? onOpenFile;
   final RemoteFileOpener? onEditFile;
   final RemoteFileOpener? onEditFileWithEncoding;
-  final RemoteFileOpener? onEditRawFile;
   final RemoteBatchDestination? onTransferTo;
   final Future<DemoFile?> Function(BuildContext, TerminalSession)?
   onSearchFiles;
@@ -112,7 +110,6 @@ class SftpSidebar extends StatelessWidget {
                         onOpenFile: onOpenFile,
                         onEditFile: onEditFile,
                         onEditFileWithEncoding: onEditFileWithEncoding,
-                        onEditRawFile: onEditRawFile,
                         onSearchFiles: onSearchFiles,
                         onTransferTo: onTransferTo,
                         onEditorDrafts: onEditorDrafts,
@@ -155,7 +152,6 @@ class FilesPanel extends StatefulWidget {
     this.onOpenFile,
     this.onEditFile,
     this.onEditFileWithEncoding,
-    this.onEditRawFile,
     this.onSearchFiles,
     this.onTransferTo,
     this.onEditorDrafts,
@@ -165,7 +161,6 @@ class FilesPanel extends StatefulWidget {
   final RemoteFileOpener? onOpenFile;
   final RemoteFileOpener? onEditFile;
   final RemoteFileOpener? onEditFileWithEncoding;
-  final RemoteFileOpener? onEditRawFile;
   final RemoteBatchDestination? onTransferTo;
   final Future<DemoFile?> Function(BuildContext, TerminalSession)?
   onSearchFiles;
@@ -1463,19 +1458,13 @@ class _FilesPanelState extends State<FilesPanel> {
       MenuItemButton(
         style: _menuItemStyle(context),
         onPressed: () => _dispatchFileAction('edit'),
-        child: const Text('编辑'),
+        child: const Text('使用内置编辑器编辑'),
       ),
     if (widget.onEditFileWithEncoding != null)
       MenuItemButton(
         style: _menuItemStyle(context),
         onPressed: () => _dispatchFileAction('edit-encoding'),
         child: const Text('按指定编码编辑…'),
-      ),
-    if (widget.onEditRawFile != null)
-      MenuItemButton(
-        style: _menuItemStyle(context),
-        onPressed: () => _dispatchFileAction('edit-raw'),
-        child: const Text('外部编辑大文件…'),
       ),
     for (final move in [false, true])
       SubmenuButton(
@@ -1718,13 +1707,10 @@ class _FilesPanelState extends State<FilesPanel> {
         if (row != null) open(row);
       case 'edit':
         final editor = widget.onEditFile;
-        if (editor != null) run(editor(context, p, row!));
+        if (editor != null && row != null) run(editor(context, p, row));
       case 'edit-encoding':
         final editor = widget.onEditFileWithEncoding;
-        if (editor != null) run(editor(context, p, row!));
-      case 'edit-raw':
-        final editor = widget.onEditRawFile;
-        if (editor != null) run(editor(context, p, row!));
+        if (editor != null && row != null) run(editor(context, p, row));
       case 'copy-to':
       case 'move-to':
         final transfer = widget.onTransferTo;

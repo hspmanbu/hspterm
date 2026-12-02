@@ -14,6 +14,7 @@ import 'package:hspterm/prototype/model.dart' show WorkPage;
 import 'package:hspterm/prototype/files.dart' show FilesPanel;
 import 'package:hspterm/workbench/model.dart';
 import 'package:hspterm/workbench/queue.dart';
+import 'package:hspterm/workbench/file_editor.dart' show showRemoteFileEditor;
 import 'package:hspterm/src/rust/api.dart' as rust;
 import 'package:hspterm/src/rust/transfers.dart' show TransferPreferences;
 
@@ -495,7 +496,7 @@ void main() {
             buttons: kSecondaryMouseButton,
           );
           await tester.pumpAndSettle();
-          await tester.tap(find.text('编辑').last);
+          await tester.tap(find.text('使用内置编辑器编辑').last);
           await editorReady();
           const savedText = 'GTK 保存 中文 é 😀\nsecond line\n';
           await tester.enterText(
@@ -674,14 +675,14 @@ void main() {
               reason: contextClick.stderr.toString(),
             );
             await waitEditor(
-              () async => find.text('编辑').evaluate().isNotEmpty,
+              () async => find.text('使用内置编辑器编辑').evaluate().isNotEmpty,
               'real native mouse file context menu',
             );
           } finally {
             binding.shouldPropagateDevicePointerEvents = previousDeviceEvents;
           }
           await tester.pumpAndSettle();
-          await tester.tap(find.text('编辑').last);
+          await tester.tap(find.text('使用内置编辑器编辑').last);
           await editorReady();
           final launcher = await Directory.systemTemp.createTemp(
             'hspterm-vault-ui-external-',
@@ -873,12 +874,21 @@ void main() {
           await model.loadDirectory(active, active.path, remember: false);
           await tester.pumpAndSettle();
           await tester.ensureVisible(find.text('large raw 中文.txt'));
-          await tester.tap(
-            find.text('large raw 中文.txt'),
-            buttons: kSecondaryMouseButton,
+          // The explicit “外部编辑大文件…” context-menu entry was removed;
+          // the byte-preserving raw editor flow itself is unchanged, so this
+          // section enters it directly to keep exercising the GTK raw path.
+          final largeRawFile = active.files.firstWhere(
+            (f) => f.name == 'large raw 中文.txt',
           );
-          await tester.pumpAndSettle();
-          await tester.tap(find.text('外部编辑大文件…'));
+          unawaited(
+            showRemoteFileEditor(
+              tester.element(find.byType(Scaffold).first),
+              model,
+              active,
+              largeRawFile,
+              rawMode: true,
+            ),
+          );
           await waitEditor(
             () async => find
                 .byKey(const ValueKey('editor-raw-body'))

@@ -23,7 +23,11 @@ import '../run_log.dart';
 import '../src/rust/api.dart' as rust;
 import 'model.dart';
 
-const _maxEditBytes = 16 * 1024 * 1024;
+/// Byte bound for the double-click local-edit write-back session: the whole
+/// round trip (temp copy, digest, upload snapshot) is designed around files
+/// of at most this size. Larger double-clicks fall back to the original
+/// download-and-open semantics (see openRemoteFile in file_preview.dart).
+const int maxLocalEditBytes = 16 * 1024 * 1024;
 
 /// Incremental content fingerprint (round-11 P0): two independently seeded
 /// 64-bit FNV-1a lanes plus the byte length, fed in fixed 1 MiB chunks so
@@ -443,8 +447,11 @@ class LocalEditSession extends ChangeNotifier {
     if (file.folder || file.symlink) {
       throw StateError('本地编辑仅支持普通文件');
     }
-    if (file.byteSize != null && file.byteSize! > _maxEditBytes) {
-      throw StateError('超过16MiB的文件请使用外部大文件编辑');
+    if (file.byteSize != null && file.byteSize! > maxLocalEditBytes) {
+      // The write-back session itself stays bounded; callers routing the
+      // double-click open action should send larger files down the
+      // download-and-open flow (openRemoteFile) instead of showing this.
+      throw StateError('超过16MiB的文件请双击下载后用本机程序打开');
     }
     // Each task owns its own temp directory and keeps the ORIGINAL file
     // name inside it (sanitized only for characters the local OS cannot
@@ -843,7 +850,7 @@ class LocalEditSession extends ChangeNotifier {
         final bytes = await input.read(1024 * 1024);
         if (bytes.isEmpty) break;
         copied += bytes.length;
-        if (copied > _maxEditBytes) throw StateError('本地编辑超过16MiB；原草稿保留');
+        if (copied > maxLocalEditBytes) throw StateError('本地编辑超过16MiB；原草稿保留');
         await output.writeFrom(bytes);
       }
       await input.close();

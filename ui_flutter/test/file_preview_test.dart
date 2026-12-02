@@ -6,6 +6,8 @@ import 'package:hspterm/prototype/design.dart';
 import 'package:hspterm/prototype/model.dart';
 import 'package:hspterm/src/rust/previews.dart' as data;
 import 'package:hspterm/workbench/file_preview.dart';
+import 'package:hspterm/workbench/local_edit_launch.dart'
+    show maxLocalEditBytes;
 import 'package:hspterm/workbench/model.dart';
 
 import 'support/fake_backend.dart';
@@ -241,6 +243,95 @@ void main() {
       expect(launches, 2);
       expect(backend.cancels, 0);
       expect(find.byType(FilePreviewDialog), findsNothing);
+    },
+  );
+  LiveTerminalSession connectedSource(FakeBackend backend) {
+    final source = LiveTerminalSession(
+      'source',
+      DemoHost('fixture', 'Fixture', 'fixture.invalid', '未分组'),
+      backend,
+    );
+    source.controller
+      ..id = 1
+      ..phase = 'Connected'
+      ..generation = 4;
+    source.path = '/files';
+    return source;
+  }
+
+  Future<void> pumpContext(
+    WidgetTester tester,
+    void Function(BuildContext) capture,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) {
+              capture(context);
+              return const SizedBox();
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  testWidgets(
+    'double-click routing sends over-limit files to the preview flow',
+    (tester) async {
+      final model = DeferredCacheModel();
+      final backend = FakeBackend();
+      final source = connectedSource(backend);
+      // Not part of the shown listing, so the preview flow rejects it with
+      // its own staleness error — proving a large double-click never reaches
+      // the 16MiB-bounded write-back session (which would fail differently).
+      final file = DemoFile(
+        '/files/large.bin',
+        'large.bin',
+        byteSize: maxLocalEditBytes + 1,
+      );
+      late BuildContext context;
+      await pumpContext(tester, (c) => context = c);
+      await expectLater(
+        openRemoteFile(context, model, source, file),
+        throwsA(predicate((e) => '$e'.contains('目录内容已更新'))),
+      );
+      await source.controller.shutdown();
+      source.controller.dispose();
+      await model.shutdown();
+      model.dispose();
+      await tester.pumpWidget(const SizedBox());
+      expect(tester.takeException(), isNull);
+    },
+  );
+  testWidgets(
+    'double-click routing keeps bounded files on the write-back flow',
+    (tester) async {
+      final model = DeferredCacheModel();
+      final backend = FakeBackend();
+      final source = connectedSource(backend);
+      // A symlinked file is rejected by the local-edit session itself; the
+      // routing must have chosen that flow, not the preview dialog.
+      final file = DemoFile(
+        '/files/link.txt',
+        'link.txt',
+        byteSize: 5,
+        symlink: true,
+      );
+      source.directories[source.path] = [file];
+      late BuildContext context;
+      await pumpContext(tester, (c) => context = c);
+      await openRemoteFile(context, model, source, file);
+      await tester.pump();
+      expect(find.textContaining('本地编辑打开失败'), findsOneWidget);
+      expect(find.byType(FilePreviewDialog), findsNothing);
+      await source.controller.shutdown();
+      source.controller.dispose();
+      await model.shutdown();
+      model.dispose();
+      await tester.pumpWidget(const SizedBox());
+      expect(tester.takeException(), isNull);
     },
   );
 }

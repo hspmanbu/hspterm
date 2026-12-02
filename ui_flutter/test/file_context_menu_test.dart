@@ -302,14 +302,14 @@ void main() {
         );
         await tester.pump(const Duration(milliseconds: 160));
         expect(
-          find.text('编辑'),
+          find.text('使用内置编辑器编辑'),
           findsNothing,
           reason: 'a modal route must not interrupt the held pointer sequence',
         );
         await pointer.up();
         await tester.pumpAndSettle();
-        expect(find.text('编辑'), findsOneWidget);
-        await tester.tap(find.text('编辑'));
+        expect(find.text('使用内置编辑器编辑'), findsOneWidget);
+        await tester.tap(find.text('使用内置编辑器编辑'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Close fixture'));
         await tester.pumpAndSettle();

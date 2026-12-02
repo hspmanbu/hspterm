@@ -28,7 +28,6 @@ void main() {
               pane: m.focus!,
               onEditFile: opener,
               onEditFileWithEncoding: opener,
-              onEditRawFile: opener,
             ),
           ),
         ),
@@ -40,9 +39,11 @@ void main() {
       buttons: kSecondaryMouseButton,
     );
     await tester.pumpAndSettle();
-    for (final label in ['编辑', '按指定编码编辑…', '外部编辑大文件…']) {
+    for (final label in ['使用内置编辑器编辑', '按指定编码编辑…']) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
+    // The removed explicit large-file raw entry must not reappear.
+    expect(find.text('外部编辑大文件…'), findsNothing);
     // All visible menu items share one explicit style: same minimum height
     // and one hover background rule (the conditional entries were the
     // round-9 stragglers).
