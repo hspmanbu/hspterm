@@ -33,15 +33,19 @@ bool _rowBlank(List<RenderCell> row) {
 /// every unproved case fails closed: no keys are sent, and programs that
 /// never entered raw mode cannot echo them as literal `^[[C` noise.
 ///
-/// An unproved click qualifies only when the visible caret shares its row
-/// (readline edits one line), nothing is painted below that row (the input
-/// line is the bottom-most content, not a full-screen application), and the
-/// caret ends the row's text (a line awaiting input; a caret sitting
-/// mid-text needs proof that the foreground program is the line editor).
-/// A [ConfirmedCaretEdit] region proves the clicked span is echoed input and
-/// allows crossing its rows. [shellProof] is the plain-shell integration
-/// proof, or a tmux pane whose foreground command is a shell; [chromeBelow]
-/// lets terminal chrome (tmux's status line) sit under the input row.
+/// An unproved click qualifies when the visible caret shares its row
+/// (readline edits one line) and nothing is painted below that row (the
+/// input line is the bottom-most content, not a full-screen application).
+/// The caret may sit mid-text: after the first positioning click — or any
+/// arrow-key walk — it always does, so demanding blank text right of it
+/// would allow exactly one click per prompt before the gate sealed itself
+/// shut. A [ConfirmedCaretEdit] region proves the clicked span is echoed
+/// input and allows crossing its rows. [shellProof] is the plain-shell
+/// integration proof, or a tmux pane whose foreground command is a shell;
+/// a proved line editor is trusted even when the rows below the caret are
+/// not blank (background-job output), so it waives the shape check.
+/// [chromeBelow] lets terminal chrome (tmux's status line) sit under the
+/// input row.
 bool caretClickTargetsInputLine(
   List<List<RenderCell>> rows,
   Point<int> cursor,
@@ -54,16 +58,12 @@ bool caretClickTargetsInputLine(
   final verified =
       edit != null && edit.contains(rows, cursor) && edit.contains(rows, click);
   if (verified) return true;
+  // Cross-row walks stay gated on the verified edit region alone.
   if (click.y != cursor.y) return false;
-  if (!chromeBelow) {
+  if (!chromeBelow && !shellProof) {
     for (var y = cursor.y + 1; y < rows.length; y++) {
       if (!_rowBlank(rows[y])) return false;
     }
-  }
-  if (shellProof) return true;
-  final row = rows[cursor.y];
-  for (var x = cursor.x; x < row.length; x++) {
-    if (row[x].text.trim().isNotEmpty) return false;
   }
   return true;
 }

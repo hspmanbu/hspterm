@@ -173,15 +173,18 @@ void main() {
       caretClickTargetsInputLine(prompt, caret, const Point(2, 0)),
       isTrue,
     );
-    // A caret sitting mid-text needs the shell proof, not just the shape.
+    // A caret sitting mid-text — where the first click leaves it — still
+    // targets the input line: the input-line shape is the qualification,
+    // not the caret resting at the row's text end.
     final midline = [
       [cell('a'), cell('b'), cell('c'), cell('d'), cell(' '), cell(' ')],
       [cell(' '), cell(' '), cell(' '), cell(' '), cell(' '), cell(' ')],
     ];
     expect(
       caretClickTargetsInputLine(midline, const Point(1, 0), const Point(3, 0)),
-      isFalse,
+      isTrue,
     );
+    // With the shell proof the same mid-text click is authorized as well.
     expect(
       caretClickTargetsInputLine(
         midline,
@@ -192,7 +195,8 @@ void main() {
       isTrue,
     );
     // Output painted below the caret row marks a full-screen application;
-    // terminal chrome (tmux status line) below it does not.
+    // terminal chrome (tmux status line) below it does not, and neither does
+    // a shell integration proof (background-job output under the prompt).
     final painted = [
       [cell('m'), cell('e'), cell('n'), cell('u'), cell(' '), cell(' ')],
       [cell('n'), cell('a'), cell('m'), cell('e'), cell(' '), cell(' ')],
@@ -208,6 +212,15 @@ void main() {
         const Point(5, 1),
         const Point(2, 1),
         chromeBelow: true,
+      ),
+      isTrue,
+    );
+    expect(
+      caretClickTargetsInputLine(
+        painted,
+        const Point(5, 1),
+        const Point(2, 1),
+        shellProof: true,
       ),
       isTrue,
     );
@@ -375,6 +388,81 @@ void main() {
     // Clicking inside the typed input still moves the line editor's caret.
     await click(at(2, 2));
     expect(backend.keys.map((input) => input.key), List.filled(2, 'ArrowLeft'));
+
+    await tester.pumpWidget(const SizedBox());
+    controller.dispose();
+  });
+
+  testWidgets('a second click after the caret moved mid-line still moves', (
+    tester,
+  ) async {
+    final backend = FakeBackend();
+    final controller = TerminalController(backend);
+    await controller.start();
+    controller.phase = 'Connected';
+    controller.generation = 1;
+    // Plain bash or tmux: no shell-integration proof, just the input-line
+    // shape at the bottom of the screen.
+    final key = GlobalKey<TerminalViewState>();
+    controller.applyFrame(
+      frame([
+        cell(r'$'),
+        cell(' '),
+        cell('h'),
+        cell('i'),
+        ...List.generate(4, (_) => cell(' ')),
+      ], cursorColumn: 4),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TerminalView(key: key, controller: controller),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final origin = tester.getTopLeft(find.byType(TerminalView));
+    final cellSize = key.currentState!.cellSize;
+    Offset at(int column, int row) =>
+        origin +
+        Offset((column + .5) * cellSize.width, (row + .5) * cellSize.height);
+    Future<void> click(Offset position) async {
+      final gesture = await tester.startGesture(
+        position,
+        kind: ui.PointerDeviceKind.mouse,
+        buttons: kPrimaryMouseButton,
+      );
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+    }
+
+    // First click positions the caret mid-line…
+    await click(at(2, 0));
+    expect(backend.keys.map((input) => input.key), List.filled(2, 'ArrowLeft'));
+    // …and the echo leaves it there: typed text to its right.
+    controller.applyFrame(
+      frame(
+        [
+          cell(r'$'),
+          cell(' '),
+          cell('h'),
+          cell('i'),
+          ...List.generate(4, (_) => cell(' ')),
+        ],
+        cursorColumn: 2,
+        revision: 2,
+      ),
+    );
+    await tester.pumpAndSettle();
+    // The second click must still position instead of demanding manual
+    // arrow keys to walk the caret back to the line end first.
+    await click(at(3, 0));
+    expect(
+      backend.keys.where((input) => input.key == 'ArrowRight'),
+      hasLength(1),
+    );
+    expect(backend.keys, hasLength(3));
 
     await tester.pumpWidget(const SizedBox());
     controller.dispose();
@@ -562,7 +650,7 @@ void main() {
     c.dispose();
   });
   test(
-    'tmux caret steps need the pane shell proof for a mid-line caret',
+    'tmux mid-line caret click moves without the pane shell proof',
     () async {
       final backend = PointerBackend()..route = 'handled';
       final c = TerminalController(backend);
@@ -580,18 +668,22 @@ void main() {
           cell(' '),
         ], cursorColumn: 1);
         c.applyFrame(original);
-        // The pane runs a non-shell program (a plain CLI): the caret sits
-        // mid-text with no proof, so the click cannot become key presses.
+        // The pane runs a non-shell program (a plain CLI) and the caret
+        // sits mid-text, typed input to its right. The same-row input-line
+        // shape still qualifies the click: one click per prompt was the
+        // over-tightened behavior this replaces. Only the guarded remote
+        // script may act, never local keys.
         c.reportTmuxShell('%3', false);
         await c.clickTmuxCursor(
           original,
           const Point(3, 0),
           mouseForwarded: false,
         );
-        expect(backend.clicks.single.$4.steps, 0);
+        expect(backend.clicks.single.$4.steps, 2);
         expect(backend.keys, isEmpty);
         expect(backend.mouseActions, isEmpty);
-        // The pane reporting its foreground shell authorizes the move.
+        // The pane reporting its foreground shell authorizes it too; the
+        // proof just also vouches for unshaped panes.
         c.reportTmuxShell('%3', true);
         await c.clickTmuxCursor(
           original,

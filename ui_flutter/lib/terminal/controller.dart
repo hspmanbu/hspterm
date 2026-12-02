@@ -891,7 +891,9 @@ class TerminalController extends ChangeNotifier {
         // Only a click on the current input line may become caret keys: a
         // program that never entered raw mode would echo them literally as
         // `^[[C` text. Alternate-screen TUIs, full-screen painters and
-        // cross-row output walks all fail closed here.
+        // cross-row output walks all fail closed here. The caret may sit
+        // mid-line (one click in, it always does); a proven shell or
+        // bracketed-paste edit region additionally vouches for the line.
         if (!_caretClickEditsInput(frame, cell)) {
           return;
         }
@@ -1094,10 +1096,10 @@ class TerminalController extends ChangeNotifier {
         row: cell.y,
         cursorColumn: frame.cursorColumn,
         cursorRow: frame.cursorRow,
-        // Same input-line proof as the plain-shell path: the inner
-        // application must look like a line editor awaiting input, else the
-        // pane's program would echo the keys literally. The status line
-        // under the pane is chrome, not program output. Inner mouse
+        // Same input-line proof as the plain-shell path: the pane's program
+        // must look like a line editor's input row (same row, shape-checked
+        // unless proved), else it would echo the keys literally. The status
+        // line under the pane is chrome, not program output. Inner mouse
         // applications route 'mouse' before steps are consulted.
         steps:
             frame.cursorVisible &&
