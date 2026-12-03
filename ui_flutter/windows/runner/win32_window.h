@@ -99,4 +99,21 @@ class Win32Window {
   HWND child_content_ = nullptr;
 };
 
+// Stuck-Alt repair (see win32_window.cpp for the full scenario): synthesizes
+// a KEYUP for every Alt key this thread's logical key state still reports as
+// down, clearing this thread's GetKeyState bits, DefWindowProc's menu mode
+// and the Flutter engine's Dart-side modifier tracking together. No-op when
+// no Alt is logically down or this thread owns no focus window.
+// [UNVERIFIED native/platform] authored and statically checked on Linux;
+// needs a real Windows 11 machine to validate.
+void ReleaseStuckAlt();
+
+// Foreground-restore repair: brings |window| to the foreground even when the
+// Windows foreground lock denies a plain SetForegroundWindow from a
+// non-foreground process, escalating through the AttachThreadInput trick and
+// falling back to the plain policy call. See win32_window.cpp.
+// [UNVERIFIED native/platform] authored and statically checked on Linux;
+// needs a real Windows 11 machine to validate.
+bool ForceForegroundWindow(HWND window);
+
 #endif  // RUNNER_WIN32_WINDOW_H_

@@ -113,6 +113,15 @@ LRESULT CALLBACK FlutterWindow::ChildWindowProc(HWND window, UINT message,
     const POINT screen = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
     if (owner->FrameHitTest(screen) != HTCLIENT) return HTTRANSPARENT;
   }
+  if (message == WM_SETFOCUS) {
+    // Second release point for the stuck-Alt repair: the Flutter view gets
+    // WM_SETFOCUS from WM_ACTIVATE's SetFocus, from clicks inside the view and
+    // from programmatic restores — timing the WM_ACTIVATE branch alone does
+    // not cover. ReleaseStuckAlt is a no-op unless an Alt key is logically
+    // stuck down, and duplicate KEYUPs are harmless (a released Alt stays
+    // released). [UNVERIFIED native/platform]
+    ReleaseStuckAlt();
+  }
   if (message == WM_NCDESTROY) RemoveWindowSubclass(window, ChildWindowProc, id);
   return DefSubclassProc(window, message, wparam, lparam);
 }
@@ -273,10 +282,15 @@ bool FlutterWindow::OnCreate() {
     } else if (method == "maximize") {
       ShowWindow(window, IsZoomed(window) ? SW_RESTORE : SW_MAXIMIZE);
     } else if (method == "activate") {
-      // Explicit notification click only. Respect Windows foreground policy;
-      // no AttachThreadInput/topmost tricks and no extra window or SSH root.
-      if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
-      if (GetForegroundWindow() != window && !SetForegroundWindow(window)) {
+      // Explicit notification click only. This reverses the earlier policy
+      // note: the plain SetForegroundWindow is intermittently denied by the
+      // Windows foreground lock (the click that licensed the activation is
+      // usually consumed by the time this channel message runs), leaving the
+      // window restored but not frontmost. ForceForegroundWindow escalates
+      // through the AttachThreadInput trick and falls back to the plain call;
+      // still no helper window, no topmost flashing and no SSH root.
+      // [UNVERIFIED native/platform]
+      if (!ForceForegroundWindow(window)) {
         result->Error("window_activate", "终端已定位，但Windows未允许激活窗口"); return;
       }
     } else if (method == "drag") {

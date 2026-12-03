@@ -32,33 +32,39 @@ static int g_active_window_count = 0;
 using EnableNonClientDpiScaling = BOOL __stdcall(HWND hwnd);
 
 // A modifier pressed while focus moves to another window leaves THIS thread's
-// logical key state (GetKeyState) holding the key down: the KEYUP was
-// delivered to the new foreground thread. After the focus returns, every key
-// the Flutter engine forwards still carries the Alt modifier (the engine packs
-// GetKeyState(VK_MENU/VK_LMENU/VK_RMENU)), and DefWindowProc menu handling
-// behaves as if Alt were held. Pressing Alt once fixes it because the real
-// press/release rewrites the state; the runner must synthesize that release.
-// True when the logical state still reports |key| down while the physical
-// (asynchronous) state is up.
-bool IsKeyLogicallyStuck(int key) {
-  return (GetKeyState(key) & 0x8000) != 0 &&
-         (GetAsyncKeyState(key) & 0x8000) == 0;
+// logical key state (GetKeyState) holding the key down: the physical KEYUP
+// was delivered to the new foreground thread — or arrived while the engine
+// was discarding input during the focus transition and was dropped — so no
+// release ever reaches this thread again. After the focus returns, every key
+// the Flutter engine forwards still carries the Alt modifier (the engine
+// packs GetKeyState(VK_MENU/VK_LMENU/VK_RMENU)) and DefWindowProc menu
+// handling behaves as if Alt were held, so the refocused window cannot be
+// typed into until the user manually presses and releases Alt. The
+// focus-boundary hooks below synthesize that release instead: on
+// deactivation, on re-activation and on WM_SETFOCUS.
+//
+// The old GetAsyncKeyState "is the key physically up?" guard was removed on
+// purpose: when the user keeps Alt physically down across the focus change
+// (Alt+Tab, taskbar restore while Alt is still held) the guard skipped
+// exactly the case whose later physical KEYUP then got lost, which is the
+// residual stickiness users still saw after the previous WM_ACTIVATE fix.
+// Synthesizing a KEYUP while the physical key is still down is safe: the real
+// release later produces one redundant KEYUP that every layer treats as a
+// no-op once the logical state is already up.
+// [UNVERIFIED native/platform] authored and statically checked on Linux;
+// needs a real Windows 11 machine to validate end to end.
+bool IsKeyLogicallyDown(int key) {
+  return (GetKeyState(key) & 0x8000) != 0;
 }
 
-// Clears a sticky Alt without touching a physically held one. The injected
-// KEYUP walks the real input queue, so it also reaches the focused Flutter
-// view as WM_SYSKEYUP and clears the engine's own modifier tracking. Call
-// only when keyboard focus already sits in this thread, otherwise the
-// synthesized event would be delivered to another window.
-void ReleaseStuckAlt() {
-  if (GetFocus() == nullptr) {
-    return;
-  }
-  // VK_MENU plus both handed variants: Windows keeps separate state bits and
-  // the engine reads all three when packing Flutter modifiers. A key that is
-  // physically held (real release still pending) is left alone.
+// Sends one synthesized KEYUP per Alt key this thread's logical state holds
+// down; when |direct_view| is not null, additionally posts the matching
+// WM_SYSKEYUP straight to that window. VK_MENU plus both handed variants:
+// Windows keeps separate state bits and the engine reads all three when
+// packing Flutter modifiers.
+void SynthesizeAltKeyups(HWND direct_view) {
   for (const int key : {VK_LMENU, VK_RMENU, VK_MENU}) {
-    if (!IsKeyLogicallyStuck(key)) {
+    if (!IsKeyLogicallyDown(key)) {
       continue;
     }
     INPUT input = {};
@@ -66,7 +72,36 @@ void ReleaseStuckAlt() {
     input.ki.wVk = static_cast<WORD>(key);
     input.ki.dwFlags = KEYEVENTF_KEYUP;
     SendInput(1, &input, sizeof(input));
+    if (direct_view != nullptr) {
+      // SendInput is translated by the raw-input thread asynchronously, so it
+      // only reaches |direct_view| if the OS focus is still there by the time
+      // it is dispatched. The posted WM_SYSKEYUP is deterministic: this
+      // thread's own message loop delivers it to the child view even after
+      // the focus has moved on, and it is what actually clears the engine's
+      // Dart-side modifier tracking. Best effort, so ignore the return value.
+      // The high word mirrors a real Alt release: scan code, extended-key
+      // flag (right Alt), context bit (Alt), previous state, transition.
+      const WORD high = static_cast<WORD>(MapVirtualKeyW(key, MAPVK_VK_TO_VSC)) |
+                        (key == VK_RMENU ? 0x0100 : 0) | 0xE000;
+      PostMessage(direct_view, WM_SYSKEYUP, static_cast<WPARAM>(key),
+                  MAKELPARAM(1, high));
+    }
   }
+}
+
+// WM_ACTIVATE(WA_INACTIVE) path: while the keyboard focus still belongs to
+// this thread (WM_KILLFOCUS completes the hand-off after WM_ACTIVATE),
+// release any logically-held Alt BEFORE the delivery of input moves to the
+// new foreground thread — the release then reaches this window's own child
+// view, and the already-completed Alt+Tab / taskbar switch itself is
+// unaffected. If the focus has already moved on, this is a no-op and the
+// re-activation and WM_SETFOCUS hooks still clean up once the focus returns.
+void ReleaseAltBeforeDeactivation() {
+  const HWND focus = GetFocus();
+  if (focus == nullptr) {
+    return;
+  }
+  SynthesizeAltKeyups(focus);
 }
 
 // Scale helper to convert logical scaler values to physical using passed in
@@ -92,6 +127,73 @@ void EnableFullDpiSupportIfAvailable(HWND hwnd) {
 }
 
 }  // namespace
+
+// Clears a sticky Alt now (see IsKeyLogicallyDown above for the scenario):
+// the injected KEYUP walks the real input queue, so — once keyboard focus
+// sits in this thread — it also reaches the focused Flutter view as
+// WM_SYSKEYUP and clears the engine's own modifier tracking. Call only when
+// keyboard focus already sits in this thread, otherwise the synthesized
+// event would be delivered to another window. Declared in win32_window.h so
+// FlutterWindow's child-view subclass can run it again on WM_SETFOCUS.
+// [UNVERIFIED native/platform] authored and statically checked on Linux;
+// needs a real Windows 11 machine to validate.
+void ReleaseStuckAlt() {
+  if (GetFocus() == nullptr) {
+    return;
+  }
+  SynthesizeAltKeyups(nullptr);
+}
+
+// Brings |window| to the foreground even when the Windows foreground lock
+// would deny a plain SetForegroundWindow call from a non-foreground process.
+// Windows licenses foreground changes to the process that received the last
+// user input; by the time the runner handles a programmatic restore (the
+// 'activate' channel entry), that license has typically been spent elsewhere
+// and the plain call only flashes the taskbar. Attaching this thread to the
+// current foreground thread's input queue (the canonical self-onto-foreground
+// form; either direction ends up with one shared queue) makes Windows treat
+// both threads as one input context, which re-licenses the activation. While
+// attached, SetForegroundWindow runs first and BringWindowToTop /
+// SetWindowPos(HWND_TOP) act as backstops; the queue is always detached again
+// immediately afterwards — a lingering shared input queue would couple this
+// thread's message pumping to another process. When attaching is impossible
+// (no foreground window, own thread, or attach denied — e.g. an elevated or
+// UWP foreground), the plain policy call remains as the fallback, preserving
+// the previous behavior and its error reply.
+// Deliberately NOT called from WM_ACTIVATE handling: attaching input queues
+// while the activating thread is blocked mid-activation-sequence inside this
+// window proc risks an input-queue deadlock, and fighting the deactivation is
+// exactly the taskbar-steal bug 7496b12 fixed.
+// [UNVERIFIED native/platform] authored and statically checked on Linux;
+// needs a real Windows 11 machine to validate.
+bool ForceForegroundWindow(HWND window) {
+  if (window == nullptr) {
+    return false;
+  }
+  if (IsIconic(window)) {
+    ShowWindow(window, SW_RESTORE);
+  }
+  if (GetForegroundWindow() == window) {
+    return true;
+  }
+  const HWND foreground = GetForegroundWindow();
+  const DWORD foreground_thread =
+      foreground != nullptr ? GetWindowThreadProcessId(foreground, nullptr) : 0;
+  const DWORD current_thread = GetCurrentThreadId();
+  if (foreground_thread != 0 && foreground_thread != current_thread &&
+      AttachThreadInput(current_thread, foreground_thread, TRUE) != FALSE) {
+    if (SetForegroundWindow(window) == FALSE) {
+      BringWindowToTop(window);
+    }
+    if (GetForegroundWindow() != window) {
+      SetWindowPos(window, HWND_TOP, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    }
+    AttachThreadInput(current_thread, foreground_thread, FALSE);
+    return GetForegroundWindow() == window;
+  }
+  return SetForegroundWindow(window) != FALSE;
+}
 
 // Manages the Win32Window's window class registration.
 class WindowClassRegistrar {
@@ -253,18 +355,29 @@ Win32Window::MessageHandler(HWND hwnd,
       // treats this app as if it still owned the foreground, so later taskbar
       // clicks no longer raise the window. Only redirect focus on actual
       // activation (same policy as the engine's HostWindow::HandleWindowActivation).
-      //
-      // Deactivation cannot clear a stuck modifier: injected input goes to the
-      // NEW foreground thread, and the pinned Flutter engine (3.47,
-      // deb287481e) exposes no embedder API to reset keyboard modifier state
-      // (WM_KILLFOCUS only maps to a lifecycle event there). The correction
-      // below therefore runs on re-activation instead.
-      if (LOWORD(wparam) != WA_INACTIVE && child_content_ != nullptr) {
+      if (LOWORD(wparam) == WA_INACTIVE) {
+        // While the keyboard focus still belongs to this thread (WM_KILLFOCUS
+        // completes the hand-off after WM_ACTIVATE), release any logically
+        // held Alt BEFORE the input delivery moves to the new foreground
+        // thread: the synthesized KEYUP plus the directly posted WM_SYSKEYUP
+        // both reach this window's own child view, so both the thread key
+        // state and the engine's Dart-side modifier tracking clear even
+        // though the later physical Alt release goes to the new foreground
+        // window. The already-completed Alt+Tab / taskbar switch is not
+        // affected. The pinned Flutter engine (3.47, deb287481e) exposes no
+        // embedder API to reset keyboard modifier state (WM_KILLFOCUS only
+        // maps to a lifecycle event there), so the runner synthesizes the
+        // events itself. [UNVERIFIED native/platform]
+        ReleaseAltBeforeDeactivation();
+      } else if (child_content_ != nullptr) {
         SetFocus(child_content_);
         // Only after focus moved into this thread: an Alt-up lost while
         // another window had focus (Alt+Tab, taskbar restore) leaves the
         // sticky state this clears, and the synthesized KEYUP is delivered to
-        // the child view the line above just focused.
+        // the child view the line above just focused. The child view's
+        // WM_SETFOCUS handler (FlutterWindow::ChildWindowProc) runs the same
+        // release during that SetFocus; the duplicate KEYUPs are harmless
+        // because a released Alt stays released. [UNVERIFIED native/platform]
         ReleaseStuckAlt();
       }
       return 0;
