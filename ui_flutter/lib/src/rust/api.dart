@@ -1199,6 +1199,36 @@ Future<String> uploadClipboardImage({
   localPath: localPath,
 );
 
+/// Explicit user file paste: an already-collected local file is uploaded under
+/// its own name into the session's current SFTP directory (never /tmp and
+/// never a shell command). Multiple files each call this once, sequentially.
+Future<String> uploadClipboardFile({
+  required int id,
+  required int generation,
+  required String localPath,
+  required String name,
+  required String directory,
+}) => RustLib.instance.api.crateApiUploadClipboardFile(
+  id: id,
+  generation: generation,
+  localPath: localPath,
+  name: name,
+  directory: directory,
+);
+
+/// Types the uploaded file paths into the terminal exactly once, as ordinary
+/// quoted paste input (never executed). Each path is validated independently;
+/// only absolute remote paths from this app's own uploads are accepted.
+Future<void> pasteClipboardFilePaths({
+  required int id,
+  required int generation,
+  required List<String> paths,
+}) => RustLib.instance.api.crateApiPasteClipboardFilePaths(
+  id: id,
+  generation: generation,
+  paths: paths,
+);
+
 Future<void> sftpCreateDirectory({
   required int id,
   required String path,

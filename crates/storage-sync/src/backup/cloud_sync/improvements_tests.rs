@@ -480,3 +480,189 @@ fn drive_account_rotation_keeps_the_source_binding_replacement_breaks_it() {
     };
     assert!(!base.same_binding(&retargeted));
 }
+
+#[test]
+fn four_twelve_race_exhaustion_is_a_remote_race_not_a_local_source_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = vault(dir.path(), "race-peer.vault");
+    let mut b = vault(dir.path(), "race-local.vault");
+    journal::enable(&mut a).unwrap();
+    journal::enable(&mut b).unwrap();
+    // Distinct endpoints so the local host is NOT adopted into the peer's
+    // identity: both hosts must survive the eventual merged publication.
+    let own = |v: &mut Vault, name: &str, address: &str| {
+        Repository::new(v)
+            .save(
+                HostRecord::new(
+                    name.into(),
+                    address.into(),
+                    "fixture".into(),
+                    AuthMethod::Password,
+                ),
+                Some(Credential {
+                    secret: "synthetic".into(),
+                    passphrase: None,
+                }),
+            )
+            .unwrap()
+    };
+    let peer = own(&mut a, "Peer host", "peer-endpoint.invalid");
+    own(&mut b, "Local host", "local-endpoint.invalid");
+    let mut now = NOW;
+    // The peer publishes first, then keeps editing and re-publishing between
+    // every verified read and this device's conditional PUT.
+    let peer_baseline = Baseline::load(&a, COLLECTION, now).unwrap();
+    let peer_proposal = peer_baseline.capture_local(&a, now + 1).unwrap();
+    let mut peer_exchange = Exchange::new(&peer_proposal, peer_baseline.document());
+    let ExchangeStep::Upload(peer_upload) = peer_exchange
+        .accept_read(RemoteRead::Missing, b"synthetic-sync", now + 1, false)
+        .unwrap()
+    else {
+        panic!("peer first publish must upload");
+    };
+    let mut etag = EntityTag::parse("\"round-1\"").unwrap();
+    let mut ciphertext = peer_upload.ciphertext().to_vec();
+    let _ = peer_upload.acknowledge(etag.clone());
+    let local_baseline = Baseline::load(&b, COLLECTION, now).unwrap();
+    let local_proposal = local_baseline.capture_local(&b, now + 2).unwrap();
+    let mut exchange = Exchange::new(&local_proposal, local_baseline.document());
+    for round in 2..=5u64 {
+        now += 1;
+        let result = exchange.accept_read(
+            RemoteRead::Present {
+                etag: etag.clone(),
+                ciphertext: ciphertext.clone(),
+            },
+            b"synthetic-sync",
+            now,
+            false,
+        );
+        if round < 5 {
+            let ExchangeStep::Upload(upload) = result.unwrap() else {
+                panic!("round {round} must publish the local edit");
+            };
+            assert!(
+                matches!(upload.condition(), PublicationCondition::Match(_)),
+                "every re-merged publication stays conditional on the fresh ETag"
+            );
+            // The conditional PUT lost the If-Match race: the peer edited and
+            // published a fresh revision while this device held the old ETag.
+            let mut edited = Repository::new(&mut a).host(&peer.id).unwrap().unwrap();
+            edited.note = format!("peer revision {round}");
+            Repository::new(&mut a).save(edited, None).unwrap();
+            let peer_baseline = Baseline::load(&a, COLLECTION, now).unwrap();
+            let peer_proposal = peer_baseline.capture_local(&a, now + 1).unwrap();
+            let mut peer_exchange = Exchange::new(&peer_proposal, peer_baseline.document());
+            let ExchangeStep::Upload(peer_upload) = peer_exchange
+                .accept_read(
+                    RemoteRead::Present {
+                        etag: etag.clone(),
+                        ciphertext: ciphertext.clone(),
+                    },
+                    b"synthetic-sync",
+                    now + 1,
+                    false,
+                )
+                .unwrap()
+            else {
+                panic!("peer must keep publishing")
+            };
+            etag = EntityTag::parse(&format!("\"round-{round}\"")).unwrap();
+            ciphertext = peer_upload.ciphertext().to_vec();
+            let _ = peer_upload.acknowledge(etag.clone());
+        } else {
+            // Three reads are the per-operation bound. Exhausting it against a
+            // continuously moving remote must report the REMOTE race — never
+            // `Changed`, which blames the local source, is excluded from
+            // auto-retry, and leaves one device failing forever while its
+            // faster peer wins every If-Match race.
+            match result {
+                Err(SyncError::RemoteMoved) => {}
+                Err(other) => panic!("expected RemoteMoved, got {other:?}"),
+                Ok(_) => panic!("an exhausted exchange must not succeed"),
+            }
+        }
+    }
+    // The exhausted operation applied and published nothing; the frozen local
+    // proposal is intact. A FRESH exchange — the next manual or interval sync
+    // once the peer's burst ends — publishes the same local edits and both
+    // hosts survive, so no data is lost.
+    assert!(
+        b.get(LEDGER).unwrap().is_none(),
+        "the exhausted operation must not have applied anything"
+    );
+    let baseline = Baseline::load(&b, COLLECTION, now + 10).unwrap();
+    let proposal = baseline.capture_local(&b, now + 11).unwrap();
+    let mut exchange = Exchange::new(&proposal, baseline.document());
+    let step = exchange
+        .accept_read(
+            RemoteRead::Present {
+                etag: etag.clone(),
+                ciphertext: ciphertext.clone(),
+            },
+            b"synthetic-sync",
+            now + 12,
+            false,
+        )
+        .unwrap();
+    let ExchangeStep::Upload(upload) = step else {
+        panic!("a settled remote must still publish the local edit");
+    };
+    let ack = upload.acknowledge(EntityTag::parse("\"settled\"").unwrap());
+    baseline
+        .prepare_acknowledged(&b, &proposal, &ack, now + 13)
+        .unwrap()
+        .commit(&mut b)
+        .unwrap();
+    let hosts = Repository::new(&mut b).list().unwrap();
+    assert_eq!(
+        hosts.len(),
+        2,
+        "the local host and the peer host both survive"
+    );
+    assert!(
+        hosts.iter().any(|h| h.name == "Local host"),
+        "the exhausted operation must not lose the local edit"
+    );
+}
+
+#[test]
+fn rotated_snapshot_rollback_reports_the_remote_race_not_a_source_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = vault(dir.path(), "rotated-snapshot.vault");
+    let h = host(&mut v, "Snapshot fixture");
+    let mut doc = Document::empty(COLLECTION)
+        .unwrap()
+        .capture(&v, ACTOR_A, NOW)
+        .unwrap();
+    for revision in 1..=3 {
+        let mut edited = Repository::new(&mut v).host(&h.id).unwrap().unwrap();
+        edited.note = format!("revision {revision}");
+        Repository::new(&mut v).save(edited, None).unwrap();
+        let mut next = doc.capture(&v, ACTOR_A, NOW + revision).unwrap();
+        next.retain_previous(&doc, NOW + revision).unwrap();
+        doc = next;
+    }
+    let baseline = Baseline::load(&v, COLLECTION, NOW + 10).unwrap();
+    let proposal = baseline.capture_local(&v, NOW + 10).unwrap();
+    let mut exchange = Exchange::new(&proposal, baseline.document());
+    exchange
+        .accept_read(
+            RemoteRead::Present {
+                etag: EntityTag::parse("\"head\"").unwrap(),
+                ciphertext: doc.encrypt(b"synthetic-history", NOW + 10).unwrap(),
+            },
+            b"synthetic-history",
+            NOW + 10,
+            false,
+        )
+        .unwrap();
+    // The user picked a snapshot from the LAST verified read, but the cloud
+    // rotated it out before this operation's fresh read: that is a remote
+    // move, not a change of this device's source.
+    match exchange.restore_snapshot(&"0".repeat(64), b"synthetic-history", NOW + 11) {
+        Err(SyncError::RemoteMoved) => {}
+        Err(other) => panic!("expected RemoteMoved, got {other:?}"),
+        Ok(_) => panic!("an absent snapshot must not restore"),
+    }
+}

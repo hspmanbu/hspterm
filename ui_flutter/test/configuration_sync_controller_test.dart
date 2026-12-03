@@ -39,6 +39,7 @@ class _Gateway implements ConfigurationSyncGateway {
   String phase = 'idle', operation = '', review = 'review-1';
   int networkFailures = 0;
   int sourceChangedFailures = 0;
+  int remoteChangedFailures = 0;
   String? error;
   bool risky = false,
       eligible = true,
@@ -126,6 +127,12 @@ class _Gateway implements ConfigurationSyncGateway {
       error = 'source_changed';
       publish('failed');
       throw StateError('synthetic source change');
+    }
+    if (remoteChangedFailures > 0) {
+      remoteChangedFailures--;
+      error = 'remote_changed';
+      publish('failed');
+      throw StateError('synthetic remote race');
     }
     error = null;
     publish('reading');
@@ -616,6 +623,106 @@ void main() {
     await drainAsync(tester, controller.shutdown());
     controller.dispose();
   });
+  testWidgets('remote races retry on the bounded backoff like network', (
+    tester,
+  ) async {
+    final gateway = _Gateway()..remoteChangedFailures = 2;
+    final controller = ConfigurationSyncController(gateway: gateway);
+    await controller.start();
+    final work = controller.synchronize();
+    await tester.pump();
+    // A mid-exchange race against another publishing device is transient:
+    // unlike source_changed it keeps the bounded 2/4s backoff instead of
+    // pacing by the check interval, so a short peer burst converges here.
+    expect(controller.retrying, true);
+    expect(gateway.prepares, 1);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(gateway.prepares, 2);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump();
+    await work;
+    expect(gateway.prepares, 3);
+    expect(controller.state?.phase, 'committed');
+    expect(controller.retrying, false);
+    await drainAsync(tester, controller.shutdown());
+    controller.dispose();
+  });
+  testWidgets(
+    'a manually retried fault does not re-pop the same banner',
+    (tester) async {
+      final gateway = _Gateway()..sourceChangedFailures = 10;
+      final controller = ConfigurationSyncController(gateway: gateway);
+      await controller.start();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: ConfigurationSyncBanner(controller: controller)),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('立即同步'), findsNothing);
+      // First failure: the banner surfaces the fault once.
+      final first = controller.synchronize();
+      await tester.pump();
+      await first;
+      await tester.pump();
+      expect(controller.state?.error, 'source_changed');
+      expect(find.textContaining('配置或同步目标已改变'), findsOneWidget);
+      // The user manually retries and the SAME fault reproduces: the failed
+      // state stays in the status panel, but the banner must not nag again.
+      final retry = controller.synchronize();
+      await tester.pump();
+      await retry;
+      await tester.pump();
+      expect(controller.state?.error, 'source_changed');
+      expect(controller.state?.phase, 'failed');
+      expect(find.textContaining('配置或同步目标已改变'), findsNothing);
+      // A remote race is retryable on the bounded backoff, so its rounds need
+      // the backoff clock before the final rethrow settles the failed phase.
+      gateway.sourceChangedFailures = 0;
+      gateway.remoteChangedFailures = 10;
+      final second = controller.synchronize();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pump();
+      await second;
+      await tester.pump();
+      expect(find.textContaining('云端对象刚被另一台设备更新'), findsOneWidget);
+      controller.dismissNotice();
+      await tester.pump();
+      expect(find.textContaining('云端对象刚被另一台设备更新'), findsNothing);
+      final third = controller.synchronize();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pump();
+      await third;
+      await tester.pump();
+      expect(controller.state?.error, 'remote_changed');
+      expect(find.textContaining('云端对象刚被另一台设备更新'), findsNothing);
+      // A DIFFERENT fault still surfaces immediately.
+      gateway.remoteChangedFailures = 0;
+      gateway.error = 'clock';
+      gateway.publish('failed');
+      await tester.pump();
+      expect(find.textContaining('设备时钟异常'), findsOneWidget);
+      // A committed exchange clears the suppression so a later fault shows.
+      gateway.error = null;
+      gateway.publish('committed');
+      await tester.pump();
+      expect(find.textContaining('设备时钟异常'), findsNothing);
+      gateway.error = 'network';
+      gateway.publish('failed');
+      await tester.pump();
+      expect(find.textContaining('同步网络、TLS 或服务器响应失败'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await drainAsync(tester, controller.shutdown());
+      controller.dispose();
+    },
+  );
   testWidgets('cancelling retry backoff never starts another request', (
     tester,
   ) async {

@@ -1,7 +1,15 @@
 /// Ephemeral queue metadata. PNG bytes remain on disk and in bounded SFTP chunks.
 class ImageUploadTask {
-  ImageUploadTask(this.session, this.host);
+  ImageUploadTask(this.session, this.host, {this.name});
   final String session, host;
+
+  /// Display fallback before the remote path exists (clipboard file tasks
+  /// know their file name up front; image tiles keep the generic label).
+  final String? name;
+
+  /// Local file feeding this task's in-flight upload; doubles as the
+  /// progress/cancellation key. Null once the tile is finished.
+  String? pendingLocal;
   String? path;
   String? localPath;
   int done = 0;

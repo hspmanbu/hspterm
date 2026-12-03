@@ -4885,8 +4885,85 @@ pub async fn upload_clipboard_image(
                 generation,
                 &e.transfer_closing,
                 std::path::Path::new(&local_path),
+                None,
             )
             .await
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
+
+/// Explicit user file paste: an already-collected local file is uploaded under
+/// its own name into the session's current SFTP directory (never /tmp and
+/// never a shell command). Multiple files each call this once, sequentially.
+pub async fn upload_clipboard_file(
+    id: u32,
+    generation: u64,
+    local_path: String,
+    name: String,
+    directory: String,
+) -> Result<String> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        let e = entry(id)?;
+        e.image_uploads
+            .upload(
+                &e.session,
+                generation,
+                &e.transfer_closing,
+                std::path::Path::new(&local_path),
+                Some((&name, &directory)),
+            )
+            .await
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
+
+/// Types the uploaded file paths into the terminal exactly once, as ordinary
+/// quoted paste input (never executed). Each path is validated independently;
+/// only absolute remote paths from this app's own uploads are accepted.
+pub async fn paste_clipboard_file_paths(
+    id: u32,
+    generation: u64,
+    paths: Vec<String>,
+) -> Result<()> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        ensure!(
+            !paths.is_empty() && paths.len() <= 128,
+            "文件路径列表为空或超出容量，未输入"
+        );
+        let mut text = String::new();
+        for path in paths {
+            ensure!(
+                path.starts_with('/') && path.len() <= 4096 && !path.chars().any(char::is_control),
+                "文件路径无效，未输入"
+            );
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push('\'');
+            text.push_str(&path.replace('\'', "'\\''"));
+            text.push('\'');
+        }
+        ensure!(
+            matches!(
+                entry(id)?
+                    .session
+                    .input_generation(
+                        generation,
+                        TerminalInput::Paste {
+                            text,
+                            confirmed: false
+                        }
+                    )
+                    .await?,
+                InputOutcome::Sent { .. }
+            ),
+            "文件路径粘贴未确认，未自动重试"
+        );
+        Ok(())
     })
     .await;
     crate::public_errors::finish(outcome)

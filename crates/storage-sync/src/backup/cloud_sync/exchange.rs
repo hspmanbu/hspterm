@@ -107,7 +107,13 @@ impl Exchange {
         adopt_legacy: bool,
     ) -> Result<ExchangeStep> {
         if self.reads >= 3 {
-            return Err(SyncError::Changed);
+            // Another device kept publishing between this exchange's verified
+            // reads and its conditional PUTs. The LOCAL source never changed —
+            // reporting `Changed` here made every subsequent status panel and
+            // run log blame the local source, and (since source_changed is
+            // deliberately not auto-retried) left one device permanently
+            // failing while its faster peer always won the If-Match race.
+            return Err(SyncError::RemoteMoved);
         }
         self.reads += 1;
         match read {

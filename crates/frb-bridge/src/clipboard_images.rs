@@ -48,6 +48,7 @@ impl Uploads {
         generation: u64,
         closing: &AtomicBool,
         local: &Path,
+        target: Option<(&str, &str)>,
     ) -> Result<String> {
         let _gate = self.gate.lock().await;
         let stop = CancellationToken::new();
@@ -58,7 +59,14 @@ impl Uploads {
                 || state.phase != SessionPhase::Connected
                 || state.generation != generation
             {
-                bail!("原图片粘贴会话已断开或改变，未上传");
+                bail!(
+                    "{}",
+                    if target.is_some() {
+                        "原文件粘贴会话已断开或改变，未上传"
+                    } else {
+                        "原图片粘贴会话已断开或改变，未上传"
+                    }
+                );
             }
             *active = Some(Active {
                 generation,
@@ -90,23 +98,38 @@ impl Uploads {
                     let mut nonce = [0; 16];
                     rand::rngs::OsRng.try_fill_bytes(&mut nonce)?;
                     let nonce = nonce.iter().map(|b| format!("{b:02x}")).collect::<String>();
-                    Ok(hspterm_ssh_core::clipboard_image::upload_observed(
-                        &remote,
-                        local,
-                        &nonce,
-                        &stop,
-                        &budget,
-                        |path, value| {
-                            *self.progress.lock() = Some(Progress {
-                                generation,
-                                local: local.to_owned(),
-                                path: path.to_owned(),
-                                done: value.acknowledged,
-                                total: value.total,
-                            });
-                        },
-                    )
-                    .await?)
+                    let observed = |path: &str, value: hspterm_ssh_core::transfer::FileProgress| {
+                        *self.progress.lock() = Some(Progress {
+                            generation,
+                            local: local.to_owned(),
+                            path: path.to_owned(),
+                            done: value.acknowledged,
+                            total: value.total,
+                        });
+                    };
+                    Ok(match target {
+                        None => {
+                            hspterm_ssh_core::clipboard_image::upload_observed(
+                                &remote, local, &nonce, &stop, &budget, observed,
+                            )
+                            .await?
+                        }
+                        Some((name, directory)) => {
+                            hspterm_ssh_core::clipboard_image::upload_file_observed(
+                                &remote,
+                                hspterm_ssh_core::clipboard_image::FileUploadRequest {
+                                    source: local,
+                                    nonce: &nonce,
+                                    name,
+                                    directory,
+                                },
+                                &stop,
+                                &budget,
+                                observed,
+                            )
+                            .await?
+                        }
+                    })
                 };
                 tokio::pin!(work);
                 tokio::select! {

@@ -47,7 +47,9 @@ void main() {
       await tester.pump();
       await tester.tap(find.text('应用'));
       await tester.pump(); // do not wait for the old 800ms debounce
-      expect(m.saved[m.focus!.host.id]!.order.first, 'modified');
+      // The default order is now 名称-大小-修改时间-…, so moving the first
+      // entry (name) to index 3 leaves 大小 first.
+      expect(m.saved[m.focus!.host.id]!.order.first, 'size');
       await tester.pumpWidget(const SizedBox());
       await show();
       await tester.pumpAndSettle();

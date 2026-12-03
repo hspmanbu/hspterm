@@ -912,6 +912,32 @@ class WorkbenchModel extends ChangeNotifier {
     changed();
   }
 
+  /// Resolves a remote path for the SFTP view exactly like the terminal
+  /// locate flow: a file (same-name non-folder entry in a cached parent
+  /// listing) opens its parent directory and publishes a pending selection
+  /// through [TerminalSession.pendingFileLocation]; anything else navigates
+  /// as a plain directory. The live model resolves with a remote stat.
+  Future<void> locateTerminalPath(TerminalSession session, String text) async {
+    if (text.startsWith('/') && !text.endsWith('/')) {
+      final slash = text.lastIndexOf('/');
+      final parent = slash == 0 ? '/' : text.substring(0, slash);
+      final name = text.substring(slash + 1);
+      for (final entry in session.directories[parent] ?? const <DemoFile>[]) {
+        if (!entry.folder && entry.name == name) {
+          await loadDirectory(session, parent);
+          session.pendingFileLocation = RemoteFileLocation(
+            parent,
+            entry.id,
+            session.connectionGeneration,
+          );
+          changed();
+          return;
+        }
+      }
+    }
+    await loadDirectory(session, text);
+  }
+
   Future<void> renameRemote(
     TerminalSession session,
     DemoFile file,

@@ -224,27 +224,28 @@ class _FilesPanelState extends State<FilesPanel> {
           p.files.length,
         );
   // Stable column identifiers (persisted per host); the canonical order
-  // below doubles as the sort-column index mapping.
+  // below doubles as the sort-column index mapping. Default layout leads
+  // with 名称-大小-修改时间.
   static const _columnIds = [
     'name',
-    'modified',
     'size',
+    'modified',
     'kind',
     'permissions',
     'owner',
   ];
   static const _columnLabels = {
     'name': '名称',
-    'modified': '修改时间',
     'size': '大小',
+    'modified': '修改时间',
     'kind': '类型',
     'permissions': '权限',
     'owner': '所有者',
   };
   static const _columnDefaultWidths = {
     'name': 210.0,
-    'modified': 155.0,
     'size': 90.0,
+    'modified': 155.0,
     'kind': 105.0,
     'permissions': 108.0,
     'owner': 96.0,
@@ -560,13 +561,13 @@ class _FilesPanelState extends State<FilesPanel> {
       if (foldersFirst && a.folder != b.folder) return a.folder ? -1 : 1;
       final x = switch (sortColumn) {
         1 =>
-          a.modifiedEpoch != null && b.modifiedEpoch != null
-              ? a.modifiedEpoch!.compareTo(b.modifiedEpoch!)
-              : a.modified.compareTo(b.modified),
-        2 =>
           a.byteSize != null && b.byteSize != null
               ? a.byteSize!.compareTo(b.byteSize!)
               : a.size.compareTo(b.size),
+        2 =>
+          a.modifiedEpoch != null && b.modifiedEpoch != null
+              ? a.modifiedEpoch!.compareTo(b.modifiedEpoch!)
+              : a.modified.compareTo(b.modified),
         // Case-insensitive compare with the raw spelling as a stable
         // tie-breaker: mixed-case listings must not bucket uppercase first.
         3 => _compareText(a.kind, b.kind),
@@ -667,6 +668,21 @@ class _FilesPanelState extends State<FilesPanel> {
 
   void navigate(String path) =>
       run(_navigateDirectory(path).then<void>((_) {}));
+
+  /// Address-bar submission. A directory path navigates exactly as before;
+  /// a failed read is retried through the terminal locate flow — the target
+  /// may be a file, which opens its parent directory and highlights it there
+  /// (remote stat or a same-name listing entry decides).
+  void _submitAddress(String value) => run(() async {
+    try {
+      await _navigateDirectory(value);
+    } on Object {
+      // The failed read left the panel in its error state; the locate
+      // retry republishes the listing (and clears it on success).
+      p.sftpError = null;
+      await m.locateTerminalPath(p, value);
+    }
+  }());
 
   void select(DemoFile f) {
     _focus.requestFocus();
@@ -2464,7 +2480,7 @@ class _FilesPanelState extends State<FilesPanel> {
                                 if (value.startsWith('/') &&
                                     !value.contains('\u0000')) {
                                   setState(() => _pathEditing = false);
-                                  navigate(value);
+                                  _submitAddress(value);
                                 } else {
                                   notice(
                                     context,

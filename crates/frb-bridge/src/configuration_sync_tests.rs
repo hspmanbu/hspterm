@@ -38,6 +38,7 @@ fn fixture() -> (Arc<Owner>, Arc<Operation>) {
 }
 #[tokio::test]
 async fn unresolved_reference_review_cannot_enter_confirm_or_publication() {
+    let _serial = super::webdav_tests::serial_guard().await;
     let (root, op) = fixture();
     let id = root.status.lock().owner.clone();
     root.emit(|state| {
@@ -116,6 +117,7 @@ fn uncertain_refresh_is_distinct_from_configuration_write_and_no_commit_is_fabri
 }
 #[tokio::test]
 async fn vault_replacement_keeps_original_worker_discoverable_until_close_drains_it() {
+    let _serial = super::webdav_tests::serial_guard().await;
     let (root, op) = fixture();
     let id = root.status.lock().owner.clone();
     let lease = acquire(&root, &op).unwrap();

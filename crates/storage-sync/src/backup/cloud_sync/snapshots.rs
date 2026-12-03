@@ -167,7 +167,12 @@ impl Exchange {
             .snapshots
             .iter()
             .find(|s| s.id == id)
-            .ok_or(SyncError::Changed)?;
+            // The cloud history rotated the requested revision out between
+            // the user's rollback decision and this operation's verified
+            // read — another actively publishing device, not a local source
+            // change. The user re-opens the history and re-picks; nothing
+            // was applied.
+            .ok_or(SyncError::RemoteMoved)?;
         let stamp = Stamp::next(
             self.local
                 .items

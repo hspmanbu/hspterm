@@ -2626,6 +2626,7 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
     }, reportFailure: false);
   }
 
+  @override
   Future<void> locateTerminalPath(TerminalSession session, String text) {
     final s = _connected(session);
     final id = s.controller.id!, generation = s.controller.generation;

@@ -23,11 +23,13 @@ class LiveTerminalSurface extends StatefulWidget {
     this.onLocatePath,
     this.onOpenLink,
     this.onPasteImage,
+    this.onPasteFiles,
     this.onDropPaths,
     this.onFirstConnectedPaint,
   });
   final LiveTerminalSession session;
   final Future<void> Function()? onPasteImage;
+  final Future<bool> Function()? onPasteFiles;
   final bool focused;
   final double fontSize;
   final TerminalTypography? typography;
@@ -179,6 +181,7 @@ class _LiveTerminalSurfaceState extends State<LiveTerminalSurface> {
                   onLocatePath: widget.onLocatePath,
                   onOpenLink: widget.onOpenLink,
                   onPasteImage: widget.onPasteImage,
+                  onPasteFiles: widget.onPasteFiles,
                   onFirstConnectedPaint: widget.onFirstConnectedPaint,
                 ),
               ),

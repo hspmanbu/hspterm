@@ -22,6 +22,9 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 #[path = "configuration_sync_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "configuration_sync_webdav_tests.rs"]
+mod webdav_tests;
 
 #[derive(Clone, Serialize)]
 pub(crate) struct Review {
@@ -208,6 +211,7 @@ fn failure(error: &anyhow::Error, op: &Operation) -> &'static str {
     if let Some(e) = error.downcast_ref::<cloud::SyncError>() {
         return match e {
             cloud::SyncError::Changed => "source_changed",
+            cloud::SyncError::RemoteMoved => "remote_changed",
             cloud::SyncError::References => "references",
             cloud::SyncError::Clock => "clock",
             cloud::SyncError::Capacity => "capacity",
@@ -524,6 +528,7 @@ pub(crate) fn typed_kind(error: &anyhow::Error) -> Option<&'static str> {
             cloud::SyncError::Invalid => "sync.invalid",
             cloud::SyncError::Capacity => "sync.capacity",
             cloud::SyncError::Changed => "sync.changed",
+            cloud::SyncError::RemoteMoved => "sync.remote_changed",
             cloud::SyncError::Clock => "sync.clock",
             cloud::SyncError::References => "sync.references",
             cloud::SyncError::TargetChange => "sync.target_change",
@@ -852,6 +857,9 @@ async fn prepare_impl(id: String, operation: String, snapshot: Option<String>) -
             Some(cloud::SyncError::Invalid) => anyhow::anyhow!(
                 "无法读取云端配置：同步密码不匹配、版本不支持或数据损坏，未修改本机配置"
             ),
+            Some(cloud::SyncError::RemoteMoved) => anyhow::anyhow!(
+                "云端正被另一台设备更新；本机修改已保留，请稍后重试"
+            ),
             _ => match error.downcast_ref::<webdav::TransportError>() {
                 Some(webdav::TransportError::Directory) => {
                     anyhow::anyhow!("同步目录未就绪：请在服务器确认 <根>/hspterm 目录与根地址")
@@ -1015,7 +1023,13 @@ pub(crate) async fn confirm(id: String, operation: String, review: String) -> Re
                     webdav::PutResponse::PreconditionFailed => {
                         op.attempting_put.store(false, Ordering::Release);
                         if flow.restore {
-                            return Err(cloud::SyncError::Changed.into());
+                            // Another writer moved the cloud object between the
+                            // rollback decision and its conditional PUT. The
+                            // rollback is never silently replayed over that
+                            // writer, but this is a REMOTE race — not a local
+                            // source change — so it must not surface as
+                            // source_changed.
+                            return Err(cloud::SyncError::RemoteMoved.into());
                         }
                         let flow = read_step(&root, &op, &lease, flow).await?;
                         publish_review(&root, &op, flow)?;

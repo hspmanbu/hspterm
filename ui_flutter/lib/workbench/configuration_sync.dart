@@ -327,10 +327,26 @@ class ConfigurationSyncController extends ChangeNotifier {
   bool historyRead = false;
   bool _retrying = false;
   bool get retrying => _retrying;
-  int _dismissedNotice = -1;
-  bool get noticeDismissed => _dismissedNotice == state?.sequence;
+  String? _dismissedFault;
+
+  /// The identity of the fault currently surfacing: the typed failure code
+  /// once the native side has failed, or the controller notice text before
+  /// that. Keying dismissal by fault — instead of by state sequence — keeps a
+  /// manually retried failure from re-popping the same banner over and over;
+  /// a DIFFERENT fault still shows immediately.
+  String? get _activeFault {
+    final value = state;
+    if (value == null) return null;
+    if (value.writeUnknown) return 'write_unknown';
+    if (value.phase == 'failed' && value.review == null) {
+      return value.error ?? 'failed';
+    }
+    return error;
+  }
+
+  bool get noticeDismissed => _dismissedFault != null && _dismissedFault == _activeFault;
   void dismissNotice() {
-    _dismissedNotice = state?.sequence ?? -1;
+    _dismissedFault = _activeFault;
     error = null;
     _notify();
   }
@@ -358,6 +374,12 @@ class ConfigurationSyncController extends ChangeNotifier {
       _operation = next.operation;
     } else if (next.operation == _operation) {
       _operation = null;
+    }
+    // A committed exchange proves the previously dismissed fault is gone;
+    // transient phases inside a running retry must NOT clear the dismissal,
+    // or the same fault would re-pop the banner when that retry fails again.
+    if (next.phase == 'committed') {
+      _dismissedFault = null;
     }
     if (!next.eligible) {
       _pendingAuto = false;
@@ -637,7 +659,14 @@ class ConfigurationSyncController extends ChangeNotifier {
     return done.future;
   }
 
-  Future<void> synchronize() => _synchronize(automatic: false);
+  Future<void> synchronize() {
+    // Starting a manual retry is an explicit acknowledgement of the current
+    // fault: the same fault must not pop the banner again after the retry,
+    // while a different fault still surfaces.
+    final fault = _activeFault;
+    if (fault != null) _dismissedFault = fault;
+    return _synchronize(automatic: false);
+  }
   Future<void> _synchronize({required bool automatic}) => _run(() async {
     if (state?.eligible != true) return;
     historyRead = false;
@@ -678,8 +707,14 @@ class ConfigurationSyncController extends ChangeNotifier {
           // source change paces by the check interval or an explicit manual
           // sync; network errors keep the bounded retry, and writeUnknown
           // keeps its own 30-second convergence path.
+          // 'remote_changed' is a mid-exchange race against another
+          // publishing device: the local source is intact and the peer's
+          // burst usually ends, so it keeps the same bounded backoff as
+          // network errors instead of pacing by the check interval.
           final retryable =
-              current?.writeUnknown == true || current?.error == 'network';
+              current?.writeUnknown == true ||
+              current?.error == 'network' ||
+              current?.error == 'remote_changed';
           if (attempt == 3 || !retryable || current?.phase == 'cancelled') {
             rethrow;
           }
@@ -692,7 +727,9 @@ class ConfigurationSyncController extends ChangeNotifier {
     }
   });
   bool get _canRetry =>
-      state?.writeUnknown == true || state?.error == 'network';
+      state?.writeUnknown == true ||
+      state?.error == 'network' ||
+      state?.error == 'remote_changed';
   Future<void> _decisionWithRetries(Future<void> Function() decision) async {
     final owner = _owner!, epoch = _editEpoch;
     _retrying = true;
@@ -932,7 +969,9 @@ class ConfigurationSyncController extends ChangeNotifier {
   Future<void> cancel() async {
     _editEpoch++;
     _interruptBackoff();
-    _dismissedNotice = state?.sequence ?? -1;
+    // Cancelling acknowledges whatever fault was surfacing: the same fault
+    // must not re-pop the banner after the cancellation settles.
+    _dismissedFault = _activeFault;
     _pendingAuto = false;
     _writeUnknownRetry?.cancel();
     _writeUnknownRetry = null;
@@ -1005,6 +1044,7 @@ String syncFailureLabel(ConfigurationSyncState? state) {
   }
   return switch (state?.error) {
     'source_changed' => '配置或同步目标已改变，旧候选未应用。',
+    'remote_changed' => '云端对象刚被另一台设备更新；本机修改已保留，稍后自动重试。',
     'references' => '两端的分组或跳板引用冲突；请调整相关配置后重新同步。',
     'clock' => '设备时钟异常，请校准后重试。',
     'capacity' => '同步数据超过容量限制，两端数据均保留。',

@@ -46,6 +46,16 @@ pub enum SyncError {
     Capacity,
     #[error("原配置库、同步基线或配置已改变；需要重新合并")]
     Changed,
+    /// The remote object moved WHILE this exchange was running: repeated
+    /// conditional-publication losses against another actively publishing
+    /// device, or a cloud history snapshot rotated out between the user's
+    /// rollback decision and this operation's verified read. The frozen local
+    /// proposal was re-merged after every fresh read, so nothing was applied,
+    /// published or lost. Distinct from `Changed`: the local source never
+    /// changed, so the status panel must not blame it and the driver may pace
+    /// recovery with the ordinary bounded backoff.
+    #[error("云端正被另一台设备并发更新；本机修改已保留，未应用任何配置")]
+    RemoteMoved,
     #[error("同步数据的时间超出可接受范围；请校准设备时钟后重试")]
     Clock,
     #[error("两端修改导致主机分组、跳板或配置引用冲突；需显式解决，未应用或上传")]

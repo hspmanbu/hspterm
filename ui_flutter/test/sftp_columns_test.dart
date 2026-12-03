@@ -9,6 +9,34 @@ import 'package:hspterm/workbench/file_kinds.dart';
 
 import 'support/column_host.dart';
 
+/// Fresh workspace with a two-file listing that carries distinct byte sizes
+/// and modification times, so header clicks exercise the canonical
+/// sort-index mapping (大小=1, 修改时间=2).
+class _SortHost extends WorkbenchModel {
+  _SortHost() {
+    demo();
+    final session = sessions.first;
+    session.directories[session.path] = [
+      DemoFile(
+        '${session.path}/heavy.bin',
+        'heavy.bin',
+        size: '900 B',
+        byteSize: 900,
+        modified: '2026-01-01 00:00',
+        modifiedEpoch: 100,
+      ),
+      DemoFile(
+        '${session.path}/light.bin',
+        'light.bin',
+        size: '100 B',
+        byteSize: 100,
+        modified: '2026-06-01 00:00',
+        modifiedEpoch: 200,
+      ),
+    ];
+  }
+}
+
 Future<void> mount(WidgetTester tester, WorkbenchModel model) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -28,6 +56,89 @@ Future<void> mount(WidgetTester tester, WorkbenchModel model) async {
 }
 
 void main() {
+  testWidgets('fresh panel renders 名称-大小-修改时间 as the first headers', (
+    tester,
+  ) async {
+    final m = WorkbenchModel()..demo();
+    await mount(tester, m);
+    expect(
+      tester.getCenter(find.textContaining('名称')).dx,
+      lessThan(tester.getCenter(find.text('大小')).dx),
+      reason: '大小 is the second default column',
+    );
+    expect(
+      tester.getCenter(find.text('大小')).dx,
+      lessThan(tester.getCenter(find.text('修改时间')).dx),
+      reason: '修改时间 is the third default column',
+    );
+    m.dispose();
+  });
+
+  testWidgets('dragging a column resize grip remembers the width per host', (
+    tester,
+  ) async {
+    final m = ColumnHost();
+    await mount(tester, m);
+    // The grip sits at each column's right edge, so the distance between
+    // adjacent grips is exactly the column width. In ColumnHost's remembered
+    // order (… modified, size …) those neighbors are 修改时间 and 大小.
+    double rightEdge(String id) =>
+        tester.getTopLeft(find.byKey(ValueKey('file-column-$id'))).dx;
+    final before = rightEdge('size') - rightEdge('modified');
+    final gesture = await tester.startGesture(
+      tester.getCenter(find.byKey(const ValueKey('file-column-size'))),
+    );
+    await gesture.moveBy(const Offset(20, 0));
+    await gesture.moveBy(const Offset(25, 0));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    final after = rightEdge('size') - rightEdge('modified');
+    expect(after, greaterThan(before));
+    // The drag-end write (and any debounce tail) lands per host.
+    await tester.pump(const Duration(milliseconds: 900));
+    expect(m.recorded, isNotEmpty);
+    final (host, layout) = m.recorded.last;
+    expect(host, m.focus!.host.id);
+    expect(layout.widths['size'], after);
+    // A fresh panel for the same host restores the remembered width.
+    await tester.pumpWidget(const SizedBox());
+    await mount(tester, m);
+    expect(rightEdge('size') - rightEdge('modified'), after);
+    m.dispose();
+  });
+
+  testWidgets('大小 and 修改时间 headers sort by their own metadata', (tester) async {
+    final m = _SortHost();
+    await mount(tester, m);
+    double y(String name) =>
+        tester.getTopLeft(find.byKey(ValueKey('file-$name'))).dy;
+    // Default name sort (ascending): heavy.bin precedes light.bin.
+    expect(y('heavy.bin'), lessThan(y('light.bin')));
+    // A sorted header shows an arrow suffix, so match by containing text.
+    await tester.tap(find.textContaining('大小'));
+    await tester.pumpAndSettle();
+    expect(
+      y('light.bin'),
+      lessThan(y('heavy.bin')),
+      reason: '大小 sorts ascending by byte size',
+    );
+    await tester.tap(find.textContaining('修改时间'));
+    await tester.pumpAndSettle();
+    expect(
+      y('heavy.bin'),
+      lessThan(y('light.bin')),
+      reason: '修改时间 sorts ascending by mtime (heavy is older)',
+    );
+    await tester.tap(find.textContaining('修改时间'));
+    await tester.pumpAndSettle();
+    expect(
+      y('light.bin'),
+      lessThan(y('heavy.bin')),
+      reason: 'a second 修改时间 click flips to descending',
+    );
+    m.dispose();
+  });
+
   test('kind classification is extension + metadata only', () {
     expect(sftpFileKind('a.md', folder: false, symlink: false), 'Markdown');
     expect(sftpFileKind('x.tar.gz', folder: false, symlink: false), '压缩包');

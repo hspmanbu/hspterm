@@ -122,7 +122,8 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
         : total == 0
         ? 1.0
         : (task.done / total).clamp(0.0, 1.0);
-    final detail = '${task.host} · ${task.state}\n${task.path ?? '等待远端安全临时目录'}';
+    final detail =
+        '${task.host} · ${task.state}\n${task.path ?? (task.name == null ? '等待远端安全临时目录' : '等待远端目录')}';
     final kept = task.succeeded && task.localPath != null;
     return ListTile(
       dense: true,
@@ -130,7 +131,7 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
       contentPadding: const EdgeInsets.symmetric(horizontal: 10),
       leading: const Icon(Icons.image_outlined, size: 18),
       title: Text(
-        '${task.path?.split('/').last ?? '剪贴板图片'} · ${task.state}',
+        '${task.path?.split('/').last ?? task.name ?? '剪贴板图片'} · ${task.state}',
         style: const TextStyle(fontSize: 12),
       ),
       subtitle: Tooltip(
@@ -179,7 +180,9 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
           : !task.ended
           ? Tool(
               Icons.close,
-              task.cancelRequested ? '正在取消图片上传' : '取消图片上传',
+              task.name == null
+                  ? (task.cancelRequested ? '正在取消图片上传' : '取消图片上传')
+                  : (task.cancelRequested ? '正在取消文件上传' : '取消文件上传'),
               task.cancelRequested ? null : () => run(task.cancel()),
             )
           : null,

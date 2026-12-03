@@ -1,4 +1,5 @@
 import 'clipboard_image.dart';
+import 'clipboard_file.dart';
 import '../app_notice.dart';
 import '../run_log.dart';
 import 'palette_settings.dart';
@@ -689,6 +690,7 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
               unawaited(m.typography.ensureHost(session.host.id, retry: true)),
           onLocatePath: (text) => m.locateTerminalPath(session, text),
           onPasteImage: () => pasteClipboardImage(context, m, session),
+          onPasteFiles: () => pasteClipboardFiles(context, m, session),
           onOpenLink: (link) => openTerminalLink(context, m, session, link),
           onDropPaths: (paths, generation) => sendSessionPaths(
             context,

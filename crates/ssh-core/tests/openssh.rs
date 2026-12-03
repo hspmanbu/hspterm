@@ -3912,3 +3912,101 @@ async fn clipboard_image_upload_is_private_exclusive_and_never_executes_shell_in
     );
     remote.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clipboard_file_upload_lands_in_the_named_directory_and_never_overwrites() {
+    use hspterm_ssh_core::{bandwidth::BandwidthLimiter, clipboard_image};
+    let server = Server::start().await;
+    let connection = server.connect().await;
+    let remote = connection.open_sftp().await.unwrap();
+    let target = server.dir.path().join("target");
+    fs::create_dir(&target).unwrap();
+    let source = server.dir.path().join("notes.txt");
+    fs::write(&source, b"file body").unwrap();
+    let nonce = server
+        .dir
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .bytes()
+        .chain(std::process::id().to_le_bytes())
+        .cycle()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let upload = |name: &str, directory: &str| {
+        // Borrow the shared session/nonce per call so the closure stays Fn.
+        let remote = &remote;
+        let source = &source;
+        let nonce = &nonce;
+        let name = name.to_owned();
+        let directory = directory.to_owned();
+        async move {
+            clipboard_image::upload_file_observed(
+                remote,
+                clipboard_image::FileUploadRequest {
+                    source,
+                    nonce,
+                    name: &name,
+                    directory: &directory,
+                },
+                &CancellationToken::new(),
+                &BandwidthLimiter::default(),
+                |_, _| {},
+            )
+            .await
+        }
+    };
+    // The explicit current SFTP directory is the destination (never /tmp).
+    let path = upload("notes.txt", target.to_str().unwrap()).await.unwrap();
+    assert_eq!(Path::new(&path), target.join("notes.txt"));
+    assert_eq!(fs::read(&path).unwrap(), b"file body");
+    // An occupied name is refused before any byte is written and the
+    // existing file is never touched or deleted by error cleanup.
+    fs::write(&source, b"second body").unwrap();
+    assert!(upload("notes.txt", target.to_str().unwrap()).await.is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"file body");
+    // Unsafe names and directories are rejected without touching the wire.
+    for name in ["a/b", "..", "", &"x".repeat(256)] {
+        assert!(upload(name, target.to_str().unwrap()).await.is_err());
+    }
+    assert!(
+        upload(
+            "other.txt",
+            server.dir.path().join("missing").to_str().unwrap()
+        )
+        .await
+        .is_err()
+    );
+    // A relative directory resolves against the SFTP session's real start
+    // directory (the account home, /root in this fixture — SetEnv HOME only
+    // shapes the shell environment, not internal-sftp's start).
+    let start = remote.canonicalize(".").await.unwrap();
+    let home = upload("hspterm-test-home-upload.txt".into(), ".".into()).await.unwrap();
+    assert_eq!(Path::new(&home), Path::new(&start).join("hspterm-test-home-upload.txt"));
+    assert!(fs::read(&home).unwrap().iter().eq(b"second body".iter()));
+    fs::remove_file(&home).unwrap();
+    // A cancelled request never leaves debris behind (the exclusive file is
+    // removed again whenever the upload fails after creating it).
+    let stop = CancellationToken::new();
+    stop.cancel();
+    assert!(
+        clipboard_image::upload_file_observed(
+            &remote,
+            clipboard_image::FileUploadRequest {
+                source: &source,
+                nonce: &nonce,
+                name: "cancelled.txt",
+                directory: target.to_str().unwrap(),
+            },
+            &stop,
+            &BandwidthLimiter::default(),
+            |_, _| {},
+        )
+        .await
+        .is_err()
+    );
+    assert!(!target.join("cancelled.txt").exists());
+    remote.close().await.unwrap();
+}

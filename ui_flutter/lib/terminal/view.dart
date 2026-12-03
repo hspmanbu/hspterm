@@ -35,10 +35,16 @@ class TerminalView extends StatefulWidget {
     this.onLocatePath,
     this.onOpenLink,
     this.onPasteImage,
+    this.onPasteFiles,
     this.onFirstConnectedPaint,
   });
   final TerminalController controller;
   final Future<void> Function()? onPasteImage;
+
+  /// Clipboard-file paste (Windows CF_HDROP / Linux text/uri-list). Returns
+  /// true when the clipboard held files and the paste ran; false lets the
+  /// ordinary text/image paste continue.
+  final Future<bool> Function()? onPasteFiles;
   final VoidCallback? onFirstConnectedPaint;
   final double fontSize;
   final TerminalTypography? typography;
@@ -723,6 +729,12 @@ class TerminalViewState extends State<TerminalView>
         source.generation == generation &&
         source.connected;
     if (id == null || !current()) return;
+    // File clipboard (Windows CF_HDROP / Linux text/uri-list) outranks text:
+    // a file-manager copy usually also advertises the URIs as plain text, and
+    // the user expects the upload, not pasting a URI string. A quiet false
+    // falls back to the text/image chain unchanged.
+    final files = widget.onPasteFiles;
+    if (files != null && await files()) return;
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     if (!current()) return;
     final text = data?.text;
@@ -850,6 +862,19 @@ class TerminalViewState extends State<TerminalView>
         : _mods;
     if (_remoteDrag) {
       _mouse(event.localPosition, 0, _button);
+      // tmux with mouse on (or any mouse-reporting remote) still receives the
+      // exact same event stream, but a plain primary drag inside the grid now
+      // also drives HSPTerm's own selection: when the drag lands in tmux
+      // copy-mode its copy stays inside the tmux buffer (OSC52 needs server
+      // `set-clipboard`), and with an inner mouse app nothing is selected at
+      // all. Mirroring keeps drag-to-copy working without changing what the
+      // remote sees. Modifier drags (Alt forwarding) never mirror; the last
+      // two columns stay tmux's native scrollbar strip, as with tmuxLocal.
+      if (_button == 0 &&
+          _pressPlain &&
+          _pressCell!.x < (c.metadata?.columns ?? 80) - 2) {
+        _anchor = _pressCell;
+      }
       return;
     }
     final point = _point(event.localPosition);
@@ -1133,6 +1158,9 @@ class TerminalViewState extends State<TerminalView>
                     _remoteDrag = false;
                     // A finished primary-button drag selects; honor the
                     // select-to-copy preference unless it is all whitespace.
+                    // Requiring a real cell move keeps a plain click in a
+                    // mouse-reporting remote from re-copying an older
+                    // selection (the mirrored press never clears it).
                     final pressCell = _pressCell;
                     final plainPress =
                         _button == 0 &&
@@ -1145,7 +1173,8 @@ class TerminalViewState extends State<TerminalView>
                     _pressCell = null;
                     _pressSource = null;
                     _pressId = _pressGeneration = null;
-                    final selected = _anchor != null && _button == 0;
+                    final selected =
+                        _anchor != null && _button == 0 && _pressMoved;
                     _anchor = null;
                     _button = 3;
                     if (selected) _copySelectionIfWanted();
@@ -1178,6 +1207,11 @@ class TerminalViewState extends State<TerminalView>
                     }
                     if (_remoteDrag) {
                       _mouse(e.localPosition, 2, _button);
+                      // Forwarding continues; the mirrored selection (see
+                      // down()) extends with the same pointer.
+                      if (_anchor != null) {
+                        c.select(_anchor!, _point(e.localPosition));
+                      }
                     } else if (_anchor != null) {
                       c.select(_anchor!, _point(e.localPosition));
                     } else if (_forwardRemoteMouse) {
