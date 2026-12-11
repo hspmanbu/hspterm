@@ -4,11 +4,16 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:url_launcher/url_launcher.dart';
 
+import '../platform/android_file.dart';
+import '../platform/touch_shell.dart';
 import '../prototype/model.dart';
 import '../src/rust/api.dart' as rust;
 import '../src/rust/previews.dart' as data;
+import 'file_editor.dart';
+import 'file_kinds.dart';
 import 'local_edit_launch.dart';
 import 'model.dart';
 
@@ -30,10 +35,20 @@ class NativeFilePreviewBackend implements FilePreviewBackend {
   Future<void> cancel(String token) => rust.cancelFilePreview(token: token);
 }
 
+/// Opens a cached copy with the system's own application. Android shares it
+/// as a FileProvider `content://` URI through `ACTION_VIEW` (the system shows
+/// its "打开方式" chooser); no storage permission and no `file://` URI.
 Future<void> openCachedFile(String path) async {
-  if (Platform.isAndroid) throw UnsupportedError('Android 文件授权与内置预览仍待专项接入');
   final file = File(path);
   if (!file.isAbsolute || !await file.exists()) throw StateError('临时预览文件已不可用');
+  if (androidSafSupported) {
+    try {
+      await viewAndroidFile(file.absolute.path);
+    } on PlatformException catch (error) {
+      throw StateError(androidFileError(error));
+    }
+    return;
+  }
   if (!await launchUrl(
     Uri.file(file.absolute.path),
     mode: LaunchMode.externalApplication,
@@ -49,6 +64,10 @@ Future<void> openCachedFile(String path) async {
 /// shared with binary/unknown-type files — the preview flow downloads to a
 /// local temp copy and opens it with the system association (its own
 /// large-file confirmation applies), with no upload back.
+///
+/// Android has no system editor to launch: text-like files within the bound
+/// open in the built-in editor (view first, edit and save back from there);
+/// everything else keeps the preview flow with the system "打开方式".
 Future<void> openRemoteFile(
   BuildContext context,
   LiveWorkbenchModel model,
@@ -56,6 +75,17 @@ Future<void> openRemoteFile(
   DemoFile file, {
   Future<void> Function(String)? opener,
 }) async {
+  if (touchShell && !file.folder) {
+    if (!file.symlink &&
+        (file.byteSize ?? 0) <= maxLocalEditBytes &&
+        isTextFileKind(file.kind)) {
+      await showRemoteFileEditor(context, model, source, file);
+      return;
+    }
+    // Symlinks resolve inside the preview flow; the editor takes plain files.
+    await showFilePreview(context, model, source, file, opener: opener);
+    return;
+  }
   if (file.byteSize != null && file.byteSize! > maxLocalEditBytes) {
     await showFilePreview(context, model, source, file, opener: opener);
     return;

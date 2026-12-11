@@ -25,6 +25,7 @@ import 'cached_path_field.dart';
 import 'queue.dart';
 import 'bookmarks.dart';
 import '../platform/explorer_drop.dart';
+import '../platform/touch_shell.dart';
 import '../app_notice.dart';
 
 class RemoteDrag {
@@ -197,6 +198,100 @@ class _FilesPanelState extends State<FilesPanel> {
   /// Failures of the latest delete cycle, backing the 查看明细 dialog and its
   /// retry button; cleared when the list is consumed or the view is gone.
   List<RemoteDeleteFailure> _deleteFailures = const [];
+
+  /// Android touch shell: a long press enters multi-select (selection action
+  /// bar), a tap opens or toggles. The desktop press-to-select and immediate
+  /// drag never run there, so the list scrolls with the finger.
+  bool get _touch => touchShell;
+  bool _touchMultiSelect = false;
+
+  /// The session's SSH connection is gone. Live sessions publish it through
+  /// [TerminalSession.disconnected] from the controller listener; the
+  /// controller itself is the fresher source while that is still pending.
+  bool get _disconnected {
+    final session = p;
+    return session.disconnected ||
+        (session is LiveTerminalSession && !session.controller.connected);
+  }
+
+  /// Manual reconnect of the same tab, the entry the terminal surface offers;
+  /// nothing here reconnects on its own.
+  void _reconnect() {
+    if (m.isClosing) return;
+    final session = p;
+    if (session is LiveTerminalSession) {
+      unawaited(session.controller.reconnect());
+      return;
+    }
+    // Mock sessions have no controller: flip the tab's flag like the tab menu.
+    final tab = m.tabs
+        .where((t) => identical(m.session(t), session))
+        .firstOrNull;
+    if (tab != null) m.setDisconnected(tab.id, false);
+  }
+
+  void _touchToggle(DemoFile f) {
+    _focus.requestFocus();
+    if (!selected.add(f.id)) selected.remove(f.id);
+    anchor = f.id;
+    setState(() {});
+  }
+
+  /// Long press: the first one starts multi-select with this entry, later
+  /// ones toggle. Nothing is opened, moved or dragged.
+  void _touchLongPress(DemoFile f) {
+    if (editing == f.id || _renameBusy) return;
+    if (!_touchMultiSelect) {
+      _touchMultiSelect = true;
+      selected
+        ..clear()
+        ..add(f.id);
+    } else {
+      _touchToggle(f);
+    }
+    anchor = f.id;
+    setState(() {});
+    unawaited(HapticFeedback.selectionClick());
+  }
+
+  /// Tap: outside multi-select it enters the folder or opens the file exactly
+  /// like the desktop double click; inside it toggles the selection.
+  void _touchTap(DemoFile f) {
+    if (editing == f.id) return;
+    if (_touchMultiSelect) {
+      _touchToggle(f);
+      return;
+    }
+    open(f);
+  }
+
+  /// Leaves multi-select without touching the selection itself (a
+  /// navigation that clears the selection calls this too).
+  void _touchSelectionDone() {
+    _touchMultiSelect = false;
+    anchor = null;
+  }
+
+  /// Closes the selection action bar and drops the selection.
+  void _touchCancelSelection() => setState(() {
+    _touchMultiSelect = false;
+    selected.clear();
+    anchor = null;
+  });
+
+  /// Runs one action-bar entry against the frozen selection, exactly like the
+  /// context menu does, then leaves multi-select. Rename keeps the single
+  /// selected row for the inline editor.
+  void _touchAction(String action) {
+    if (selected.isEmpty) return;
+    unawaited(() async {
+      try {
+        await menuDispatch(action);
+      } finally {
+        if (action != 'rename' && mounted) _touchCancelSelection();
+      }
+    }());
+  }
 
   /// Ctrl+wheel list font scale, session-only like the terminal zoom.
   static const _fontScaleMin = 0.8, _fontScaleMax = 1.6;
@@ -653,6 +748,7 @@ class _FilesPanelState extends State<FilesPanel> {
     setState(() {
       selected.clear();
       editing = null;
+      _touchSelectionDone();
     });
     return true;
   }
@@ -2282,6 +2378,148 @@ class _FilesPanelState extends State<FilesPanel> {
     return folder == null ? _explorerTarget(target) : target;
   }
 
+  /// Banner over the panel while the SSH connection is down: SFTP is unusable
+  /// until the same tab reconnects by hand (the terminal surface offers the
+  /// same entry). Nothing reconnects on its own.
+  Widget _disconnectBanner() {
+    final session = p;
+    final connecting =
+        session is LiveTerminalSession &&
+        session.controller.phase == 'Connecting';
+    return Container(
+      key: const ValueKey('sftp-disconnected-banner'),
+      padding: const EdgeInsets.fromLTRB(10, 2, 4, 2),
+      color: Desk.warning.withValues(alpha: .12),
+      child: Row(
+        children: [
+          const Icon(Icons.link_off, size: 15, color: Desk.warning),
+          const SizedBox(width: 7),
+          Expanded(
+            child: Text(
+              connecting
+                  ? '正在重新连接 SSH…'
+                  : m.isMock
+                  ? '模拟 SSH 连接已断开 · SFTP 暂不可用'
+                  : 'SSH 连接已断开 · SFTP 暂不可用，重新连接后恢复',
+              key: const ValueKey('sftp-disconnected-text'),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 11, color: Desk.warning),
+            ),
+          ),
+          TextButton(
+            key: const ValueKey('sftp-reconnect'),
+            onPressed: connecting || m.isClosing ? null : _reconnect,
+            child: Text(
+              connecting ? '连接中…' : '重新连接',
+              style: const TextStyle(fontSize: 11, color: Desk.warning),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Android multi-select action bar. Move/copy/download/delete/rename go
+  /// through the same dispatch as the context menu; 更多 opens that menu
+  /// for the full set of entries.
+  Widget _touchActionBar(BuildContext context) {
+    final files = p.files.where((f) => selected.contains(f.id)).toList();
+    final single = files.length == 1 ? files.first : null;
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      key: const ValueKey('sftp-selection-bar'),
+      height: 36,
+      padding: const EdgeInsets.symmetric(horizontal: 5),
+      color: scheme.primary.withValues(alpha: .10),
+      child: Row(
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(right: 2),
+            child: Text(
+              '已选 ${files.length}',
+              style: TextStyle(fontSize: 10, color: scheme.primary),
+            ),
+          ),
+          Tool(
+            Icons.drive_file_move_outlined,
+            '移动到…',
+            files.isEmpty || _disconnected
+                ? null
+                : () => _touchAction('move-to'),
+            key: const ValueKey('sftp-action-move'),
+            size: 17,
+          ),
+          Tool(
+            Icons.content_copy_outlined,
+            '复制到…',
+            files.isEmpty || _disconnected
+                ? null
+                : () => _touchAction('copy-to'),
+            key: const ValueKey('sftp-action-copy'),
+            size: 17,
+          ),
+          Tool(
+            Icons.file_download_outlined,
+            '下载',
+            files.isEmpty || _disconnected
+                ? null
+                : () => _touchAction('download'),
+            key: const ValueKey('sftp-action-download'),
+            size: 17,
+          ),
+          Tool(
+            Icons.drive_file_rename_outline,
+            '重命名',
+            single == null || _disconnected || _renameBusy
+                ? null
+                : () {
+                    _touchSelectionDone();
+                    beginRename();
+                  },
+            key: const ValueKey('sftp-action-rename'),
+            size: 17,
+          ),
+          Tool(
+            Icons.delete_outline,
+            '删除',
+            files.isEmpty || _deleteBusy || _disconnected
+                ? null
+                : () => _touchAction('delete'),
+            key: const ValueKey('sftp-action-delete'),
+            size: 17,
+          ),
+          Builder(
+            builder: (context) => Tool(
+              Icons.more_horiz,
+              '更多',
+              files.isEmpty ? null : () => _openFileMenuFrom(context, files),
+              key: const ValueKey('sftp-action-more'),
+              size: 17,
+            ),
+          ),
+          const Spacer(),
+          Tool(
+            Icons.close,
+            '取消选择',
+            _touchCancelSelection,
+            key: const ValueKey('sftp-action-cancel'),
+            size: 16,
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Opens the shared file menu under [context]'s render box (the 更多
+  /// button), for the current selection.
+  void _openFileMenuFrom(BuildContext context, List<DemoFile> files) {
+    final box = context.findRenderObject();
+    if (box is RenderBox && mounted) {
+      _openFileMenuAt(box.localToGlobal(Offset.zero), files.first);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     if (p.loadingDirectory ||
@@ -2319,6 +2557,13 @@ class _FilesPanelState extends State<FilesPanel> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              // The connection can drop before SFTP ever opened: say so and
+              // offer the manual reconnect instead of a dead button.
+              if (_disconnected)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: _disconnectBanner(),
+                ),
               if (p.loadingDirectory || p.sftpActivity != null)
                 const Padding(
                   padding: EdgeInsets.all(12),
@@ -2332,14 +2577,14 @@ class _FilesPanelState extends State<FilesPanel> {
                   style: const TextStyle(fontSize: 11, color: Desk.warning),
                 ),
               OutlinedButton.icon(
-                onPressed: p.loadingDirectory || (!m.isMock && p.disconnected)
+                onPressed: p.loadingDirectory || (!m.isMock && _disconnected)
                     ? null
                     : () => run(m.loadDirectory(p, p.path, remember: false)),
                 icon: const Icon(Icons.folder_open, size: 16),
                 label: Text(
                   m.isMock
                       ? '打开模拟 SFTP'
-                      : p.disconnected
+                      : _disconnected
                       ? 'SSH 连接后可打开 SFTP'
                       : '打开 SFTP',
                 ),
@@ -2395,6 +2640,9 @@ class _FilesPanelState extends State<FilesPanel> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            // Connection lost: SFTP stays unusable until this tab reconnects
+            // by hand (the banner's button); nothing reconnects on its own.
+            if (_disconnected) _disconnectBanner(),
             SizedBox(
               height: 33,
               child: Row(
@@ -2417,6 +2665,16 @@ class _FilesPanelState extends State<FilesPanel> {
                       ),
                     ),
                   ),
+                  // Touch shell: the bottom bar has no queue entry; the
+                  // queue lives behind this button (its own button restores).
+                  if (_touch)
+                    Tool(
+                      Icons.swap_vert,
+                      '传输队列',
+                      m.queueToggle,
+                      key: const ValueKey('sftp-queue'),
+                      size: 17,
+                    ),
                   Tool(
                     m.filesMaximized ? Icons.fullscreen_exit : Icons.fullscreen,
                     'SFTP 临时最大化',
@@ -2734,6 +2992,10 @@ class _FilesPanelState extends State<FilesPanel> {
                   ),
                 ),
               ),
+            // Android multi-select: the context menu's transfer and file
+            // actions as always-visible buttons (no right click, no hover).
+            if (_touch && _touchMultiSelect && selected.isNotEmpty)
+              _touchActionBar(context),
             Expanded(
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
@@ -2904,25 +3166,34 @@ class _FilesPanelState extends State<FilesPanel> {
                                                         visible.length + 1,
                                                     itemBuilder: (c, index) {
                                                       if (index == 0) {
+                                                        // Touch: a tap enters
+                                                        // the parent (the
+                                                        // double click has no
+                                                        // touch equivalent).
+                                                        void parent() {
+                                                          final slash = p.path
+                                                              .lastIndexOf('/');
+                                                          navigate(
+                                                            slash <= 0
+                                                                ? '/'
+                                                                : p.path
+                                                                      .substring(
+                                                                        0,
+                                                                        slash,
+                                                                      ),
+                                                          );
+                                                        }
+
                                                         return InkWell(
                                                           key: const ValueKey(
                                                             'sftp-parent-directory',
                                                           ),
-                                                          onDoubleTap: () {
-                                                            final slash = p.path
-                                                                .lastIndexOf(
-                                                                  '/',
-                                                                );
-                                                            navigate(
-                                                              slash <= 0
-                                                                  ? '/'
-                                                                  : p.path
-                                                                        .substring(
-                                                                          0,
-                                                                          slash,
-                                                                        ),
-                                                            );
-                                                          },
+                                                          onTap: _touch
+                                                              ? parent
+                                                              : null,
+                                                          onDoubleTap: _touch
+                                                              ? null
+                                                              : parent,
                                                           child: SizedBox(
                                                             height: _rowHeight,
                                                             child: const Row(
@@ -2950,100 +3221,118 @@ class _FilesPanelState extends State<FilesPanel> {
                                                         _folderObjects[f.id] =
                                                             f;
                                                       }
-                                                      Widget
-                                                      row = SelectionTarget(
-                                                        behavior:
-                                                            HitTestBehavior
-                                                                .opaque,
-                                                        // Taps land on the inline
-                                                        // rename editor itself while
-                                                        // it is open; taking list focus
-                                                        // there would cancel editing.
-                                                        onTapDown: (_) {
-                                                          if (editing != f.id) {
-                                                            select(f);
-                                                          }
-                                                        },
-                                                        onDoubleTap: () =>
-                                                            open(f),
-                                                        // Complete the pointer sequence before pushing
-                                                        // a modal menu/editor that can steal input.
-                                                        onSecondaryTapUp: (d) =>
-                                                            _openFileMenu(
-                                                              d.globalPosition,
-                                                              f,
-                                                            ),
-                                                        child: Container(
-                                                          key: ValueKey(
-                                                            'file-${f.name}',
-                                                          ),
-                                                          // The editor row
-                                                          // never grows: an
-                                                          // invalid name shows
-                                                          // below the row.
-                                                          height: _rowHeight,
-                                                          color:
-                                                              selected.contains(
-                                                                f.id,
-                                                              )
-                                                              ? Theme.of(c)
-                                                                    .colorScheme
-                                                                    .primary
-                                                                    .withValues(
-                                                                      alpha:
-                                                                          .12,
-                                                                    )
-                                                              : null,
-                                                          // Editing keeps the row's column
-                                                          // layout: only the name cell swaps
-                                                          // to the editor so widths and the
-                                                          // horizontal scroll stay put.
-                                                          child: editing == f.id
-                                                              ? Row(
-                                                                  children: [
-                                                                    _nameEditorCell(
-                                                                      c,
-                                                                      f,
-                                                                      widths['name'] ??
-                                                                          _columnDefaultWidths['name']!,
-                                                                    ),
-                                                                    for (final id
-                                                                        in _columns)
-                                                                      if (id !=
-                                                                          'name')
-                                                                        _metaCell(
-                                                                          c,
-                                                                          f,
-                                                                          id,
-                                                                          widths[id] ??
-                                                                              _columnDefaultWidths[id]!,
-                                                                        ),
-                                                                  ],
-                                                                )
-                                                              : Row(
-                                                                  children: [
-                                                                    for (final id
-                                                                        in _columns)
-                                                                      if (id ==
-                                                                          'name')
-                                                                        _nameCell(
-                                                                          c,
-                                                                          f,
-                                                                          widths[id] ??
-                                                                              _columnDefaultWidths[id]!,
-                                                                        )
-                                                                      else
-                                                                        _metaCell(
-                                                                          c,
-                                                                          f,
-                                                                          id,
-                                                                          widths[id] ??
-                                                                              _columnDefaultWidths[id]!,
-                                                                        ),
-                                                                  ],
-                                                                ),
+                                                      final content = Container(
+                                                        key: ValueKey(
+                                                          'file-${f.name}',
                                                         ),
+                                                        // The editor row
+                                                        // never grows: an
+                                                        // invalid name shows
+                                                        // below the row.
+                                                        height: _rowHeight,
+                                                        color:
+                                                            selected.contains(
+                                                              f.id,
+                                                            )
+                                                            ? Theme.of(c)
+                                                                  .colorScheme
+                                                                  .primary
+                                                                  .withValues(
+                                                                    alpha: .12,
+                                                                  )
+                                                            : null,
+                                                        // Editing keeps the row's column
+                                                        // layout: only the name cell swaps
+                                                        // to the editor so widths and the
+                                                        // horizontal scroll stay put.
+                                                        child: editing == f.id
+                                                            ? Row(
+                                                                children: [
+                                                                  _nameEditorCell(
+                                                                    c,
+                                                                    f,
+                                                                    widths['name'] ??
+                                                                        _columnDefaultWidths['name']!,
+                                                                  ),
+                                                                  for (final id
+                                                                      in _columns)
+                                                                    if (id !=
+                                                                        'name')
+                                                                      _metaCell(
+                                                                        c,
+                                                                        f,
+                                                                        id,
+                                                                        widths[id] ??
+                                                                            _columnDefaultWidths[id]!,
+                                                                      ),
+                                                                ],
+                                                              )
+                                                            : Row(
+                                                                children: [
+                                                                  for (final id
+                                                                      in _columns)
+                                                                    if (id ==
+                                                                        'name')
+                                                                      _nameCell(
+                                                                        c,
+                                                                        f,
+                                                                        widths[id] ??
+                                                                            _columnDefaultWidths[id]!,
+                                                                      )
+                                                                    else
+                                                                      _metaCell(
+                                                                        c,
+                                                                        f,
+                                                                        id,
+                                                                        widths[id] ??
+                                                                            _columnDefaultWidths[id]!,
+                                                                      ),
+                                                                ],
+                                                              ),
                                                       );
+                                                      // Touch shell: a tap opens, a long press multi-selects. The desktop
+                                                      // press-to-select and double click stay off the touch path, and so do
+                                                      // the drag wrappers below, so the list scrolls with the finger.
+                                                      Widget row = _touch
+                                                          ? GestureDetector(
+                                                              behavior:
+                                                                  HitTestBehavior
+                                                                      .opaque,
+                                                              onTap: () =>
+                                                                  _touchTap(f),
+                                                              onLongPress: () =>
+                                                                  _touchLongPress(
+                                                                    f,
+                                                                  ),
+                                                              child: content,
+                                                            )
+                                                          : SelectionTarget(
+                                                              behavior:
+                                                                  HitTestBehavior
+                                                                      .opaque,
+                                                              // Taps land on the inline
+                                                              // rename editor itself while
+                                                              // it is open; taking list focus
+                                                              // there would cancel editing.
+                                                              onTapDown: (_) {
+                                                                if (editing !=
+                                                                    f.id) {
+                                                                  select(f);
+                                                                }
+                                                              },
+                                                              onDoubleTap: () =>
+                                                                  open(f),
+                                                              // Complete the pointer sequence before pushing
+                                                              // a modal menu/editor that can steal input.
+                                                              onSecondaryTapUp:
+                                                                  (
+                                                                    d,
+                                                                  ) => _openFileMenu(
+                                                                    d.globalPosition,
+                                                                    f,
+                                                                  ),
+                                                              child: content,
+                                                            );
                                                       // Inline rename editing owns
                                                       // this row: none of the three
                                                       // drag wrappers may sit above
@@ -3062,7 +3351,8 @@ class _FilesPanelState extends State<FilesPanel> {
                                                       // resync them in
                                                       // didUpdateWidget.
                                                       Widget item;
-                                                      if (editing == f.id) {
+                                                      if (editing == f.id ||
+                                                          _touch) {
                                                         item = row;
                                                       } else {
                                                         row = Draggable<RemoteDrag>(

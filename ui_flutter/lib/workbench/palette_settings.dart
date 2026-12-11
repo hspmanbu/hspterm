@@ -1,3 +1,4 @@
+import '../platform/touch_shell.dart';
 import '../prototype/design.dart';
 import '../prototype/settings_style.dart';
 import '../prototype/settings_leave.dart';
@@ -189,7 +190,7 @@ class _PaletteSettingsPanelState extends State<PaletteSettingsPanel> {
             child: SwitchListTile(
               key: const ValueKey('palette-binding-enabled'),
               contentPadding: EdgeInsets.zero,
-              title: const Text('启用面板快捷键'),
+              title: Text(touchShell ? '启用面板快捷键（外接键盘）' : '启用面板快捷键'),
               value: _enabled,
               onChanged: _busy || _source == null
                   ? null

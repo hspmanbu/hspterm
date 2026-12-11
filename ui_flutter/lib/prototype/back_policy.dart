@@ -40,8 +40,8 @@ class BackPolicy {
 
 /// Native hook for the second back press. The Kotlin side (a later stage)
 /// answers by moving the task to the back stack; until then this build has no
-/// handler and the shell keeps the session alive, telling the user to use the
-/// system Home gesture instead of destroying the Flutter engine.
+/// handler and the shell keeps the session alive, telling the user to use
+/// the system Home gesture instead of destroying the Flutter engine.
 const androidTaskChannel = MethodChannel('hspterm/android_task');
 
 /// Returns true when the native side moved the task to the background.
@@ -51,6 +51,19 @@ Future<bool> moveAndroidTaskToBack() async {
   try {
     return await androidTaskChannel.invokeMethod<bool>('moveTaskToBack') ??
         false;
+  } on MissingPluginException {
+    return false;
+  } on PlatformException {
+    return false;
+  }
+}
+
+/// Explicit "退出应用" only: finishes the activity, and with it the engine.
+/// The caller must already have confirmed and shut every session down; the
+/// system back key never comes here (see [moveAndroidTaskToBack]).
+Future<bool> finishAndroidApp() async {
+  try {
+    return await androidTaskChannel.invokeMethod<bool>('finish') ?? false;
   } on MissingPluginException {
     return false;
   } on PlatformException {

@@ -3983,8 +3983,13 @@ async fn clipboard_file_upload_lands_in_the_named_directory_and_never_overwrites
     // directory (the account home, /root in this fixture — SetEnv HOME only
     // shapes the shell environment, not internal-sftp's start).
     let start = remote.canonicalize(".").await.unwrap();
-    let home = upload("hspterm-test-home-upload.txt".into(), ".".into()).await.unwrap();
-    assert_eq!(Path::new(&home), Path::new(&start).join("hspterm-test-home-upload.txt"));
+    let home = upload("hspterm-test-home-upload.txt".into(), ".".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        Path::new(&home),
+        Path::new(&start).join("hspterm-test-home-upload.txt")
+    );
     assert!(fs::read(&home).unwrap().iter().eq(b"second body".iter()));
     fs::remove_file(&home).unwrap();
     // A cancelled request never leaves debris behind (the exclusive file is

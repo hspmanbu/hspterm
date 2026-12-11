@@ -436,6 +436,78 @@ impl Document {
         next.validate(now)?;
         Ok(next)
     }
+    /// A device that carries no user content of its own: no host and no
+    /// SFTP bookmark. The remaining units (default group, catalog order,
+    /// preference records) are what any fresh installation writes before it
+    /// ever synchronized, so they are not edits of a dataset it has never
+    /// seen. Only meaningful for a first contact, i.e. an EMPTY baseline.
+    fn pristine(&self) -> Result<bool> {
+        for item in &self.items {
+            let Some(bundle) = &item.value else {
+                continue;
+            };
+            if crate::repository::valid_id(&item.id, "host")
+                || (item.id == "sftp-bookmarks-v1"
+                    && !reconciliation::bookmarks_empty(Some(bundle))?)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    /// First-contact adoption: the cloud document becomes this device's
+    /// configuration as a whole. Only command history keeps its CRDT union,
+    /// so a few commands typed before the first sync are not discarded; that
+    /// union, when it differs from the cloud, carries a fresh stamp so the
+    /// ordinary merge never sees two equal stamps with different values.
+    fn adopted(&self, remote: &Document, actor: &str, now: u64) -> Result<Self> {
+        let mut items = remote.items.clone();
+        let local = self.items.iter().find(|i| i.id == super::HISTORY);
+        if let Some(local) = local.and_then(|i| i.value.as_ref())
+            && let Some(local) = local.records.get(super::HISTORY)
+        {
+            let cloud = items
+                .iter()
+                .find(|i| i.id == super::HISTORY)
+                .and_then(|i| i.value.as_ref())
+                .and_then(|v| v.records.get(super::HISTORY))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let merged = crate::command_history::merge_sync_payload(local, cloud)
+                .map_err(|_| SyncError::Invalid)?;
+            if merged.as_slice() != cloud {
+                let stamp = Stamp::next(
+                    self.items
+                        .iter()
+                        .chain(remote.items.iter())
+                        .map(|i| &i.stamp)
+                        .max(),
+                    actor,
+                    now,
+                )?;
+                let history = Bundle {
+                    records: BTreeMap::from([(super::HISTORY.into(), merged.to_vec())]),
+                };
+                if let Some(item) = items.iter_mut().find(|i| i.id == super::HISTORY) {
+                    item.value = Some(history);
+                    item.stamp = stamp;
+                } else {
+                    items.push(Item {
+                        id: super::HISTORY.into(),
+                        stamp,
+                        value: Some(history),
+                    });
+                    items.sort_by(|a, b| a.id.cmp(&b.id));
+                }
+            }
+        }
+        Ok(Self {
+            version: remote.version,
+            collection: remote.collection.clone(),
+            items,
+            snapshots: remote.snapshots.clone(),
+        })
+    }
     /// Three-way merge: `self` is the current local document (L), `base` is
     /// the last locally applied baseline, `remote` is the freshest cloud copy
     /// (R). Units changed on one side only still merge automatically (pull the
@@ -684,6 +756,12 @@ impl LocalProposal {
     pub fn document(&self) -> &Document {
         &self.document
     }
+    /// Device-local identity of the frozen sync-visible source. A remembered
+    /// whole-direction choice is tied to it: the same local state keeps the
+    /// answer, any real local edit asks again.
+    pub fn source_revision(&self) -> &str {
+        &self.source_revision
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -908,6 +986,7 @@ impl Baseline {
                     .transpose()?,
                 proposal.settings.rows(),
                 identities,
+                journal::direction_row(vault)?,
             ),
         })
     }

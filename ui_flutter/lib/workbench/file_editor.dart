@@ -9,6 +9,7 @@ import 'package:file_selector/file_selector.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../prototype/design.dart';
+import '../platform/touch_shell.dart';
 import '../prototype/model.dart';
 import '../terminal/editor_style.dart';
 import '../src/rust/api.dart' as rust;
@@ -330,6 +331,14 @@ class _RemoteEditorDialogState extends State<RemoteEditorDialog> {
     listenable: c,
     builder: (context, _) {
       final size = MediaQuery.sizeOf(context);
+      final media = MediaQuery.of(context);
+      // Android: the soft keyboard resizes the window (adjustResize), so the
+      // dialog gives its height to the keyboard instead of overflowing; it
+      // also stays off the status and navigation bars (edge-to-edge).
+      final touch = touchShell;
+      final chrome = touch
+          ? media.viewInsets.vertical + media.padding.vertical
+          : 0.0;
       final summary = c.summary;
       final current = widget.model?.focus;
       final bindSource =
@@ -359,7 +368,7 @@ class _RemoteEditorDialogState extends State<RemoteEditorDialog> {
               insetPadding: const EdgeInsets.all(18),
               child: SizedBox(
                 width: math.min(1100, size.width - 36),
-                height: math.max(220, size.height - 72),
+                height: math.max(220, size.height - 72 - chrome),
                 child: Padding(
                   padding: const EdgeInsets.all(12),
                   child: Column(
@@ -420,7 +429,9 @@ class _RemoteEditorDialogState extends State<RemoteEditorDialog> {
                                 c.saving ? '正在保存…' : '保存到原服务器 · Ctrl+S',
                               ),
                             ),
-                            if (!Platform.isAndroid)
+                            // External programs cannot be launched on Android;
+                            // the built-in text is the only editor there.
+                            if (!touchShell)
                               PopupMenuButton<String>(
                                 key: const ValueKey('external-editor-menu'),
                                 tooltip: '外部文本编辑器',
@@ -672,7 +683,10 @@ class _RemoteEditorDialogState extends State<RemoteEditorDialog> {
                                             !c.closed,
                                         readOnly:
                                             c.externalActive || c.externalBusy,
-                                        autofocus: true,
+                                        // Android opens the file for reading
+                                        // first: the keyboard comes on tap,
+                                        // editing and saving back stay.
+                                        autofocus: !touchShell,
                                         expands: true,
                                         maxLines: null,
                                         textAlignVertical:

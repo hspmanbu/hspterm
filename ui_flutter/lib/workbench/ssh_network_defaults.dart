@@ -1,3 +1,4 @@
+import '../platform/touch_shell.dart';
 import '../prototype/settings_style.dart';
 import '../prototype/settings_leave.dart';
 
@@ -186,7 +187,11 @@ class _SshNetworkDefaultsPanelState extends State<SshNetworkDefaultsPanel> {
                 key: const ValueKey('ssh-tmux-local-selection'),
                 contentPadding: EdgeInsets.zero,
                 title: const Text('本地拖动选择文字'),
-                subtitle: const Text('Alt+鼠标操作转发给 tmux 或其中的应用。'),
+                subtitle: Text(
+                  touchShell
+                      ? '仅外接鼠标可用：Alt+鼠标操作转发给 tmux 或其中的应用。'
+                      : 'Alt+鼠标操作转发给 tmux 或其中的应用。',
+                ),
                 value: _tmuxLocalSelection,
                 onChanged: _busy || !_loaded
                     ? null

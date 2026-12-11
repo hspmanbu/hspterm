@@ -24,6 +24,8 @@ class _Files implements ConfigurationBackupFiles {
   Future<String?> open() async => path;
   @override
   Future<String?> save() async => path;
+  @override
+  Future<void> finish(String location) async {}
 }
 
 void main() {

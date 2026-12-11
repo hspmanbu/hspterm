@@ -1,7 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hspterm/platform/android_file.dart';
 import 'package:hspterm/runtime_errors.dart';
 import 'package:hspterm/run_log.dart';
 import 'package:hspterm/prototype/app.dart';
@@ -124,6 +127,93 @@ void main() {
       } finally {
         await tester.pumpWidget(const SizedBox());
         directory.deleteSync(recursive: true);
+      }
+    },
+  );
+
+  testWidgets(
+    'Android: the export creates a document through the system picker and writes into it',
+    (tester) async {
+      // No save dialog and no storage permission on Android: the document is
+      // created first (ACTION_CREATE_DOCUMENT), then written by URI.
+      androidSafOverride = true;
+      addTearDown(() => androidSafOverride = null);
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const channel = MethodChannel('hspterm/android_file');
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return call.method == 'createDocument'
+            ? 'content://documents/document/7'
+            : true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      AppRunLog.instance.clear();
+      try {
+        await mount(tester, DiagnosticsTestGateway());
+        await tester.runAsync(() async {
+          await tester.tap(find.byKey(const ValueKey('diagnostics-export')));
+          for (var i = 0; i < 100; i++) {
+            if (AppRunLog.instance.export('').contains('ui.exported')) break;
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+        });
+        await tester.pumpAndSettle();
+        final create = calls.firstWhere((c) => c.method == 'createDocument');
+        expect(create.arguments['name'], endsWith('.log'));
+        expect(create.arguments['mime'], 'text/plain');
+        final write = calls.firstWhere((c) => c.method == 'writeDocument');
+        expect(write.arguments['uri'], 'content://documents/document/7');
+        expect(
+          utf8.decode(write.arguments['bytes'] as Uint8List),
+          contains('synthetic-current-run'),
+        );
+        expect(find.text('已导出本次启动日志。'), findsOneWidget);
+        expect(find.textContaining('日志导出失败'), findsNothing);
+      } finally {
+        await tester.pumpWidget(const SizedBox());
+        AppRunLog.instance.clear();
+      }
+    },
+  );
+
+  testWidgets(
+    'Android: a cancelled or unsupported picker reports the reason, not a permission hint',
+    (tester) async {
+      androidSafOverride = true;
+      addTearDown(() => androidSafOverride = null);
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const channel = MethodChannel('hspterm/android_file');
+      var unsupported = false;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (unsupported) {
+          throw PlatformException(code: 'unsupported', message: 'ignored');
+        }
+        return null; // cancelled
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      AppRunLog.instance.clear();
+      try {
+        await mount(tester, DiagnosticsTestGateway());
+        // Cancelled: nothing written, nothing reported.
+        await tester.tap(find.byKey(const ValueKey('diagnostics-export')));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('日志导出失败'), findsNothing);
+        expect(
+          AppRunLog.instance.export(''),
+          isNot(contains('ui.exportFailed')),
+        );
+        // No picker on the device: the reason is named.
+        unsupported = true;
+        await tester.tap(find.byKey(const ValueKey('diagnostics-export')));
+        await tester.pumpAndSettle();
+        expect(find.text('日志导出失败：此设备没有可用的文件保存位置选择器'), findsOneWidget);
+        expect(find.textContaining('目标文件权限'), findsNothing);
+      } finally {
+        await tester.pumpWidget(const SizedBox());
+        AppRunLog.instance.clear();
       }
     },
   );

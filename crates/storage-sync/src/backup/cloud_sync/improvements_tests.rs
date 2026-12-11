@@ -403,6 +403,115 @@ fn stale_identity_aliases_are_pruned_while_history_bound_aliases_survive() {
 }
 
 #[test]
+fn fresh_installation_adopts_the_cloud_wholesale_without_a_direction_question() {
+    let now = journal::now_millis().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = vault(dir.path(), "desktop.vault");
+    let mut b = vault(dir.path(), "fresh-install.vault");
+    let mut c = vault(dir.path(), "fresh-with-bookmark.vault");
+    let cloud_host = host(&mut a, "Cloud title");
+    Repository::new(&mut a)
+        .rename_group("group-default", "生产环境".into())
+        .unwrap();
+    // A fresh installation still writes its default group, catalog order and
+    // whatever preference the user touched before enabling sync.
+    let appearance = crate::appearance::load(&b).unwrap();
+    crate::appearance::save(
+        &mut b,
+        &appearance.vault_scope,
+        &appearance.revision,
+        crate::appearance::Theme::Light,
+    )
+    .unwrap();
+    journal::enable(&mut b).unwrap();
+    // ... and a bookmark is user content, so that device is not pristine.
+    let local_host = host(&mut c, "Local title");
+    bookmark(&mut c, &local_host.id, "/kept");
+    journal::enable(&mut c).unwrap();
+    let ba = Baseline::load(&a, COLLECTION, now).unwrap();
+    let bb = Baseline::load(&b, COLLECTION, now).unwrap();
+    let bc = Baseline::load(&c, COLLECTION, now).unwrap();
+    let pa = ba.capture_local(&a, now).unwrap();
+    let pb = bb.capture_local(&b, now).unwrap();
+    let pc = bc.capture_local(&c, now).unwrap();
+    let read = |document: &Document| RemoteRead::Present {
+        etag: EntityTag::parse("\"cloud\"").unwrap(),
+        ciphertext: document.encrypt(b"synthetic-sync", now).unwrap(),
+    };
+    let mut exchange = Exchange::new(&pb, bb.document());
+    let step = exchange
+        .accept_read(read(pa.document()), b"synthetic-sync", now + 1, false)
+        .unwrap();
+    // No "modified on both sides", nothing to publish, and the review still
+    // reports the adopted units relative to the device's own prior state.
+    assert!(step.summary().diverged.is_empty());
+    assert!(matches!(step, ExchangeStep::AlreadyCurrent(_)));
+    assert!(step.summary().incoming_winners >= 2);
+    let ExchangeStep::AlreadyCurrent(ack) = step else {
+        panic!("adoption publishes nothing");
+    };
+    bb.prepare_acknowledged(&b, &pb, &ack, now + 2)
+        .unwrap()
+        .commit(&mut b)
+        .unwrap();
+    let hosts = Repository::new(&mut b).list().unwrap();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].id, cloud_host.id);
+    assert!(
+        crate::appearance::load(&b).unwrap().theme == crate::appearance::Theme::Dark,
+        "the cloud configuration is adopted as a whole"
+    );
+    // The device WITH a bookmark of its own is still asked.
+    let mut exchange = Exchange::new(&pc, bc.document());
+    let step = exchange
+        .accept_read(read(pa.document()), b"synthetic-sync", now + 1, false)
+        .unwrap();
+    assert!(!step.summary().diverged.is_empty());
+}
+
+#[test]
+fn remembered_direction_is_tied_to_its_dataset_and_source_and_retired_by_the_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = vault(dir.path(), "direction.vault");
+    let h = host(&mut v, "Direction fixture");
+    journal::enable(&mut v).unwrap();
+    let baseline = Baseline::load(&v, COLLECTION, NOW).unwrap();
+    let proposal = baseline.capture_local(&v, NOW + 1).unwrap();
+    assert!(!journal::direction_present(&v).unwrap());
+    journal::remember_direction(
+        &mut v,
+        COLLECTION,
+        Divergence::PreferRemote,
+        proposal.source_revision(),
+    )
+    .unwrap();
+    assert!(matches!(
+        journal::remembered_direction(&v, COLLECTION, proposal.source_revision()).unwrap(),
+        Some(Divergence::PreferRemote)
+    ));
+    // Another dataset, or another local source, has no remembered answer.
+    assert!(
+        journal::remembered_direction(&v, &"f".repeat(32), proposal.source_revision())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        journal::remembered_direction(&v, COLLECTION, "another-source")
+            .unwrap()
+            .is_none()
+    );
+    // Remembering the answer is sync-owned bookkeeping, not a local edit: the
+    // frozen source of the running exchange stays valid.
+    baseline.ensure_current(&v, &proposal, NOW + 2).unwrap();
+    apply(&mut v, &baseline, &proposal, proposal.document());
+    assert!(
+        !journal::direction_present(&v).unwrap(),
+        "the commit that applies the chosen configuration retires the choice"
+    );
+    assert!(Repository::new(&mut v).host(&h.id).unwrap().is_some());
+}
+
+#[test]
 fn sync_owned_bookkeeping_churn_is_not_a_source_change() {
     let dir = tempfile::tempdir().unwrap();
     let mut v = vault(dir.path(), "bookkeeping.vault");

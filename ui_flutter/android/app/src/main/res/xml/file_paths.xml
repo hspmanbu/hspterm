@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FileProvider roots: app-private storage only, so no storage permission is
+     involved. Preview copies and export temporaries live under the cache and
+     files directories. -->
+<paths>
+    <cache-path name="cache" path="."/>
+    <files-path name="files" path="."/>
+    <external-files-path name="external_files" path="."/>
+</paths>

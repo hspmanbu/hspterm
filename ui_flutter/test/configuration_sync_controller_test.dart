@@ -793,6 +793,49 @@ void main() {
     },
   );
   testWidgets(
+    'direction dialog keeps a real gap between actions stacked on a phone',
+    (tester) async {
+      // Pixel-class phone: 1080x1920 at 420dpi is ~411x820 logical pixels.
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(411, 820);
+      addTearDown(tester.view.reset);
+      final gateway = _Gateway()..diverged.add('host-${'a' * 32}');
+      final controller = ConfigurationSyncController(gateway: gateway);
+      await controller.start();
+      await controller.synchronize();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showConfigurationSyncReview(context, controller),
+              child: const Text('open'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+      expect(find.text('选择配置同步方向'), findsOneWidget);
+      final cancel = tester.getRect(find.widgetWithText(TextButton, '取消同步'));
+      final remote = tester.getRect(
+        find.widgetWithText(OutlinedButton, '云端覆盖本地'),
+      );
+      final local = tester.getRect(find.widgetWithText(FilledButton, '本地覆盖云端'));
+      // Too narrow for one row: the actions stack, and must not touch.
+      expect(remote.top, greaterThan(cancel.bottom));
+      expect(local.top, greaterThan(remote.bottom));
+      expect(remote.top - cancel.bottom, greaterThanOrEqualTo(10));
+      expect(local.top - remote.bottom, greaterThanOrEqualTo(10));
+      expect(local.right, lessThanOrEqualTo(411));
+      await tester.tap(find.text('取消同步'));
+      await tester.pumpAndSettle();
+      expect(gateway.directions, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+      await drainAsync(tester, controller.shutdown());
+      controller.dispose();
+    },
+  );
+  testWidgets(
     'shutdown cancels then waits for the actual pending worker before closing the stream',
     (tester) async {
       final gateway = _Gateway()..prepareGate = Completer<void>();

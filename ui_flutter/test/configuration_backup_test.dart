@@ -92,6 +92,12 @@ class _Files implements ConfigurationBackupFiles {
   Future<String?> open() async => 'synthetic-selected-backup.hspbackup';
   @override
   Future<String?> save() async => 'synthetic-output-backup.hspbackup';
+  @override
+  Future<void> finish(String location) async {
+    finished.add(location);
+  }
+
+  final finished = <String>[];
 }
 
 void main() {

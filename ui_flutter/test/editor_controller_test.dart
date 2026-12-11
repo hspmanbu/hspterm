@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hspterm/platform/touch_shell.dart';
 import 'package:hspterm/prototype/design.dart';
 import 'package:hspterm/src/rust/editors.dart';
 import 'package:hspterm/terminal/controller.dart';
@@ -764,6 +765,57 @@ void main() {
       expect(find.byType(RemoteEditorDialog), findsNothing);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
+      editor.dispose();
+    },
+  );
+  testWidgets(
+    'Android: the editor fits a phone above the soft keyboard and opens for reading',
+    (tester) async {
+      touchShellOverride = true;
+      addTearDown(() => touchShellOverride = null);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(411, 731);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      addTearDown(tester.view.reset);
+      final fake = EditorFake();
+      final editor = RemoteEditorController(
+        'touch-widget',
+        backend: fake,
+        source: source(),
+      );
+      await tester.pumpWidget(
+        MaterialApp(home: RemoteEditorDialog(controller: editor)),
+      );
+      await tester.pumpAndSettle();
+      // The full-height desktop layout would overflow the window the
+      // keyboard left (411 x 431); the touch layout fits above it.
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const ValueKey('editor-content')), findsOneWidget);
+      expect(
+        tester.getBottomLeft(find.byKey(const ValueKey('editor-content'))).dy,
+        lessThanOrEqualTo(731 - 300),
+      );
+      expect(find.byKey(const ValueKey('external-editor-menu')), findsNothing);
+      // Opened for reading: no keyboard request on open; it comes on tap,
+      // and editing stays possible.
+      int shows() => tester.testTextInput.log
+          .where((call) => call.method == 'TextInput.show')
+          .length;
+      expect(shows(), 0);
+      await tester.tap(find.byKey(const ValueKey('editor-content')));
+      await tester.pumpAndSettle();
+      expect(shows(), 1);
+      expect(editor.dirty, isFalse);
+      await tester.enterText(
+        find.byKey(const ValueKey('editor-content')),
+        'edited on the phone',
+      );
+      await tester.pump();
+      expect(editor.dirty, isTrue);
+      expect(editor.canSave, isTrue);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      await editor.close(keepDraft: true);
       editor.dispose();
     },
   );

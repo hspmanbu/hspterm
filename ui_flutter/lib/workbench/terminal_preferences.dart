@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 
 import '../src/rust/api.dart' as rust;
 import 'model.dart';
+import '../platform/touch_shell.dart';
 import '../terminal/notifications.dart';
 import '../terminal/typography.dart';
 import 'notification_settings.dart';
@@ -587,7 +588,11 @@ class _TerminalPreferencesPanelState extends State<TerminalPreferencesPanel> {
                   key: const ValueKey('terminal-right-paste'),
                   contentPadding: EdgeInsets.zero,
                   title: const Text('右键粘贴'),
-                  subtitle: const Text('Shift+右键强制本地菜单；远端鼠标报告仍优先，多行粘贴仍确认。'),
+                  subtitle: Text(
+                    touchShell
+                        ? '仅外接鼠标可用：Shift+右键强制本地菜单；远端鼠标报告仍优先，多行粘贴仍确认。'
+                        : 'Shift+右键强制本地菜单；远端鼠标报告仍优先，多行粘贴仍确认。',
+                  ),
                   value: _right,
                   onChanged: (v) => setState(() => _right = v),
                 ),
@@ -615,90 +620,97 @@ class _TerminalPreferencesPanelState extends State<TerminalPreferencesPanel> {
                 ),
               ),
               const SizedBox(height: 12),
-              CompactSettingsToggle(
-                child: SwitchListTile(
-                  key: const ValueKey('image-paste-enabled'),
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('图片粘贴快捷键'),
-                  subtitle: const Text('普通粘贴自动识别文字或图片；图片编号上传至远端 /tmp，仅填入路径。'),
-                  value: _imagePaste.enabled,
-                  onChanged: (v) => setState(
-                    () => _imagePaste = ImagePasteBinding(
-                      enabled: v,
-                      key: _imagePaste.key,
-                      modifiers: _imagePaste.modifiers,
+              // Desktop only: a hardware-keyboard shortcut over the
+              // system clipboard image; the touch shell has neither.
+              if (!touchShell) ...[
+                CompactSettingsToggle(
+                  child: SwitchListTile(
+                    key: const ValueKey('image-paste-enabled'),
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('图片粘贴快捷键'),
+                    subtitle: const Text('普通粘贴自动识别文字或图片；图片编号上传至远端 /tmp，仅填入路径。'),
+                    value: _imagePaste.enabled,
+                    onChanged: (v) => setState(
+                      () => _imagePaste = ImagePasteBinding(
+                        enabled: v,
+                        key: _imagePaste.key,
+                        modifiers: _imagePaste.modifiers,
+                      ),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 12,
-                runSpacing: 12,
-                children: [
-                  SizedBox(
-                    width: 170,
-                    child: DropdownButtonFormField<int>(
-                      isExpanded: true,
-                      key: ValueKey(
-                        'image-paste-mods-${_imagePaste.modifiers}',
-                      ),
-                      decoration: const InputDecoration(labelText: '修饰键'),
-                      initialValue: _imagePaste.modifiers,
-                      items: const [
-                        DropdownMenuItem(value: 6, child: Text('Ctrl + Alt')),
-                        DropdownMenuItem(value: 5, child: Text('Ctrl + Shift')),
-                        DropdownMenuItem(
-                          value: 7,
-                          child: Text(
-                            'Ctrl + Alt + Shift',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 12,
+                  children: [
+                    SizedBox(
+                      width: 170,
+                      child: DropdownButtonFormField<int>(
+                        isExpanded: true,
+                        key: ValueKey(
+                          'image-paste-mods-${_imagePaste.modifiers}',
                         ),
-                      ],
-                      onChanged: (v) {
-                        if (v != null) {
-                          setState(
-                            () => _imagePaste = ImagePasteBinding(
-                              enabled: _imagePaste.enabled,
-                              key: _imagePaste.key,
-                              modifiers: v,
-                            ),
-                          );
-                        }
-                      },
-                    ),
-                  ),
-                  SizedBox(
-                    width: 130,
-                    child: DropdownButtonFormField<String>(
-                      isExpanded: true,
-                      key: ValueKey('image-paste-key-${_imagePaste.key}'),
-                      decoration: const InputDecoration(labelText: '按键'),
-                      initialValue: _imagePaste.key,
-                      items: [
-                        for (final key in ImagePasteBinding.keys.keys)
+                        decoration: const InputDecoration(labelText: '修饰键'),
+                        initialValue: _imagePaste.modifiers,
+                        items: const [
+                          DropdownMenuItem(value: 6, child: Text('Ctrl + Alt')),
                           DropdownMenuItem(
-                            value: key,
-                            child: Text(key.replaceFirst('Key', '')),
+                            value: 5,
+                            child: Text('Ctrl + Shift'),
                           ),
-                      ],
-                      onChanged: (v) {
-                        if (v != null) {
-                          setState(
-                            () => _imagePaste = ImagePasteBinding(
-                              enabled: _imagePaste.enabled,
-                              key: v,
-                              modifiers: _imagePaste.modifiers,
+                          DropdownMenuItem(
+                            value: 7,
+                            child: Text(
+                              'Ctrl + Alt + Shift',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                             ),
-                          );
-                        }
-                      },
+                          ),
+                        ],
+                        onChanged: (v) {
+                          if (v != null) {
+                            setState(
+                              () => _imagePaste = ImagePasteBinding(
+                                enabled: _imagePaste.enabled,
+                                key: _imagePaste.key,
+                                modifiers: v,
+                              ),
+                            );
+                          }
+                        },
+                      ),
                     ),
-                  ),
-                ],
-              ),
+                    SizedBox(
+                      width: 130,
+                      child: DropdownButtonFormField<String>(
+                        isExpanded: true,
+                        key: ValueKey('image-paste-key-${_imagePaste.key}'),
+                        decoration: const InputDecoration(labelText: '按键'),
+                        initialValue: _imagePaste.key,
+                        items: [
+                          for (final key in ImagePasteBinding.keys.keys)
+                            DropdownMenuItem(
+                              value: key,
+                              child: Text(key.replaceFirst('Key', '')),
+                            ),
+                        ],
+                        onChanged: (v) {
+                          if (v != null) {
+                            setState(
+                              () => _imagePaste = ImagePasteBinding(
+                                enabled: _imagePaste.enabled,
+                                key: v,
+                                modifiers: _imagePaste.modifiers,
+                              ),
+                            );
+                          }
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ],
               const SizedBox(height: 12),
               const Text('多行粘贴预览始终保留；不提供关闭安全确认或清空终端历史的按钮。'),
               if (source != null)

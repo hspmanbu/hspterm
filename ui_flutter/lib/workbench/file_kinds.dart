@@ -166,3 +166,34 @@ String permissionString(
 
   return '$type${triple(6)}${triple(3)}${triple(0)}';
 }
+
+/// Kinds that are never offered to the built-in text editor: media, office,
+/// archives, binaries and anything unknown. Everything else (source, markup,
+/// config, logs) is text for the "open with the built-in editor" default.
+const _nonTextKinds = {
+  '文件夹',
+  '符号链接',
+  '目录链接',
+  '文件',
+  '图片',
+  '音频',
+  '视频',
+  'PDF',
+  'Word',
+  'Excel',
+  'PowerPoint',
+  '压缩包',
+  '安装包',
+  '字体',
+  '二进制',
+  '可执行',
+  '动态库',
+  '磁盘映像',
+  '数据库',
+  '密钥',
+};
+
+/// Whether a listing entry with the display [kind] opens in the built-in
+/// text editor by default (classification only; the editor still refuses
+/// content it cannot decode losslessly).
+bool isTextFileKind(String kind) => !_nonTextKinds.contains(kind);

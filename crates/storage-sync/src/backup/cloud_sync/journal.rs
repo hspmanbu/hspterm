@@ -200,6 +200,81 @@ pub(super) fn rebase_record(
     }
     .encode()
 }
+
+/// The user's explicit whole-direction choice for ONE frozen local source.
+/// The choice used to live only in the exchange that received it: when the
+/// publication or the local apply that followed failed (unconfirmed cloud
+/// write, remote race, a vault write inside the read-to-apply window), the
+/// next attempt started from scratch, reported the same both-modified units
+/// again and re-asked a question the user had already answered — on a
+/// first-contact device with no ledger, on every retry. The remembered choice
+/// is tied to the dataset AND to the exact local source revision it was made
+/// for, so a real local edit in between still asks again. It is retired by the
+/// commit that applies the chosen configuration.
+pub(crate) const DIRECTION: &str = "local-cloud-sync-direction-v1";
+const DIRECTION_LIMIT: usize = 4 * 1024;
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectionChoice {
+    version: u32,
+    collection: String,
+    remote: bool,
+    source_revision: String,
+}
+pub fn remember_direction(
+    vault: &mut Vault,
+    collection: &str,
+    direction: Divergence,
+    source_revision: &str,
+) -> Result<()> {
+    let raw = serde_json::to_vec(&DirectionChoice {
+        version: 1,
+        collection: collection.into(),
+        remote: direction == Divergence::PreferRemote,
+        source_revision: source_revision.into(),
+    })
+    .map_err(|_| SyncError::Invalid)?;
+    vault
+        .apply(&[RecordChange::Put(DIRECTION, &raw)])
+        .map_err(SyncError::Storage)?;
+    Ok(())
+}
+/// The choice remembered for exactly this dataset and local source, or None
+/// when nothing was remembered, it was made for another dataset, or the
+/// local source changed since (then the user must choose again).
+pub fn remembered_direction(
+    vault: &Vault,
+    collection: &str,
+    source_revision: &str,
+) -> Result<Option<Divergence>> {
+    let Some(raw) = vault.get_bounded(DIRECTION, DIRECTION_LIMIT)? else {
+        return Ok(None);
+    };
+    let Ok(choice) = serde_json::from_slice::<DirectionChoice>(raw.as_slice()) else {
+        return Ok(None);
+    };
+    if choice.version != 1
+        || !opaque(&choice.collection)
+        || choice.collection != collection
+        || choice.source_revision != source_revision
+    {
+        return Ok(None);
+    }
+    Ok(Some(if choice.remote {
+        Divergence::PreferRemote
+    } else {
+        Divergence::PreferLocal
+    }))
+}
+/// Captured plaintext of the remembered choice, for the apply transaction's
+/// row-level compare-and-delete. None when no choice is remembered.
+pub(super) fn direction_row(vault: &Vault) -> Result<Option<Bytes>> {
+    Ok(vault.get_bounded(DIRECTION, DIRECTION_LIMIT)?.map(Arc::new))
+}
+/// Whether a choice is currently remembered (any dataset or source).
+pub fn direction_present(vault: &Vault) -> Result<bool> {
+    Ok(vault.get_bounded(DIRECTION, DIRECTION_LIMIT)?.is_some())
+}
 pub fn enable(vault: &mut Vault) -> Result<()> {
     enable_at(vault, now_millis()?)
 }

@@ -2,6 +2,7 @@ import '../prototype/settings_style.dart';
 
 import 'package:flutter/material.dart';
 
+import '../platform/touch_shell.dart';
 import '../terminal/notifications.dart';
 
 class TerminalNotificationEditor extends StatefulWidget {
@@ -116,11 +117,13 @@ class TerminalNotificationEditorState
         toggle('osc', '远端 OSC 通知', '只显示文本，不执行动作、打开链接或获取网页内容。'),
         toggle('foreground', '当前焦点终端通知', '应用在前台且终端有焦点时，也显示应用内提示。'),
         toggle('background', '后台终端通知', '包括未选中的终端，或应用失焦时的终端。'),
-        toggle(
-          'desktop',
-          'Windows 桌面通知',
-          '默认关闭；启用后首次后台通知会注册本应用通知身份。系统勿扰/通知设置仍优先；未打包应用不能保证从通知中心撤回。',
-        ),
+        // Desktop only: Android has no notification identity to register.
+        if (!touchShell)
+          toggle(
+            'desktop',
+            'Windows 桌面通知',
+            '默认关闭；启用后首次后台通知会注册本应用通知身份。系统勿扰/通知设置仍优先；未打包应用不能保证从通知中心撤回。',
+          ),
         toggle(
           'preview',
           '在通知中显示远端内容',

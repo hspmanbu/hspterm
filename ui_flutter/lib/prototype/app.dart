@@ -212,25 +212,28 @@ class PrototypeAppState extends State<PrototypeApp> {
     }
   }
 
-  Future<AppExitResponse> _requestExit() {
+  Future<AppExitResponse> _requestExit({bool alwaysConfirm = false}) {
     if (_exitApproved) return Future.value(AppExitResponse.exit);
-    return _exitDecision ??= _decideExit().whenComplete(
-      () => _exitDecision = null,
-    );
+    return _exitDecision ??= _decideExit(alwaysConfirm: alwaysConfirm)
+        .whenComplete(() => _exitDecision = null);
   }
 
-  Future<AppExitResponse> _decideExit() async {
+  Future<AppExitResponse> _decideExit({bool alwaysConfirm = false}) async {
     final context = (widget.navigatorKey ?? _navigator).currentContext;
     if (context == null || !mounted) return AppExitResponse.exit;
-    if (m.activeTransferCount > 0 ||
+    final active =
+        m.activeTransferCount > 0 ||
         m.hasPendingExternalDelivery ||
         m.hasActiveSessions ||
-        m.hasActiveEditors) {
+        m.hasActiveEditors;
+    if (active || alwaysConfirm) {
       if (!await confirm(
         context,
         m.isMock ? '退出 HSPTerm 原型？' : '退出 HSPTerm？',
         m.isMock
             ? '还有模拟会话或传输任务。关闭后原型数据不会保留；正式版将在退出前保存未完成任务并有序释放连接。'
+            : !active
+            ? '没有活动的 SSH 会话、编辑文档或传输任务。退出将关闭应用。'
             : m.hasActiveEditors
             ? '还有活动编辑文档。退出将停止当前编辑操作、保留本机加密草稿，关闭连接并释放终端临时历史。'
             : '还有活动 SSH 会话。退出将关闭连接并释放终端临时历史。',
@@ -249,6 +252,24 @@ class PrototypeAppState extends State<PrototypeApp> {
       return AppExitResponse.cancel;
     }
     return AppExitResponse.exit;
+  }
+
+  /// Touch shell bottom bar: the explicit "退出应用". Always confirmed; then
+  /// the same ordered shutdown as the desktop close button (sessions, editors,
+  /// drafts) and finally the Android activity finishes with its engine. The
+  /// system back key never comes here — it keeps the sessions alive.
+  Future<void> _exitApp() async {
+    if (m.isClosing) return;
+    if (await _requestExit(alwaysConfirm: true) != AppExitResponse.exit ||
+        !mounted) {
+      return;
+    }
+    _exitApproved = true;
+    final finished = await finishAndroidApp();
+    if (!finished && mounted) {
+      // No native hook: finishing the task is the embedding's own exit.
+      await SystemNavigator.pop();
+    }
   }
 
   Future<void> window(BuildContext context, String method) async {
@@ -575,7 +596,12 @@ class PrototypeAppState extends State<PrototypeApp> {
                 },
               ),
               if (narrow && !keyboardOpen)
-                _TouchNavBar(model: m, pane: touchPane, navigate: navigate),
+                _TouchNavBar(
+                  model: m,
+                  pane: touchPane,
+                  navigate: navigate,
+                  exit: _exitApp,
+                ),
               // While typing on a phone the status line and the
               // navigation give their height back to the terminal.
               if (!(narrow && keyboardOpen))
@@ -714,17 +740,20 @@ class _TouchTitle extends StatelessWidget {
   );
 }
 
-/// Narrow touch shell navigation: terminal / SFTP / queue / hosts / settings,
-/// one pane at a time instead of side-by-side panels.
+/// Narrow touch shell navigation: terminal / SFTP / hosts / settings / exit,
+/// one pane at a time instead of side-by-side panels. The transfer queue has
+/// no entry of its own: it lives behind the SFTP panel's 传输队列 button.
 class _TouchNavBar extends StatelessWidget {
   const _TouchNavBar({
     required this.model,
     required this.pane,
     required this.navigate,
+    required this.exit,
   });
   final WorkbenchModel model;
   final Future<void> Function(bool sidebar, {bool queue}) pane;
   final Future<void> Function(WorkPage) navigate;
+  final Future<void> Function() exit;
 
   @override
   Widget build(BuildContext context) {
@@ -742,15 +771,8 @@ class _TouchNavBar extends StatelessWidget {
         'sftp',
         Icons.folder_open_outlined,
         'SFTP',
-        workspace && m.sidebar && !m.queueMaximized,
+        workspace && m.sidebar,
         () => pane(true),
-      ),
-      (
-        'queue',
-        Icons.swap_vert,
-        '队列',
-        workspace && m.sidebar && m.queueMaximized,
-        () => pane(true, queue: true),
       ),
       (
         'hosts',
@@ -766,6 +788,7 @@ class _TouchNavBar extends StatelessWidget {
         m.page == WorkPage.settings,
         () => navigate(WorkPage.settings),
       ),
+      ('exit', Icons.logout, '退出', false, exit),
     ];
     return Container(
       key: const ValueKey('touch-nav'),

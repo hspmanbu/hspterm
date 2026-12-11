@@ -635,10 +635,13 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
         backupSettingsBuilder: (_) => Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            WindowsUnlockSettingsPanel(
-              run: (action) => m.runLocalSettings(action),
-            ),
-            const SizedBox(height: 20),
+            // DPAPI convenience unlock exists on Windows only.
+            if (!touchShell) ...[
+              WindowsUnlockSettingsPanel(
+                run: (action) => m.runLocalSettings(action),
+              ),
+              const SizedBox(height: 20),
+            ],
             ConfigurationBackupPanel(
               controller: m.configurationBackups,
               files: widget.backupFiles,

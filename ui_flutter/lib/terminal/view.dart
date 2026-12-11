@@ -17,6 +17,8 @@ import 'package:flutter/services.dart';
 
 import '../src/rust/api.dart' as rust;
 import '../run_log.dart';
+import '../platform/android_file.dart' show androidSafSupported;
+import '../platform/save_document.dart' show produceDocument;
 import '../platform/touch_shell.dart';
 import 'controller.dart';
 import 'suggestions.dart';
@@ -25,6 +27,7 @@ import 'painter.dart';
 import 'scrollbar.dart';
 import 'tmux_history.dart';
 import 'links.dart';
+import 'touch_keybar.dart' show touchShiftModifier;
 import 'typography.dart';
 
 class TerminalView extends StatefulWidget {
@@ -110,6 +113,14 @@ class TerminalViewState extends State<TerminalView>
   bool _touchSelecting = false, _touchScrolling = false;
   double _touchScrollCarry = 0, _pinchBaseSize = 0;
   double? _pinchDistance;
+  // Free selection (long press): the pressed cell stays the anchor and is
+  // marked with a start handle while the selection lives.
+  Point<int>? _touchAnchor;
+  // True while a touch gesture is in progress or the selection menu just
+  // closed: re-focusing the view must not raise the soft keyboard. Only a
+  // plain tap raises it, like every Android text view.
+  bool _touchKeyboardSuppressed = false;
+  bool _touchMouseMoved = false;
   Size _cell = const Size(9, 20);
   static const _empty = TextEditingValue(
     text: '\u200b',
@@ -257,6 +268,7 @@ class TerminalViewState extends State<TerminalView>
       return KeyEventResult.ignored;
     };
     c.addListener(_changed);
+    c.touchShiftEnterLf = _touch;
     _suggestions = TerminalSuggestionsController(c);
   }
 
@@ -276,10 +288,12 @@ class TerminalViewState extends State<TerminalView>
       oldWidget.controller.removeListener(_changed);
       _suggestions.dispose();
       _suggestions = TerminalSuggestionsController(c);
+      c.touchShiftEnterLf = _touch;
       c.addListener(_changed);
       _cache.clear();
       _cancelPendingTextKey();
       _touchReset();
+      _touchAnchor = null;
       _ime.reset();
       c.composing = false;
       _preedit.value = '';
@@ -441,9 +455,13 @@ class TerminalViewState extends State<TerminalView>
           enableIMEPersonalizedLearning: false,
         ),
       );
-      _connection!
-        ..setEditingState(_editing)
-        ..show();
+      _connection!.setEditingState(_editing);
+      // Android: the system back key can hide the IME while this connection
+      // stays open, and the selection menu re-focuses the view when it
+      // closes. A touch gesture therefore attaches quietly; the plain tap
+      // raises the keyboard explicitly (_showTouchKeyboard). Desktop and a
+      // focus gained by keyboard traversal keep requesting the IME here.
+      if (!_touch || !_touchKeyboardSuppressed) _connection!.show();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && (_connection?.attached ?? false)) {
           _syncImeGeometry(c.metadata);
@@ -855,44 +873,20 @@ class TerminalViewState extends State<TerminalView>
     }
   }
 
-  static const _touchWordDelimiters = '()[]{}<>"\'`,;:!?=+*/\\|&';
-
-  /// Word under the long-pressed cell (whitespace and punctuation delimit);
-  /// whitespace or an empty cell selects just that cell.
-  (Point<int>, Point<int>) _touchWordRange(Point<int> cell) {
-    final rows = c.rows;
-    if (cell.y < 0 || cell.y >= rows.length) return (cell, cell);
-    final row = rows[cell.y];
-    if (cell.x < 0 || cell.x >= row.length) return (cell, cell);
-    bool word(rust.RenderCell c) =>
-        c.text.isNotEmpty &&
-        c.text.trim().isNotEmpty &&
-        !_touchWordDelimiters.contains(c.text);
-    if (row[cell.x].flags & 64 != 0) {
-      // Trailing half of a wide glyph: the whole glyph.
-      return cell.x > 0 ? (Point(cell.x - 1, cell.y), cell) : (cell, cell);
-    }
-    if (!word(row[cell.x])) return (cell, cell);
-    var left = cell.x, right = cell.x;
-    while (left > 0 && row[left].flags & 64 == 0 && word(row[left - 1])) {
-      left--;
-    }
-    while (right + 1 < row.length &&
-        row[right + 1].flags & 64 == 0 &&
-        word(row[right + 1])) {
-      right++;
-    }
-    return (Point(left, cell.y), Point(right, cell.y));
-  }
-
   void _touchDown(PointerDownEvent event) {
     _suppressPassiveMouse = false;
     _suggestions.dismiss();
+    // The keyboard is only requested once the gesture turns out to be a
+    // plain tap: a scroll, a pinch or a long-press selection must not raise
+    // it (see _showTouchKeyboard).
+    _touchKeyboardSuppressed = true;
     _focus.requestFocus();
     // Mouse-reporting programs and the tmux viewer keep the pointer routing
     // they already have (press/motion/release forwarded as with a mouse).
     if (_forwardRemoteMouse || c.tmuxReadonly != null) {
       _touchMousePointer = event.pointer;
+      _touchMouseMoved = false;
+      _touchOrigin = event.localPosition;
       _pointerDown(event);
       return;
     }
@@ -903,6 +897,7 @@ class TerminalViewState extends State<TerminalView>
       _touchLongPress = null;
       if (_touchSelecting) c.clearSelection();
       _anchor = null;
+      _touchAnchor = null;
       _touchSelecting = _touchScrolling = false;
       _touchScrollCarry = 0;
       _pinchPointer = event.pointer;
@@ -921,18 +916,33 @@ class TerminalViewState extends State<TerminalView>
     _touchLongPress = Timer(kLongPressTimeout, _touchLongPressFired);
   }
 
+  /// Long press enters free selection: the pressed cell is the anchor (marked
+  /// with a start handle) and nothing else is selected yet, so a drag selects
+  /// exactly what the finger covers — from the anchor towards the finger in
+  /// either direction — instead of whole words.
   void _touchLongPressFired() {
     _touchLongPress = null;
     final cell = _touchCell;
     if (cell == null || _touchPointer == null || !mounted) return;
     _touchSelecting = true;
-    final (start, end) = _touchWordRange(cell);
-    _anchor = start;
-    c.select(start, end);
+    _touchAnchor = cell;
+    _anchor = cell;
+    c.select(cell, cell);
     unawaited(HapticFeedback.selectionClick());
     // The menu opens when the finger lifts (Android text-selection order):
     // until then dragging extends the selection, and pushing a route while
     // the pointer is down would cancel the gesture.
+    if (mounted) setState(() {});
+  }
+
+  /// Raises the soft keyboard for an already focused terminal. Android lets
+  /// the user dismiss the IME (back key, keyboard button) while the text
+  /// input connection and the focus stay, so a later tap must ask the IME to
+  /// show again; `requestFocus` alone is a no-op on a focused node.
+  void _showTouchKeyboard() {
+    _touchKeyboardSuppressed = false;
+    if (!(_connection?.attached ?? false)) return;
+    _connection!.show();
   }
 
   /// Copy/paste menu for the finished long-press selection.
@@ -991,7 +1001,14 @@ class TerminalViewState extends State<TerminalView>
 
   /// Returns true when the event was consumed by the touch path.
   bool _touchMove(PointerMoveEvent event) {
-    if (_touchMousePointer == event.pointer) return false;
+    if (_touchMousePointer == event.pointer) {
+      // A forwarded press that stays put is a tap (raises the keyboard on
+      // release); a drag scrolls the TUI and must not.
+      if ((event.localPosition - _touchOrigin).distance > kTouchSlop) {
+        _touchMouseMoved = true;
+      }
+      return false;
+    }
     final pinch = _pinchPointer;
     if (pinch != null &&
         (event.pointer == pinch || event.pointer == _touchPointer)) {
@@ -1010,6 +1027,8 @@ class TerminalViewState extends State<TerminalView>
     }
     if (event.pointer != _touchPointer) return true;
     if (_touchSelecting) {
+      // The anchor stays where the finger pressed; the selection reaches
+      // the finger in whichever direction it moved.
       if (_anchor != null) c.select(_anchor!, _point(event.localPosition));
       _touchLast = event.localPosition;
       return true;
@@ -1036,6 +1055,8 @@ class TerminalViewState extends State<TerminalView>
   bool _touchUp(PointerUpEvent event) {
     if (_touchMousePointer == event.pointer) {
       _touchMousePointer = null;
+      // TUI tap (no drag): the keyboard comes back like after any tap.
+      if (!_touchMouseMoved) _showTouchKeyboard();
       return false;
     }
     if (_pinchPointer != null) {
@@ -1053,12 +1074,25 @@ class TerminalViewState extends State<TerminalView>
     if (selecting) {
       _anchor = null;
       _copySelectionIfWanted();
+      // The keyboard stays down while the menu is up and after a tap
+      // dismissed it: that tap only closes the menu (the modal barrier
+      // consumes it, so the terminal sees neither a click nor a caret move).
       if (c.selectionStart != null && cell != null) {
         _showTouchMenu(event.position, cell);
+      } else {
+        _touchAnchor = null;
       }
       return true;
     }
     if (scrolling) return true;
+    // A plain tap brings the keyboard back and leaves any finished selection.
+    if (c.selectionStart != null) {
+      setState(() {
+        _touchAnchor = null;
+        c.clearSelection();
+      });
+    }
+    _showTouchKeyboard();
     // A plain tap places the caret exactly like a primary mouse click.
     if (cell != null &&
         cell == _point(event.localPosition) &&
@@ -1077,7 +1111,12 @@ class TerminalViewState extends State<TerminalView>
     if (event.pointer == _touchPointer || event.pointer == _pinchPointer) {
       final selecting = _touchSelecting;
       _touchReset();
-      if (selecting) _anchor = null;
+      if (selecting) {
+        // The system took the pointer away (route change, app pause): the
+        // selection made so far stays, the menu never opens.
+        _anchor = null;
+        if (mounted) setState(() => _touchAnchor = null);
+      }
     }
     return true;
   }
@@ -1393,9 +1432,14 @@ class TerminalViewState extends State<TerminalView>
       RegExp(r'[:.]'),
       '-',
     );
+    final name = 'HSPTerm-history-$stamp.txt';
+    if (androidSafSupported) {
+      await _exportHistoryDocument(id, name);
+      return;
+    }
     final path = await _pickExportDestination(
       initialDirectory: directory,
-      suggestedName: 'HSPTerm-history-$stamp.txt',
+      suggestedName: name,
     );
     if (path == null || path.isEmpty) return;
     try {
@@ -1416,6 +1460,23 @@ class TerminalViewState extends State<TerminalView>
           // Losing the memory never fails the completed export.
         }
       }
+    }
+  }
+
+  /// Android: the user first picks where the document goes
+  /// (`ACTION_CREATE_DOCUMENT`); there is no path to hand to the core and no
+  /// storage permission to request. The core still exports to an
+  /// app-private temporary file, which is then streamed into the picked
+  /// document and removed.
+  Future<void> _exportHistoryDocument(int id, String name) async {
+    try {
+      await produceDocument(
+        suggestedName: name,
+        mimeType: 'text/plain',
+        write: (path) => c.backend.exportHistory(id, path),
+      );
+    } catch (error) {
+      c.report(error);
     }
   }
 
@@ -1641,6 +1702,22 @@ class TerminalViewState extends State<TerminalView>
                   _run(_chooseSuggestion(true, index: index, ticket: ticket)),
               delete: (index, ticket) => _run(_deleteSuggestion(index, ticket)),
             ),
+            // Android free selection: the start handle marks the cell the
+            // long press anchored; the finger extends the selection from it.
+            if (_touch &&
+                _touchAnchor != null &&
+                c.selectionStart != null &&
+                c.selectionEnd != null)
+              Positioned(
+                key: const ValueKey('touch-selection-handle'),
+                left: _touchAnchor!.x * _cell.width - 7,
+                top: (_touchAnchor!.y + 1) * _cell.height - 2,
+                child: IgnorePointer(
+                  child: _TouchSelectionHandle(
+                    color: Theme.of(context).colorScheme.primary,
+                  ),
+                ),
+              ),
             if (_searchOpen)
               Positioned(
                 top: 0,
@@ -1817,7 +1894,24 @@ class TerminalViewState extends State<TerminalView>
   void performAction(TextInputAction action) {
     if (!_focus.hasFocus || _ime.composing) return;
     _snapToBottomForInput();
-    _run(c.key(rust.KeyboardInput(key: 'Enter', modifiers: 0, kind: 0)));
+    // Touch keybar sticky Shift + the soft keyboard's Enter: a line feed
+    // (NL) instead of the carriage return, through the same controller
+    // path. Hardware Shift+Enter keeps the negotiated encoding.
+    if (touchShell && (c.touchModifiers.value & touchShiftModifier) != 0) {
+      c.touchModifierBits = 0;
+      _traceInput('sticky', kind: touchShiftModifier);
+      _run(
+        c.key(
+          rust.KeyboardInput(
+            key: 'Enter',
+            modifiers: touchShiftModifier,
+            kind: 0,
+          ),
+        ),
+      );
+    } else {
+      _run(c.key(rust.KeyboardInput(key: 'Enter', modifiers: 0, kind: 0)));
+    }
     _ime.reset();
     _connection?.setEditingState(_empty);
   }
@@ -1854,6 +1948,34 @@ class TerminalViewState extends State<TerminalView>
     _cache.dispose();
     super.dispose();
   }
+}
+
+/// Start handle of an Android free selection: a stem under the anchored
+/// cell widening into a drop, like the platform text-selection handles.
+class _TouchSelectionHandle extends StatelessWidget {
+  const _TouchSelectionHandle({required this.color});
+  final Color color;
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    key: const ValueKey('touch-selection-handle-mark'),
+    width: 14,
+    height: 22,
+    child: Column(
+      children: [
+        Container(width: 3, height: 10, color: color),
+        Container(
+          width: 14,
+          height: 12,
+          decoration: BoxDecoration(
+            color: color,
+            borderRadius: const BorderRadius.vertical(
+              bottom: Radius.circular(7),
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
 }
 
 /// The route owns this editor until it unmounts, including the exit animation.

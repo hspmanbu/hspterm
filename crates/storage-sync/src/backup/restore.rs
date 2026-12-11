@@ -256,6 +256,7 @@ impl PreparedRestore {
         journal: Option<(Option<Bytes>, Bytes)>,
         settings: Vec<(String, Option<Bytes>)>,
         identities: (Option<Bytes>, Bytes),
+        direction: Option<Bytes>,
     ) -> Self {
         // Ordinary synchronization has per-record and ledger CAS. Keep the
         // running Vault scope so a metadata-only ACK does not invalidate every
@@ -271,6 +272,13 @@ impl PreparedRestore {
             let key = cloud_sync::journal::RECORD.to_owned();
             self.expected.insert(key.clone(), prior);
             self.candidate.insert(key, next);
+        }
+        // The whole-direction choice the user made for this exact source is
+        // retired by the commit that applies it: a precondition without a
+        // candidate row is a compare-and-delete.
+        if let Some(prior) = direction {
+            self.expected
+                .insert(cloud_sync::journal::DIRECTION.to_owned(), Some(prior));
         }
         // Existing device-local target rows are preconditions, not removals.
         // Preserve their exact plaintext while binding the transaction to them.

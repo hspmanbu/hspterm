@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:file_selector/file_selector.dart';
 
 import 'design.dart';
+import '../platform/save_document.dart';
 import '../platform/touch_shell.dart';
 import '../workbench/model.dart';
 import '../workbench/forwarding_dialog.dart';
@@ -1009,13 +1010,12 @@ class HostManagerState extends State<HostManager> {
         ),
         TextButton(
           onPressed: () async {
-            final target = await _saveKeyLocation(
-              suggestedName: 'id_ssh.pub',
-              confirmButtonText: '导出公钥',
-            );
+            final target = await _saveKeyLocation(suggestedName: 'id_ssh.pub');
             if (target == null || !c.mounted) return;
             try {
-              await m.exportPublicKey(editingId!, target.path);
+              await target.produce(
+                (path) => m.exportPublicKey(editingId!, path),
+              );
               if (c.mounted) notice(c, '公钥已导出');
             } catch (error) {
               if (c.mounted) notice(c, '公钥导出失败：$error');
@@ -1027,14 +1027,16 @@ class HostManagerState extends State<HostManager> {
     ),
   );
 
-  Future<FileSaveLocation?> _saveKeyLocation({
+  /// Where a key export goes. Desktop: the native save dialog. Android has
+  /// no save dialog and no storage permission: the document is created
+  /// through the system picker and the produced file is streamed into it.
+  Future<SaveDocument?> _saveKeyLocation({
     required String suggestedName,
-    required String confirmButtonText,
   }) async {
     try {
-      return await getSaveLocation(
+      return await pickSaveDocument(
         suggestedName: suggestedName,
-        confirmButtonText: confirmButtonText,
+        mimeType: 'text/plain',
       );
     } catch (error) {
       if (mounted) {
@@ -1133,10 +1135,7 @@ class HostManagerState extends State<HostManager> {
       if (mounted) notice(context, '请输入主密码', level: AppNoticeLevel.warning);
       return;
     }
-    final location = await _saveKeyLocation(
-      suggestedName: 'id_ssh',
-      confirmButtonText: '导出私钥',
-    );
+    final location = await _saveKeyLocation(suggestedName: 'id_ssh');
     if (location == null || !mounted) {
       password = '';
       return;
@@ -1144,7 +1143,7 @@ class HostManagerState extends State<HostManager> {
     setState(() => _saving = true);
     try {
       await _flushDraft();
-      await m.exportKey(editingId!, location.path, password);
+      await location.produce((path) => m.exportKey(editingId!, path, password));
       if (mounted) notice(context, '私钥已保存到所选新文件；未写入剪贴板');
     } catch (error) {
       if (mounted) {

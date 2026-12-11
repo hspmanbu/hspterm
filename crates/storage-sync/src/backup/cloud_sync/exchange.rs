@@ -146,6 +146,20 @@ impl Exchange {
                         }
                         Err(error) => return Err(error),
                     };
+                // First contact with an existing dataset (EMPTY baseline) on a
+                // device without user content of its own: the fresh-install
+                // case. Its default group, order and preference units are
+                // what any new installation writes before synchronizing, not
+                // edits of a dataset it has never seen, so a three-way merge
+                // against an empty ancestor would wrongly report every
+                // overlapping unit as "modified on both sides". The cloud
+                // document is adopted as a whole instead; only command
+                // history keeps its union. Nothing is published unless that
+                // union adds entries.
+                if self.base.items.is_empty() && self.local.pristine()? {
+                    self.local = self.local.adopted(&remote, &self.actor, now)?;
+                    self.base = remote.clone();
+                }
                 (self.remote_prior, self.local_choice) =
                     self.local.align_hosts(&mut self.base, &mut remote)?;
                 self.remote = Some(remote.clone());

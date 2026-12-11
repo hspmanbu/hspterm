@@ -1,3 +1,4 @@
+import '../platform/touch_shell.dart';
 import '../prototype/design.dart';
 
 import 'dart:async';
@@ -50,6 +51,12 @@ class _FontPickerState extends State<_FontPicker> {
   }
 
   Future<void> _load() async {
+    // Android exposes no system font catalogue: the built-in and imported
+    // fonts stay, without an error line about the missing list.
+    if (touchShell) {
+      _loading = false;
+      return;
+    }
     try {
       final names = await widget.systemFamilies();
       if (!mounted) return;

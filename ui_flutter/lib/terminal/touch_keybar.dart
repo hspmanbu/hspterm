@@ -3,8 +3,13 @@ import 'package:flutter/material.dart';
 import '../src/rust/api.dart' as rust;
 import 'controller.dart';
 
-/// Sticky modifier bits shared with the terminal key path (2 = Alt, 4 = Ctrl).
-const touchAltModifier = 2, touchCtrlModifier = 4;
+/// Sticky modifier bits shared with the terminal key path (1 = Shift,
+/// 2 = Alt, 4 = Ctrl).
+const touchShiftModifier = 1, touchAltModifier = 2, touchCtrlModifier = 4;
+
+/// Row height of the strip in logical pixels: compact, so the two rows cost
+/// the terminal as little height as possible above the soft keyboard.
+const touchKeybarHeight = 33.0;
 
 /// One key of the Android soft-keyboard auxiliary strip.
 class TouchKey {
@@ -22,6 +27,7 @@ class TouchKey {
 const touchKeyRow1 = [
   TouchKey('esc', 'Esc', key: 'Escape'),
   TouchKey('tab', 'Tab', key: 'Tab'),
+  TouchKey('shift', 'Shift'),
   TouchKey('ctrl', 'Ctrl'),
   TouchKey('alt', 'Alt'),
   TouchKey('minus', '-', key: '-', text: '-'),
@@ -43,9 +49,11 @@ const touchKeyRow2 = [
 /// Auxiliary key strip shown by the touch shell while the soft keyboard is
 /// open. Every key is handed to [onKey], which the workbench routes into the
 /// focused terminal's existing key path (controller.key); nothing is executed
-/// locally and no local shell is involved. Ctrl/Alt are one-shot sticky
+/// locally and no local shell is involved. Shift/Ctrl/Alt are one-shot sticky
 /// modifiers kept on the controller so the next soft-keyboard character
-/// (which arrives as IME text, not as a key event) carries them too.
+/// (which arrives as IME text, not as a key event) carries them too; sticky
+/// Shift followed by the keyboard's Enter sends a line feed instead of a
+/// carriage return (see TerminalController.touchShiftEnterLf).
 class TouchKeybar extends StatelessWidget {
   const TouchKeybar({
     super.key,
@@ -101,7 +109,7 @@ class _TouchKeyRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) => SizedBox(
     key: rowKey,
-    height: 40,
+    height: touchKeybarHeight,
     child: Row(
       children: [
         for (final key in keys)
@@ -130,6 +138,7 @@ class _TouchKeyButton extends StatelessWidget {
   final void Function(rust.KeyboardInput input) onKey;
 
   int get _modifier => switch (definition.id) {
+    'shift' => touchShiftModifier,
     'ctrl' => touchCtrlModifier,
     'alt' => touchAltModifier,
     _ => 0,
@@ -170,7 +179,7 @@ class _TouchKeyButton extends StatelessWidget {
           child: InkWell(
             onTap: _tap,
             child: Container(
-              height: 40,
+              height: touchKeybarHeight,
               decoration: BoxDecoration(
                 color: sticky ? scheme.primary.withValues(alpha: .28) : null,
                 border: Border(right: BorderSide(color: scheme.outlineVariant)),
@@ -180,7 +189,7 @@ class _TouchKeyButton extends StatelessWidget {
                   definition.label,
                   maxLines: 1,
                   style: TextStyle(
-                    fontSize: 13,
+                    fontSize: 12,
                     color: sticky ? scheme.primary : scheme.onSurfaceVariant,
                   ),
                 ),

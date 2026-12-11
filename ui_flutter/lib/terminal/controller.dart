@@ -210,13 +210,19 @@ class TerminalController extends ChangeNotifier {
   final closingChanges = ValueNotifier<bool>(false);
   final shellInputChanges = ValueNotifier<int>(0);
 
-  /// Android touch keybar sticky modifiers (2 = Alt, 4 = Ctrl), one shot: the
-  /// next key — keybar or IME text — carries and clears them. Desktop never
-  /// writes this, so the hardware key path is unchanged.
+  /// Android touch keybar sticky modifiers (1 = Shift, 2 = Alt, 4 = Ctrl),
+  /// one shot: the next key — keybar or IME text — carries and clears them.
+  /// Desktop never writes this, so the hardware key path is unchanged.
   final touchModifiers = ValueNotifier<int>(0);
   set touchModifierBits(int value) {
     if (!_notifiersDisposed) touchModifiers.value = value;
   }
+
+  /// Android touch shell: the sticky Shift followed by the soft keyboard's
+  /// Enter sends a line feed (NL) instead of the carriage return, exactly
+  /// like the tmux Shift+Enter compatibility option. Desktop leaves this off,
+  /// so hardware Shift+Enter keeps the negotiated keyboard encoding.
+  bool touchShiftEnterLf = false;
 
   /// True while the private plain-shell input proof is ready. An exited TUI
   /// often leaves mouse reporting on; forwarding events then only feeds the
@@ -944,10 +950,9 @@ class TerminalController extends ChangeNotifier {
       return;
     }
     try {
-      if (tmuxReadonly != null &&
-          tmuxShiftEnterLf &&
-          input.key == 'Enter' &&
-          input.modifiers == 1) {
+      if (input.key == 'Enter' &&
+          input.modifiers == 1 &&
+          (touchShiftEnterLf || (tmuxReadonly != null && tmuxShiftEnterLf))) {
         if (tmuxReadonly == true || input.kind == 2) return;
         await _ordered((id) async {
           _clearCaretEdit();

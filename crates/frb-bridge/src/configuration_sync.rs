@@ -79,6 +79,9 @@ struct Workflow {
     step: Option<ExchangeStep>,
     review: Option<String>,
     restore: bool,
+    /// The whole-direction choice the user already made for this exact
+    /// dataset and local source, replayed without asking again.
+    remembered: Option<cloud::Divergence>,
 }
 enum Transport {
     WebDav(webdav::WebDav),
@@ -610,6 +613,21 @@ async fn read_step(
             }
             Err(error) => return Err(anyhow::Error::new(error)),
         };
+        // The user already answered this question for exactly this local
+        // source and dataset: replay the whole-direction choice instead of
+        // reporting the same both-modified units (and re-opening the dialog)
+        // on every attempt after a failed publication or apply.
+        let step = if !step.summary().diverged.is_empty()
+            && let Some(direction) = flow.remembered
+        {
+            flow.exchange.resolve_divergence(
+                direction,
+                flow.target.password(),
+                cloud::journal::now_millis()?,
+            )?
+        } else {
+            step
+        };
         flow.step = Some(step);
         ensure_source(&r, &o, &flow)?;
         Ok(flow)
@@ -778,7 +796,7 @@ async fn prepare_impl(id: String, operation: String, snapshot: Option<String>) -
         let (target, transport) = prepare_target(&root, &op, &lease).await?;
         let (r, o) = (root.clone(), op.clone());
         let flow = blocking(&lease, move || {
-            let (baseline, proposal) = crate::api::with_vault(|v| {
+            let (baseline, proposal, remembered) = crate::api::with_vault(|v| {
                 r.check(&o)?;
                 target.ensure_current(v)?;
                 let baseline = Baseline::load(
@@ -788,7 +806,12 @@ async fn prepare_impl(id: String, operation: String, snapshot: Option<String>) -
                 )?;
                 let proposal = baseline.capture_local(v, cloud::journal::now_millis()?)?;
                 target.ensure_proposal(&proposal)?;
-                Ok((baseline, proposal))
+                let remembered = cloud::journal::remembered_direction(
+                    v,
+                    &target.target().collection,
+                    proposal.source_revision(),
+                )?;
+                Ok((baseline, proposal, remembered))
             })?;
             let exchange = Exchange::new(&proposal, baseline.document());
             Ok(Workflow {
@@ -800,6 +823,7 @@ async fn prepare_impl(id: String, operation: String, snapshot: Option<String>) -
                 step: None,
                 review: None,
                 restore: false,
+                remembered,
             })
         })
         .await?;
@@ -1196,6 +1220,17 @@ pub(crate) async fn resolve_direction(
             cloud::journal::now_millis()?,
         )?;
         flow.step = Some(step);
+        // The answer outlives this exchange: a failed publication or apply
+        // must not ask the same question again for the same local source.
+        crate::api::with_vault(|v| {
+            Ok(cloud::journal::remember_direction(
+                v,
+                &flow.target.target().collection,
+                direction,
+                flow.proposal.source_revision(),
+            )?)
+        })?;
+        flow.remembered = Some(direction);
         ensure_source(&r, &o, &flow)?;
         Ok(flow)
     })

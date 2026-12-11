@@ -61,6 +61,11 @@ fn bookmarks(bundle: Option<&Bundle>) -> Result<Bookmarks> {
         }
     }
 }
+/// Whether a bookmarks unit carries no entry at all. User-created bookmarks
+/// are content, so a device holding any is not a pristine first contact.
+pub(super) fn bookmarks_empty(bundle: Option<&Bundle>) -> Result<bool> {
+    Ok(bookmarks(bundle)?.items.is_empty())
+}
 fn bookmark_bundle(items: Vec<Bookmark>) -> Result<Bundle> {
     if items.len() > 10000 {
         return Err(SyncError::Capacity);

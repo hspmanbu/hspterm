@@ -1,15 +1,25 @@
+import '../platform/android_file.dart';
+import '../platform/save_document.dart';
 import '../prototype/design.dart';
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'configuration_backup.dart';
 
 abstract interface class ConfigurationBackupFiles {
   Future<String?> open();
+
+  /// Where the next export is written (a filesystem path the core can use).
   Future<String?> save();
+
+  /// Called after the export wrote the location [save] returned. Android
+  /// only: streams that temporary into the document the user picked.
+  Future<void> finish(String location) async {}
 }
 
 class NativeConfigurationBackupFiles implements ConfigurationBackupFiles {
@@ -21,12 +31,48 @@ class NativeConfigurationBackupFiles implements ConfigurationBackupFiles {
     ],
   ))?.path;
   @override
-  Future<String?> save() async => (await getSaveLocation(
-    suggestedName: 'HSPTerm-backup.hspbackup',
-    acceptedTypeGroups: [
-      const XTypeGroup(label: 'HSPTerm 加密备份', extensions: ['hspbackup']),
-    ],
-  ))?.path;
+  Future<String?> save() async {
+    if (!androidSafSupported) {
+      return (await getSaveLocation(
+        suggestedName: 'HSPTerm-backup.hspbackup',
+        acceptedTypeGroups: [
+          const XTypeGroup(label: 'HSPTerm 加密备份', extensions: ['hspbackup']),
+        ],
+      ))?.path;
+    }
+    // Android: no save dialog and no storage permission. The document is
+    // created through the system picker first; the core then writes into an
+    // app-private temporary that [finish] streams into that document.
+    final document = await pickSaveDocument(
+      suggestedName: 'HSPTerm-backup.hspbackup',
+      mimeType: 'application/octet-stream',
+    );
+    if (document == null) return null;
+    final cache = await getTemporaryDirectory();
+    final path = '${cache.path}/HSPTerm-backup.hspbackup';
+    _pending[path] = document;
+    return path;
+  }
+
+  static final _pending = <String, SaveDocument>{};
+  @override
+  Future<void> finish(String location) async {
+    final document = _pending.remove(location);
+    if (document == null) return;
+    try {
+      // The core already wrote the temporary; only the stream into the
+      // picked document is left.
+      final uri = document.uri;
+      if (uri != null) await copyAndroidDocument(uri, location);
+    } finally {
+      try {
+        final file = File(location);
+        if (file.existsSync()) file.deleteSync();
+      } on FileSystemException {
+        // The system cleans the cache.
+      }
+    }
+  }
 }
 
 class ConfigurationBackupPanel extends StatefulWidget {
@@ -82,6 +128,7 @@ class _ConfigurationBackupPanelState extends State<ConfigurationBackupPanel> {
       final input = await _passwords('export');
       if (!mounted || input == null) return;
       await c.export(location, input.current, input.backup);
+      await widget.files.finish(location);
     } catch (error) {
       c.reportFailure('无法完成备份文件选择或确认：$error');
     } finally {

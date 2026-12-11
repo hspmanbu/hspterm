@@ -25,6 +25,9 @@ Future<void> showConfigurationSyncReview(
             controller.state?.review?.token == original.review!.token;
         return AlertDialog(
           scrollable: true,
+          // On a phone the three actions wrap into a column; the framework's
+          // default overflow spacing is 0, which stacked them edge to edge.
+          actionsOverflowButtonSpacing: 10,
           title: const Text('选择配置同步方向'),
           content: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 520),
@@ -122,6 +125,7 @@ Future<void> showCloudConfigurationHistory(
                           final confirmed = await showAppDialog<bool>(
                             context: ctx,
                             builder: (c) => AlertDialog(
+                              actionsOverflowButtonSpacing: 10,
                               title: const Text('恢复此快照？'),
                               content: const Text(
                                 '将以该历史版本覆盖本机和云端配置。当前云端配置会保留为新的历史快照；正在运行的终端不会自动重新连接。',

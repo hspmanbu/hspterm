@@ -1,10 +1,12 @@
+import '../app_notice.dart' show appMessage;
+import '../platform/android_file.dart' show androidFileError;
+import '../platform/save_document.dart';
 import '../prototype/design.dart';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PlatformException;
 
-import 'dart:io';
-
-import 'package:file_selector/file_selector.dart';
+import 'package:file_selector/file_selector.dart' show XTypeGroup;
 
 import '../run_log.dart';
 import 'runtime_diagnostics.dart';
@@ -91,6 +93,12 @@ class _DiagnosticsPanelState extends State<DiagnosticsPanel> {
   String _terminal = 'all';
   String? _error, _status;
   Map<RuntimeFault, int> _runtime = const {};
+
+  /// Why an export did not complete, in the user's terms. A cancelled picker
+  /// is not an error (it returns before here).
+  static String _exportReason(Object error) =>
+      error is PlatformException ? androidFileError(error) : appMessage(error);
+
   Future<void> _export() async {
     if (_busy) return;
     setState(() {
@@ -102,20 +110,26 @@ class _DiagnosticsPanelState extends State<DiagnosticsPanel> {
     try {
       final name =
           'HSPTerm-${DateTime.now().toUtc().toIso8601String().replaceAll(RegExp(r'[:.]'), '-')}.log';
-      final path = widget.chooseLogFile != null
+      // Android has no save dialog (and no storage permission to ask for):
+      // the document is created through the system picker first.
+      final picked = widget.chooseLogFile != null
           ? await widget.chooseLogFile!(name)
-          : (await getSaveLocation(
+          : null;
+      final document = widget.chooseLogFile != null
+          ? (picked == null ? null : SaveDocument.path(picked))
+          : await pickSaveDocument(
               suggestedName: name,
+              mimeType: 'text/plain',
               acceptedTypeGroups: [
                 const XTypeGroup(label: '日志文件', extensions: ['log']),
               ],
-            ))?.path;
-      if (!mounted || path == null) return;
+            );
+      if (!mounted || document == null) return;
       setState(() => _io = true);
       final native = await widget.gateway.exportLog();
       final contents = AppRunLog.instance.export(native);
       // Replace, never append/reload any previous file or launch log.
-      await File(path).writeAsString(contents, flush: true);
+      await document.writeString(contents);
       AppRunLog.instance.event(AppLogEvent.exported, count: contents.length);
       if (mounted) setState(() => _status = '已导出本次启动日志。');
     } catch (error, stack) {
@@ -124,7 +138,9 @@ class _DiagnosticsPanelState extends State<DiagnosticsPanel> {
         error: error,
         stack: stack,
       );
-      if (mounted) setState(() => _error = '日志导出失败，请检查目标文件权限后重试。');
+      if (mounted) {
+        setState(() => _error = '日志导出失败：${_exportReason(error)}');
+      }
     } finally {
       if (mounted) {
         setState(() {

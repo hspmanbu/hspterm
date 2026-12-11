@@ -1,3 +1,4 @@
+import '../platform/touch_shell.dart';
 import '../run_log.dart';
 import 'settings_style.dart';
 
@@ -6,6 +7,14 @@ import 'package:flutter/material.dart';
 import 'design.dart';
 import 'model.dart';
 import 'settings_leave.dart';
+
+/// Width of the settings category column on the Android touch shell below
+/// the desktop narrow breakpoint. A phone is ~411 logical pixels wide: the
+/// desktop narrow column (166) left barely 245 for the form, which wrapped
+/// almost every label. At 120 the form gets 290. The compact touch tile
+/// (11px label, tighter padding and gap) still fits the longest category
+/// ("历史命令联想", 6 CJK characters) on one line next to its icon.
+const touchSettingsMenuWidth = 120.0;
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({
@@ -522,6 +531,43 @@ class SettingsPageState extends State<SettingsPage> {
     ],
   );
 
+  /// One category entry. On the Android touch shell the tile is compact
+  /// (tighter padding, gap and icon) so the narrow column keeps every label
+  /// on one line; a long-press tooltip keeps a name reachable if a future
+  /// label or a large accessibility font scale ever outgrows the column.
+  /// The desktop tile is exactly what it was.
+  Widget _categoryTile(
+    BuildContext context,
+    String name,
+    IconData icon,
+    bool touch,
+  ) {
+    final style = TextStyle(fontSize: touch ? 11 : 12);
+    final label = touch
+        ? Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: style)
+        : Text(name, style: style);
+    return ListTile(
+      key: ValueKey('settings-$name'),
+      dense: true,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(5)),
+      selected: category == name,
+      selectedTileColor: Theme.of(context).colorScheme.primary
+          .withValues(alpha: .1),
+      leading: Icon(icon, size: touch ? 16 : 17),
+      minLeadingWidth: 16,
+      horizontalTitleGap: touch ? 6 : null,
+      contentPadding: touch ? const EdgeInsets.symmetric(horizontal: 6) : null,
+      title: touch
+          ? Tooltip(
+              message: name,
+              triggerMode: TooltipTriggerMode.longPress,
+              child: label,
+            )
+          : label,
+      onTap: () => _chooseCategory(name),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     _panels[category] = _buildCategory(context);
@@ -581,70 +627,68 @@ class SettingsPageState extends State<SettingsPage> {
             const Divider(height: 1),
             Expanded(
               child: LayoutBuilder(
-                builder: (context, bounds) => Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    SizedBox(
-                      width: bounds.maxWidth < 850 ? 166 : 210,
-                      child: ListView(
-                        padding: const EdgeInsets.all(9),
-                        children: [
-                          for (final entry in categories.entries)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 4),
-                              child: ListTile(
-                                key: ValueKey('settings-${entry.key}'),
-                                dense: true,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(5),
-                                ),
-                                selected: category == entry.key,
-                                selectedTileColor: Theme.of(context)
-                                    .colorScheme
-                                    .primary
-                                    .withValues(alpha: .1),
-                                leading: Icon(entry.value, size: 17),
-                                minLeadingWidth: 16,
-                                title: Text(
+                builder: (context, bounds) {
+                  // Android touch shell: a narrower category column gives the
+                  // form the room a phone screen cannot otherwise spare.
+                  // Desktop (and wide tablet layouts) keep the exact widths
+                  // they had.
+                  final touch = touchShell && bounds.maxWidth < 850;
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SizedBox(
+                        width: touch
+                            ? touchSettingsMenuWidth
+                            : bounds.maxWidth < 850
+                            ? 166
+                            : 210,
+                        child: ListView(
+                          padding: EdgeInsets.all(touch ? 6 : 9),
+                          children: [
+                            for (final entry in categories.entries)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 4),
+                                child: _categoryTile(
+                                  context,
                                   entry.key,
-                                  style: const TextStyle(fontSize: 12),
+                                  entry.value,
+                                  touch,
                                 ),
-                                onTap: () => _chooseCategory(entry.key),
                               ),
-                            ),
-                        ],
+                          ],
+                        ),
                       ),
-                    ),
-                    VerticalDivider(
-                      width: 1,
-                      color: Theme.of(context).dividerColor,
-                    ),
-                    Expanded(
-                      child: Stack(
-                        children: [
-                          for (final entry in _panels.entries)
-                            Positioned.fill(
-                              key: ValueKey('settings-category-${entry.key}'),
-                              child: Offstage(
-                                offstage: entry.key != category,
-                                child: TickerMode(
-                                  enabled: entry.key == category,
-                                  child: ExcludeFocus(
-                                    excluding: entry.key != category,
-                                    child: SettingsLeaveScope(
-                                      registry: _leave,
-                                      category: entry.key,
-                                      child: entry.value,
+                      VerticalDivider(
+                        width: 1,
+                        color: Theme.of(context).dividerColor,
+                      ),
+                      Expanded(
+                        child: Stack(
+                          children: [
+                            for (final entry in _panels.entries)
+                              Positioned.fill(
+                                key: ValueKey('settings-category-${entry.key}'),
+                                child: Offstage(
+                                  offstage: entry.key != category,
+                                  child: TickerMode(
+                                    enabled: entry.key == category,
+                                    child: ExcludeFocus(
+                                      excluding: entry.key != category,
+                                      child: SettingsLeaveScope(
+                                        registry: _leave,
+                                        category: entry.key,
+                                        child: entry.value,
+                                      ),
                                     ),
                                   ),
                                 ),
                               ),
-                            ),
-                        ],
+                          ],
+                        ),
                       ),
-                    ),
-                  ],
-                ),
+                    ],
+                  );
+                },
               ),
             ),
           ],
