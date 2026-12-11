@@ -1,0 +1,39 @@
+// Gradle 9 removed Project.exec(). The cargokit copies bundled with super_native_extensions 0.9.1
+// and irondash_engine_context 0.5.5 still call it from their cargo build tasks, so expose it again
+// as an extra property that forwards to ExecOperations. The pub cache and the checksummed
+// super_native_extensions fork stay untouched.
+import groovy.lang.Closure
+import org.gradle.process.ExecOperations
+import org.gradle.process.ExecSpec
+
+abstract class CargokitExecShim {
+    @Inject
+    abstract ExecOperations getExecOperations()
+
+    Object exec(Closure<?> spec) {
+        return execOperations.exec { ExecSpec target ->
+            Closure<?> configured = (Closure<?>) spec.clone()
+            configured.setDelegate(target)
+            configured.setResolveStrategy(Closure.DELEGATE_FIRST)
+            configured.call(target)
+            // flutter build apk starts Gradle with JAVA_HOME and PATH only; rustup (used by the
+            // cargokit build tool) needs HOME and ~/.cargo/bin, which desktop shells provide.
+            Map<String, ?> env = target.environment
+            String home = System.getProperty("user.home")
+            if (!env.containsKey("HOME") && home != null) {
+                target.environment("HOME", home)
+            }
+            File cargoBin = new File(home, ".cargo/bin")
+            String path = (String) (env.get("PATH") ?: System.getenv("PATH") ?: "")
+            if (cargoBin.isDirectory() && !path.split(File.pathSeparator).contains(cargoBin.absolutePath)) {
+                target.environment("PATH", cargoBin.absolutePath + File.pathSeparator + path)
+            }
+        }
+    }
+}
+
+def cargokitExecShim = objects.newInstance(CargokitExecShim)
+
+allprojects { project ->
+    project.ext.exec = { Closure<?> spec -> cargokitExecShim.exec(spec) }
+}

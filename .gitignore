@@ -12,6 +12,10 @@
 **/.dart_tool/
 **/build/
 
+# Android: Rust .so copied from target/ by ui_flutter/android/app/build.gradle.kts, and APK outputs.
+ui_flutter/android/app/src/main/jniLibs/
+ui_flutter/build/app/outputs/flutter-apk/
+
 **/flutter/ephemeral/
 **/GeneratedPluginRegistrant.java
 **/generated_plugin_registrant.*
