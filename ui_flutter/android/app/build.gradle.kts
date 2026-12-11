@@ -15,6 +15,7 @@ import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
 import java.io.File
+import com.android.build.api.artifact.SingleArtifact
 
 plugins {
     id("com.android.application")
@@ -154,6 +155,12 @@ val hsptermCargoBuild = tasks.register<HsptermCargoBuildTask>("cargoBuildAndroid
             // flutter build apk launches Gradle with a minimal environment (no HOME);
             // rustup resolves ~/.rustup and ~/.cargo through it.
             "HOME" to System.getProperty("user.home"),
+            // Android-only size profile (Cargo merges CARGO_PROFILE_RELEASE_* over the
+            // [profile.release] defaults; Cargo.toml and the desktop builds stay untouched).
+            // panic stays "unwind": the FRB/FFI boundary must keep unwinding.
+            "CARGO_PROFILE_RELEASE_LTO" to "thin",
+            "CARGO_PROFILE_RELEASE_CODEGEN_UNITS" to "1",
+            "CARGO_PROFILE_RELEASE_STRIP" to "debuginfo",
         )
     )
     rustTarget.set(hsptermRustTarget)
@@ -166,6 +173,81 @@ val hsptermCargoBuild = tasks.register<HsptermCargoBuildTask>("cargoBuildAndroid
 }
 
 tasks.named("preBuild") { dependsOn(hsptermCargoBuild) }
+
+// ---------------------------------------------------------------------------
+// Android-only CJK font subset.
+//
+// pubspec.yaml ships the full Noto Sans CJK SC (16.4 MB) to every platform. On
+// Android the asset is replaced by the GB2312 subset generated with
+// tools/subset_android_font.sh (ui_flutter/android/font-subset/, not declared
+// in pubspec). Flutter copies its intermediates/flutter/<variant>/flutter_assets
+// into the merged asset directory *after* merge<Variant>Assets via
+// copyFlutterAssets<Variant>; the overlay task below then replaces that single
+// file in the merged directory, and compress<Variant>Assets (APK and AAB) only
+// runs afterwards. The Flutter intermediate directory is left untouched so the
+// Flutter task's up-to-date check keeps working; the merged directory is
+// rewritten on every build anyway (Flutter's clean/copy pair). Windows/Linux
+// never see the subset: they load the full font from pubspec.yaml.
+// ---------------------------------------------------------------------------
+val hsptermFontSubset =
+    rootProject.layout.projectDirectory.file("font-subset/NotoSansCJKsc-AndroidSubset.otf")
+val hsptermFontAssetPath = "flutter_assets/assets/fonts/NotoSansCJKsc-Regular.otf"
+
+/** Replaces the merged full CJK font asset with the Android subset. */
+abstract class HsptermOverlayFontSubsetTask : DefaultTask() {
+    @get:InputFile
+    abstract val subsetFont: RegularFileProperty
+
+    @get:OutputFile
+    abstract val mergedFont: RegularFileProperty
+
+    @get:Inject
+    abstract val fileOperations: FileSystemOperations
+
+    @TaskAction
+    fun overlay() {
+        val target = mergedFont.get().asFile
+        if (!target.isFile) {
+            throw GradleException(
+                "$target missing: copyFlutterAssets must run first and ship $target.name"
+            )
+        }
+        val fullFontBytes = target.length()
+        fileOperations.copy {
+            from(subsetFont)
+            into(target.parentFile)
+            rename { target.name }
+        }
+        logger.lifecycle(
+            "HSPTerm: Android font subset ${target.path} " +
+                "(${target.length() / 1024 / 1024} MB replaces ${fullFontBytes / 1024 / 1024} MB full font)"
+        )
+    }
+}
+
+androidComponents.onVariants { variant ->
+    val variantName = variant.name.replaceFirstChar { it.uppercase() }
+    if (!hsptermFontSubset.asFile.isFile) {
+        throw GradleException(
+            "Android font subset missing: ${hsptermFontSubset.asFile.path}; " +
+                "generate it with: bash tools/subset_android_font.sh"
+        )
+    }
+    val overlayFontSubset = tasks.register<HsptermOverlayFontSubsetTask>("overlayAndroidFontSubset$variantName") {
+        group = "build"
+        description = "Replaces the full Noto Sans CJK SC asset with the Android GB2312 subset."
+        subsetFont.set(hsptermFontSubset)
+        val mergedAssets = variant.artifacts.get(SingleArtifact.ASSETS)
+        mergedFont.set(mergedAssets.map { it.file(hsptermFontAssetPath) })
+        // copyFlutterAssets<Variant> writes the full font into the merged directory.
+        dependsOn("copyFlutterAssets$variantName")
+    }
+    // Both the APK and the AAB consume compress<Variant>Assets output, so it must
+    // see the subset. Use matching/configureEach: AGP registers the task lazily.
+    tasks.matching { it.name == "compress${variantName}Assets" }.configureEach {
+        dependsOn(overlayFontSubset)
+    }
+}
 
 android {
     namespace = "dev.hspterm.hspterm"
