@@ -210,6 +210,14 @@ class TerminalController extends ChangeNotifier {
   final closingChanges = ValueNotifier<bool>(false);
   final shellInputChanges = ValueNotifier<int>(0);
 
+  /// Android touch keybar sticky modifiers (2 = Alt, 4 = Ctrl), one shot: the
+  /// next key — keybar or IME text — carries and clears them. Desktop never
+  /// writes this, so the hardware key path is unchanged.
+  final touchModifiers = ValueNotifier<int>(0);
+  set touchModifierBits(int value) {
+    if (!_notifiersDisposed) touchModifiers.value = value;
+  }
+
   /// True while the private plain-shell input proof is ready. An exited TUI
   /// often leaves mouse reporting on; forwarding events then only feeds the
   /// shell echo stream, so the view keeps them local instead.
@@ -1535,6 +1543,7 @@ class TerminalController extends ChangeNotifier {
     notices.dispose();
     closingChanges.dispose();
     shellInputChanges.dispose();
+    touchModifiers.dispose();
     transportInfo.dispose();
     super.dispose();
   }

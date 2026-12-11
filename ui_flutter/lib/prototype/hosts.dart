@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:file_selector/file_selector.dart';
 
 import 'design.dart';
+import '../platform/touch_shell.dart';
 import '../workbench/model.dart';
 import '../workbench/forwarding_dialog.dart';
 import '../workbench/openssh_import.dart';
@@ -75,6 +76,17 @@ class HostManagerState extends State<HostManager> {
   bool _bulkOpen = false;
   bool _directDropping = false;
   bool get _newRecord => !m.hosts.any((h) => h.id == editingId);
+
+  /// Touch shell below the breakpoint shows either the host list or the form,
+  /// never both side by side; choosing a host opens the form, the back arrow
+  /// (or the system back key) returns to the list.
+  bool _touchForm = false, _touchList = false;
+  bool get touchFormShowing => _touchList && _touchForm;
+  Future<bool> touchBackToList() async {
+    if (!_touchForm || !await canLeave() || !mounted) return false;
+    setState(() => _touchForm = false);
+    return true;
+  }
 
   String group = '开发环境', auth = '私钥', category = '连接', filterGroup = 'all';
   bool dirty = false, advanced = true, favorite = false;
@@ -650,7 +662,10 @@ class HostManagerState extends State<HostManager> {
       notice(context, '目标主机或草稿已不存在，请重新选择。', level: AppNoticeLevel.warning);
       return;
     }
-    setState(() => load(current));
+    setState(() {
+      load(current);
+      _touchForm = true;
+    });
   }
 
   Future<void> connect(DemoHost host) async {
@@ -1926,9 +1941,13 @@ class HostManagerState extends State<HostManager> {
       absorbing: _saving || _preparingSave || _orderingOpen || _bulkOpen,
       child: LayoutBuilder(
         builder: (context, bounds) {
-          final listWidth = m.hostListWidth
-              .clamp(190, bounds.maxWidth * .43)
-              .toDouble();
+          final touchList =
+              touchShell && bounds.maxWidth < touchNarrowBreakpoint;
+          _touchList = touchList;
+          final listWidth = touchList
+              // Single column: the list (or the form) takes the whole width.
+              ? bounds.maxWidth
+              : m.hostListWidth.clamp(190, bounds.maxWidth * .43).toDouble();
           final entries = m.hostGroupEntries;
           final filter =
               [
@@ -2050,335 +2069,357 @@ class HostManagerState extends State<HostManager> {
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    SizedBox(
-                      width: listWidth,
-                      child: Column(
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.all(10),
-                            child: TextField(
-                              key: const ValueKey('host-search'),
-                              controller: search,
-                              onChanged: (_) => setState(() {}),
-                              decoration: const InputDecoration(
-                                hintText: '搜索名称、地址、用户',
-                                prefixIcon: Icon(Icons.search, size: 16),
+                    if (!touchList || !_touchForm)
+                      SizedBox(
+                        width: listWidth,
+                        child: Column(
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.all(10),
+                              child: TextField(
+                                key: const ValueKey('host-search'),
+                                controller: search,
+                                onChanged: (_) => setState(() {}),
+                                decoration: const InputDecoration(
+                                  hintText: '搜索名称、地址、用户',
+                                  prefixIcon: Icon(Icons.search, size: 16),
+                                ),
                               ),
                             ),
-                          ),
-                          Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 10),
-                            child: DropdownButton<String>(
-                              isExpanded: true,
-                              key: const ValueKey('host-group-filter'),
-                              value: filter,
-                              underline: const SizedBox(),
-                              style: Theme.of(context).textTheme.bodySmall,
-                              items: [
-                                const DropdownMenuItem(
-                                  value: 'all',
-                                  child: Text('全部主机'),
-                                ),
-                                const DropdownMenuItem(
-                                  value: 'favorites',
-                                  child: Text('★ 收藏'),
-                                ),
-                                for (final e in entries)
-                                  DropdownMenuItem(
-                                    value: e.$1,
-                                    child: Row(
-                                      children: [
-                                        const Icon(
-                                          Icons.folder_outlined,
-                                          size: 14,
-                                        ),
-                                        const SizedBox(width: 6),
-                                        Expanded(
-                                          child: Text(
-                                            e.$2,
-                                            overflow: TextOverflow.ellipsis,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                              ),
+                              child: DropdownButton<String>(
+                                isExpanded: true,
+                                key: const ValueKey('host-group-filter'),
+                                value: filter,
+                                underline: const SizedBox(),
+                                style: Theme.of(context).textTheme.bodySmall,
+                                items: [
+                                  const DropdownMenuItem(
+                                    value: 'all',
+                                    child: Text('全部主机'),
                                   ),
-                              ],
-                              onChanged: (v) =>
-                                  setState(() => filterGroup = v!),
-                            ),
-                          ),
-                          if (m is LiveWorkbenchModel) _catalogTargets(),
-                          if (selected.isNotEmpty)
-                            Wrap(
-                              children: [
-                                TextButton(
-                                  onPressed: batch,
-                                  child: Text('批量编辑 ${selected.length}'),
-                                ),
-                                Tool(Icons.delete_outline, '批量删除', delete),
-                                Tool(Icons.open_in_new, '分别连接选中主机', () async {
-                                  if (!await canLeave() || !mounted) return;
-                                  for (final h in m.hosts.where(
-                                    (h) => selected.contains(h.id),
-                                  )) {
-                                    m.openHost(h);
-                                  }
-                                }),
-                              ],
-                            ),
-                          Expanded(
-                            child: ListView(
-                              children: [
-                                for (final h in filtered)
-                                  _catalogHost(
-                                    h,
-                                    filter,
-                                    GestureDetector(
-                                      key: ValueKey('host-row-${h.id}'),
-                                      onDoubleTap: () => connect(h),
-                                      child: Material(
-                                        color: editingId == h.id
-                                            ? Theme.of(context)
-                                                  .colorScheme
-                                                  .primary
-                                                  .withValues(alpha: .1)
-                                            : Colors.transparent,
-                                        child: InkWell(
-                                          onTap: () => choose(h),
-                                          child: Padding(
-                                            padding: const EdgeInsets.fromLTRB(
-                                              5,
-                                              5,
-                                              8,
-                                              5,
+                                  const DropdownMenuItem(
+                                    value: 'favorites',
+                                    child: Text('★ 收藏'),
+                                  ),
+                                  for (final e in entries)
+                                    DropdownMenuItem(
+                                      value: e.$1,
+                                      child: Row(
+                                        children: [
+                                          const Icon(
+                                            Icons.folder_outlined,
+                                            size: 14,
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Expanded(
+                                            child: Text(
+                                              e.$2,
+                                              overflow: TextOverflow.ellipsis,
                                             ),
-                                            child: Row(
-                                              children: [
-                                                Checkbox(
-                                                  value: selected.contains(
-                                                    h.id,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                ],
+                                onChanged: (v) =>
+                                    setState(() => filterGroup = v!),
+                              ),
+                            ),
+                            if (m is LiveWorkbenchModel) _catalogTargets(),
+                            if (selected.isNotEmpty)
+                              Wrap(
+                                children: [
+                                  TextButton(
+                                    onPressed: batch,
+                                    child: Text('批量编辑 ${selected.length}'),
+                                  ),
+                                  Tool(Icons.delete_outline, '批量删除', delete),
+                                  Tool(Icons.open_in_new, '分别连接选中主机', () async {
+                                    if (!await canLeave() || !mounted) return;
+                                    for (final h in m.hosts.where(
+                                      (h) => selected.contains(h.id),
+                                    )) {
+                                      m.openHost(h);
+                                    }
+                                  }),
+                                ],
+                              ),
+                            Expanded(
+                              child: ListView(
+                                children: [
+                                  for (final h in filtered)
+                                    _catalogHost(
+                                      h,
+                                      filter,
+                                      GestureDetector(
+                                        key: ValueKey('host-row-${h.id}'),
+                                        onDoubleTap: () => connect(h),
+                                        child: Material(
+                                          color: editingId == h.id
+                                              ? Theme.of(context)
+                                                    .colorScheme
+                                                    .primary
+                                                    .withValues(alpha: .1)
+                                              : Colors.transparent,
+                                          child: InkWell(
+                                            onTap: () => choose(h),
+                                            child: Padding(
+                                              padding:
+                                                  const EdgeInsets.fromLTRB(
+                                                    5,
+                                                    5,
+                                                    8,
+                                                    5,
                                                   ),
-                                                  onChanged: (v) =>
-                                                      setState(() {
+                                              child: Row(
+                                                children: [
+                                                  Checkbox(
+                                                    value: selected.contains(
+                                                      h.id,
+                                                    ),
+                                                    onChanged: (v) => setState(
+                                                      () {
                                                         v!
                                                             ? selected.add(h.id)
                                                             : selected.remove(
                                                                 h.id,
                                                               );
-                                                      }),
-                                                ),
-                                                Expanded(
-                                                  child: Column(
-                                                    crossAxisAlignment:
-                                                        CrossAxisAlignment
-                                                            .start,
-                                                    children: [
-                                                      Text(
-                                                        h.name,
-                                                        style: const TextStyle(
-                                                          fontSize: 12,
-                                                        ),
-                                                        overflow: TextOverflow
-                                                            .ellipsis,
-                                                      ),
-                                                      const SizedBox(height: 3),
-                                                      Text(
-                                                        '${h.user}@${h.address}:${h.port}',
-                                                        style: TextStyle(
-                                                          fontSize: 10,
-                                                          color: Theme.of(
-                                                            context,
-                                                          ).hintColor,
-                                                        ),
-                                                        overflow: TextOverflow
-                                                            .ellipsis,
-                                                      ),
-                                                    ],
+                                                      },
+                                                    ),
                                                   ),
-                                                ),
-                                                Tool(
-                                                  h.favorite
-                                                      ? Icons.star
-                                                      : Icons.star_border,
-                                                  '切换收藏',
-                                                  () async {
-                                                    final value = !h.favorite;
-                                                    try {
-                                                      await m.batchHosts({
-                                                        h.id,
-                                                      }, favorite: value);
-                                                      if (mounted &&
-                                                          editingId == h.id) {
-                                                        setState(
-                                                          () =>
-                                                              favorite = value,
-                                                        );
-                                                        if (dirty) mark();
+                                                  Expanded(
+                                                    child: Column(
+                                                      crossAxisAlignment:
+                                                          CrossAxisAlignment
+                                                              .start,
+                                                      children: [
+                                                        Text(
+                                                          h.name,
+                                                          style:
+                                                              const TextStyle(
+                                                                fontSize: 12,
+                                                              ),
+                                                          overflow: TextOverflow
+                                                              .ellipsis,
+                                                        ),
+                                                        const SizedBox(
+                                                          height: 3,
+                                                        ),
+                                                        Text(
+                                                          '${h.user}@${h.address}:${h.port}',
+                                                          style: TextStyle(
+                                                            fontSize: 10,
+                                                            color: Theme.of(
+                                                              context,
+                                                            ).hintColor,
+                                                          ),
+                                                          overflow: TextOverflow
+                                                              .ellipsis,
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                  Tool(
+                                                    h.favorite
+                                                        ? Icons.star
+                                                        : Icons.star_border,
+                                                    '切换收藏',
+                                                    () async {
+                                                      final value = !h.favorite;
+                                                      try {
+                                                        await m.batchHosts({
+                                                          h.id,
+                                                        }, favorite: value);
+                                                        if (mounted &&
+                                                            editingId == h.id) {
+                                                          setState(
+                                                            () => favorite =
+                                                                value,
+                                                          );
+                                                          if (dirty) mark();
+                                                        }
+                                                      } catch (error) {
+                                                        if (context.mounted) {
+                                                          notice(
+                                                            context,
+                                                            '收藏保存失败：$error',
+                                                          );
+                                                        }
                                                       }
-                                                    } catch (error) {
-                                                      if (context.mounted) {
-                                                        notice(
-                                                          context,
-                                                          '收藏保存失败：$error',
-                                                        );
-                                                      }
-                                                    }
-                                                  },
-                                                  size: 14,
-                                                ),
-                                              ],
+                                                    },
+                                                    size: 14,
+                                                  ),
+                                                ],
+                                              ),
                                             ),
                                           ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    ResizeGrip(
-                      key: const ValueKey('host-list-grip'),
-                      horizontal: true,
-                      onDelta: (d) {
-                        m.hostListWidth = (m.hostListWidth + d).clamp(
-                          190,
-                          bounds.maxWidth * .43,
-                        );
-                        m.changed();
-                      },
-                    ),
-                    Expanded(
-                      child: Column(
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(20, 12, 16, 10),
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    _newRecord ? '新建主机' : name.text,
-                                    style: const TextStyle(
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                                if (dirty)
-                                  const DeskBadge('未保存', color: Desk.warning),
-                                const SizedBox(width: 6),
-                                Tool(
-                                  Icons.copy_outlined,
-                                  '复制主机',
-                                  _newRecord ? null : copy,
-                                ),
-                              ],
-                            ),
-                          ),
-                          if (advanced)
-                            SizedBox(
-                              height: 34,
-                              child: ListView(
-                                scrollDirection: Axis.horizontal,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                ),
-                                children: [
-                                  for (final c in [
-                                    '连接',
-                                    '认证',
-                                    '网络',
-                                    'SFTP',
-                                    '终端',
-                                    '进阶',
-                                  ])
-                                    TextButton(
-                                      onPressed: () =>
-                                          setState(() => category = c),
-                                      child: Text(
-                                        c,
-                                        style: TextStyle(
-                                          color: category == c
-                                              ? Theme.of(context)
-                                                    .colorScheme
-                                                    .primary
-                                              : Theme.of(context).hintColor,
                                         ),
                                       ),
                                     ),
                                 ],
                               ),
                             ),
-                          const Divider(height: 1),
-                          Expanded(
-                            child: SingleChildScrollView(
-                              padding: const EdgeInsets.all(22),
-                              child: Align(
-                                alignment: Alignment.topLeft,
-                                child: ConstrainedBox(
-                                  constraints: const BoxConstraints(
-                                    maxWidth: 560,
+                          ],
+                        ),
+                      ),
+                    if (!touchList)
+                      ResizeGrip(
+                        key: const ValueKey('host-list-grip'),
+                        horizontal: true,
+                        onDelta: (d) {
+                          m.hostListWidth = (m.hostListWidth + d).clamp(
+                            190,
+                            bounds.maxWidth * .43,
+                          );
+                          m.changed();
+                        },
+                      ),
+                    if (!touchList || _touchForm)
+                      Expanded(
+                        child: Column(
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(
+                                20,
+                                12,
+                                16,
+                                10,
+                              ),
+                              child: Row(
+                                children: [
+                                  if (touchList)
+                                    Tool(
+                                      Icons.arrow_back,
+                                      '返回主机列表',
+                                      () => unawaited(touchBackToList()),
+                                      key: const ValueKey('host-form-back'),
+                                    ),
+                                  Expanded(
+                                    child: Text(
+                                      _newRecord ? '新建主机' : name.text,
+                                      style: const TextStyle(
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
                                   ),
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        category == '连接' ? '连接信息' : category,
-                                        style: const TextStyle(
-                                          fontSize: 14,
-                                          fontWeight: FontWeight.w600,
+                                  if (dirty)
+                                    const DeskBadge('未保存', color: Desk.warning),
+                                  const SizedBox(width: 6),
+                                  Tool(
+                                    Icons.copy_outlined,
+                                    '复制主机',
+                                    _newRecord ? null : copy,
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (advanced)
+                              SizedBox(
+                                height: 34,
+                                child: ListView(
+                                  scrollDirection: Axis.horizontal,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                  ),
+                                  children: [
+                                    for (final c in [
+                                      '连接',
+                                      '认证',
+                                      '网络',
+                                      'SFTP',
+                                      '终端',
+                                      '进阶',
+                                    ])
+                                      TextButton(
+                                        onPressed: () =>
+                                            setState(() => category = c),
+                                        child: Text(
+                                          c,
+                                          style: TextStyle(
+                                            color: category == c
+                                                ? Theme.of(context)
+                                                      .colorScheme
+                                                      .primary
+                                                : Theme.of(context).hintColor,
+                                          ),
                                         ),
                                       ),
-                                      const SizedBox(height: 8),
-                                      Text(
-                                        m.isMock
-                                            ? '所有配置为模拟数据，不写入加密库或发起 SSH 连接。'
-                                            : '请显式保存主机配置；未保存内容仅作为本机草稿保留。',
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          color: Theme.of(context).hintColor,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 24),
-                                      if (saveError != null)
-                                        Padding(
-                                          padding: const EdgeInsets.only(
-                                            bottom: 10,
-                                          ),
-                                          child: Text(
-                                            saveError!,
-                                            key: const ValueKey(
-                                              'host-save-error',
-                                            ),
-                                            style: const TextStyle(
-                                              color: Desk.danger,
-                                            ),
+                                  ],
+                                ),
+                              ),
+                            const Divider(height: 1),
+                            Expanded(
+                              child: SingleChildScrollView(
+                                padding: const EdgeInsets.all(22),
+                                child: Align(
+                                  alignment: Alignment.topLeft,
+                                  child: ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      maxWidth: 560,
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          category == '连接' ? '连接信息' : category,
+                                          style: const TextStyle(
+                                            fontSize: 14,
+                                            fontWeight: FontWeight.w600,
                                           ),
                                         ),
-                                      category == '连接'
-                                          ? connection()
-                                          : advancedFields(),
-                                    ],
+                                        const SizedBox(height: 8),
+                                        Text(
+                                          m.isMock
+                                              ? '所有配置为模拟数据，不写入加密库或发起 SSH 连接。'
+                                              : '请显式保存主机配置；未保存内容仅作为本机草稿保留。',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: Theme.of(context).hintColor,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 24),
+                                        if (saveError != null)
+                                          Padding(
+                                            padding: const EdgeInsets.only(
+                                              bottom: 10,
+                                            ),
+                                            child: Text(
+                                              saveError!,
+                                              key: const ValueKey(
+                                                'host-save-error',
+                                              ),
+                                              style: const TextStyle(
+                                                color: Desk.danger,
+                                              ),
+                                            ),
+                                          ),
+                                        category == '连接'
+                                            ? connection()
+                                            : advancedFields(),
+                                      ],
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
-                          ),
-                          const Divider(height: 1),
-                          Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 18,
-                              vertical: 11,
+                            const Divider(height: 1),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 18,
+                                vertical: 11,
+                              ),
+                              child: hostFooter(),
                             ),
-                            child: hostFooter(),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
-                    ),
                   ],
                 ),
               ),

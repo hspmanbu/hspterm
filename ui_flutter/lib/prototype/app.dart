@@ -14,6 +14,8 @@ import 'design.dart';
 import 'files.dart';
 import 'hosts.dart';
 import 'model.dart';
+import 'back_policy.dart';
+import '../platform/touch_shell.dart';
 import 'settings.dart';
 import 'workspace.dart';
 import 'tabs.dart';
@@ -62,6 +64,7 @@ class PrototypeApp extends StatefulWidget {
     this.backupSettingsBuilder,
     this.appearanceSettingsBuilder,
     this.sftpViewSettingsBuilder,
+    this.touchKeybarBuilder,
   });
   final WorkbenchModel? model;
   final bool frameInitialized;
@@ -84,6 +87,11 @@ class PrototypeApp extends StatefulWidget {
   final WidgetBuilder? backupSettingsBuilder;
   final WidgetBuilder? appearanceSettingsBuilder;
   final WidgetBuilder? sftpViewSettingsBuilder;
+
+  /// Android touch shell: soft-keyboard auxiliary key strip, built at the
+  /// bottom of the shell only while the IME is open (second argument).
+  final Widget Function(BuildContext context, bool keyboardOpen)?
+  touchKeybarBuilder;
   @override
   State<PrototypeApp> createState() => PrototypeAppState();
 }
@@ -97,6 +105,7 @@ class PrototypeAppState extends State<PrototypeApp> {
   Future<AppExitResponse>? _exitDecision;
   bool _exitApproved = false, _commandPanelOpen = false;
   final _recentCommands = RecentAppCommands();
+  final _back = BackPolicy();
   String _settingsCategory = '外观';
   @override
   void initState() {
@@ -139,6 +148,68 @@ class PrototypeAppState extends State<PrototypeApp> {
 
   Future<void> tab(String id) async {
     await activateTab(id);
+  }
+
+  /// Narrow touch shell: show one pane at a time (terminal, or the SFTP
+  /// panel with its queue maximized or not).
+  Future<void> touchPane(bool sidebar, {bool queue = false}) async {
+    if (m.page != WorkPage.workspace && !await leave()) return;
+    if (!mounted || m.isClosing) return;
+    m.sidebar = sidebar;
+    m.queueMaximized = queue;
+    m.filesMaximized = false;
+    m.show(WorkPage.workspace);
+  }
+
+  void _backHint(BuildContext context, String text, {Duration? duration}) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(text),
+          duration: duration ?? _back.window,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+  }
+
+  /// Android system back: an open panel closes first, a secondary page
+  /// returns to the workspace, and on the terminal a second press within the
+  /// window moves the task to the background. Never exits the process, never
+  /// closes a session, never reconnects.
+  Future<void> _systemBack(BuildContext context) async {
+    if (m.isClosing) return;
+    final hosts = _hosts.currentState;
+    if (m.page == WorkPage.hosts && hosts != null && hosts.touchFormShowing) {
+      await hosts.touchBackToList();
+      return;
+    }
+    final panelOpen = m.page == WorkPage.workspace && !m.startPage && m.sidebar;
+    switch (_back.press(
+      panelOpen: panelOpen,
+      onWorkspace: m.page == WorkPage.workspace,
+    )) {
+      case BackAction.closePanel:
+        m.sidebar = false;
+        m.queueMaximized = false;
+        m.filesMaximized = false;
+        m.changed();
+      case BackAction.backToWorkspace:
+        if (await leave() && mounted) m.show(WorkPage.workspace);
+      case BackAction.armBackground:
+        _backHint(context, '再按一次返回键退到后台；会话保持连接。');
+      case BackAction.background:
+        final moved = await moveAndroidTaskToBack();
+        if (!moved && mounted && context.mounted) {
+          _backHint(
+            context,
+            '当前安装包尚未接入“退到后台”的原生支持，请使用系统主页键或手势回到桌面；会话保持连接，不会自动重连。',
+            duration: const Duration(seconds: 4),
+          );
+        }
+    }
   }
 
   Future<AppExitResponse> _requestExit() {
@@ -271,234 +342,243 @@ class PrototypeAppState extends State<PrototypeApp> {
         child: child!,
       ),
       home: Builder(
-        builder: (context) => CallbackShortcuts(
-          bindings: {
-            const SingleActivator(
-              LogicalKeyboardKey.keyT,
-              control: true,
-              shift: true,
-            ): () async {
-              if (await leave()) m.newTab();
-            },
-          },
-          child: Scaffold(
-            body: Column(
-              children: [
-                Container(
-                  height: 43,
-                  color: Theme.of(context).colorScheme.surface,
-                  child: Row(
-                    children: [
-                      const SizedBox(width: 10),
-                      GestureDetector(
-                        onPanStart: (_) => window(context, 'drag'),
-                        onDoubleTap: () => window(context, 'maximize'),
-                        onSecondaryTapUp: NativeMaximizeRegion.supported
-                            ? (_) => window(context, 'systemMenu')
-                            : null,
-                        child: Container(
-                          width: 27,
-                          height: 27,
-                          decoration: BoxDecoration(
-                            color: Theme.of(context).colorScheme.primary
-                                .withValues(alpha: .12),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Icon(
-                            Icons.terminal,
-                            color: Theme.of(context).colorScheme.primary,
-                            size: 18,
-                          ),
+        builder: (context) {
+          // Android touch shell: one pane at a time below the breakpoint, the
+          // soft-keyboard key strip and the system back policy. Desktop keeps
+          // its exact widget tree.
+          final touch = touchShell;
+          final narrow =
+              touch && MediaQuery.sizeOf(context).width < touchNarrowBreakpoint;
+          final keyboardOpen =
+              touch && MediaQuery.viewInsetsOf(context).bottom > 0;
+          m.touchNarrow = narrow;
+          final column = Column(
+            children: [
+              Container(
+                height: 43,
+                color: Theme.of(context).colorScheme.surface,
+                child: Row(
+                  children: [
+                    const SizedBox(width: 10),
+                    GestureDetector(
+                      onPanStart: touch ? null : (_) => window(context, 'drag'),
+                      onDoubleTap: touch
+                          ? null
+                          : () => window(context, 'maximize'),
+                      onSecondaryTapUp: !touch && NativeMaximizeRegion.supported
+                          ? (_) => window(context, 'systemMenu')
+                          : null,
+                      child: Container(
+                        width: 27,
+                        height: 27,
+                        decoration: BoxDecoration(
+                          color: Theme.of(context).colorScheme.primary
+                              .withValues(alpha: .12),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Icon(
+                          Icons.terminal,
+                          color: Theme.of(context).colorScheme.primary,
+                          size: 18,
                         ),
                       ),
-                      const SizedBox(width: 9),
-                      WindowDragRegion(
-                        onAction: (action) => window(context, action),
-                        child: const Text(
-                          'HSPTerm',
-                          style: TextStyle(
-                            fontFamily: Desk.mono,
-                            fontWeight: FontWeight.w600,
-                            fontSize: 13,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Tool(
-                        Icons.dns_outlined,
-                        '主机管理',
-                        () => navigate(WorkPage.hosts),
-                        active: m.page == WorkPage.hosts,
-                        key: const ValueKey('nav-hosts'),
-                      ),
-                      Expanded(
-                        child: m.tabGroups.length == 1
-                            ? TerminalTabStrip(
-                                model: m,
-                                group: m.layoutGroups.single,
-                                canLeave: leave,
-                                onWindowAction: (action) =>
-                                    window(context, action),
-                                onNewTab: () async {
-                                  m.newTab();
-                                },
-                              )
-                            : Row(
-                                children: [
-                                  const SizedBox(width: 12),
-                                  if (m.tabs.isNotEmpty)
-                                    Flexible(
-                                      flex: 2,
-                                      child: Text(
-                                        '${m.tabs.length} 个终端 · ${m.tabGroups.length} 个标签组',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          color: Theme.of(context).hintColor,
-                                        ),
-                                      ),
-                                    ),
-                                  // With every tab closed no strip exists;
-                                  // keep the new-tab entry where the first
-                                  // card would start until one is opened.
-                                  if (m.tabGroups.isEmpty)
-                                    Tool(Icons.add, '新建终端标签', () async {
-                                      if (await leave()) m.newTab();
-                                    }, key: const ValueKey('new-terminal')),
-                                  Expanded(
-                                    child: WindowDragRegion(
-                                      onAction: (action) =>
-                                          window(context, action),
-                                      child: const SizedBox.expand(),
-                                    ),
-                                  ),
-                                  if (m.focusedGroup != null &&
-                                      (m.page != WorkPage.workspace ||
-                                          m.startPage))
-                                    TextButton(
-                                      onPressed: () =>
-                                          tab(m.focusedGroup!.selectedId),
-                                      child: const Text('返回终端'),
-                                    ),
-                                  if (m.maximizedGroupId != null)
-                                    TextButton.icon(
-                                      onPressed: () =>
-                                          m.maximize(m.maximizedGroupId!),
-                                      icon: const Icon(
-                                        Icons.fullscreen_exit,
-                                        size: 15,
-                                      ),
-                                      label: const Text('恢复布局'),
-                                    ),
-                                ],
+                    ),
+                    const SizedBox(width: 9),
+                    // Window dragging/caption belong to desktop; the
+                    // touch shell has no native window to drag.
+                    touch
+                        ? const _TouchTitle('HSPTerm')
+                        : WindowDragRegion(
+                            onAction: (action) => window(context, action),
+                            child: const Text(
+                              'HSPTerm',
+                              style: TextStyle(
+                                fontFamily: Desk.mono,
+                                fontWeight: FontWeight.w600,
+                                fontSize: 13,
                               ),
-                      ),
-                      if (m.tabGroups.length == 1 &&
-                          m.page == WorkPage.workspace &&
-                          !m.startPage)
-                        GroupActions(model: m, group: m.layoutGroups.single),
-                      PopupMenuButton<String>(
-                        key: const ValueKey('app-menu'),
-                        tooltip: '应用菜单',
-                        icon: const Icon(Icons.more_horiz, size: 18),
-                        onSelected: (s) {
-                          if (s == 'settings') {
-                            _settingsCategory = '外观';
-                            navigate(WorkPage.settings);
-                          }
-                          if (s == 'commands') commandPanel(context);
-                          if (s == 'theme') {
-                            m.chooseTheme(!m.light);
-                          }
-                          if (s == 'sync') {
-                            if (widget.backupSettingsBuilder == null) {
-                              notice(context, '配置同步为原型入口；未连接外部服务');
-                            } else {
-                              _settingsCategory = '加密与同步';
-                              navigate(WorkPage.settings);
-                            }
-                          }
-                        },
-                        itemBuilder: (_) => [
-                          const DeskMenuItem(
-                            value: 'settings',
-                            child: Text('设置'),
-                          ),
-                          const DeskMenuItem(
-                            value: 'commands',
-                            child: Text('应用命令面板'),
-                          ),
-                          DeskMenuItem(
-                            value: 'theme',
-                            enabled: m.themeAvailable,
-                            child: Text('切换深色 / 浅色'),
-                          ),
-                          const DeskMenuDivider(),
-                          DeskMenuItem(
-                            value: 'sync',
-                            child: Text(
-                              widget.backupSettingsBuilder == null
-                                  ? '配置同步 / 导入导出 · 原型'
-                                  : '加密备份 / 恢复与同步',
                             ),
                           ),
-                        ],
-                      ),
+                    const SizedBox(width: 12),
+                    Tool(
+                      Icons.dns_outlined,
+                      '主机管理',
+                      () => navigate(WorkPage.hosts),
+                      active: m.page == WorkPage.hosts,
+                      key: const ValueKey('nav-hosts'),
+                    ),
+                    Expanded(
+                      child: m.tabGroups.length == 1
+                          ? TerminalTabStrip(
+                              model: m,
+                              group: m.layoutGroups.single,
+                              canLeave: leave,
+                              onWindowAction: touch
+                                  ? null
+                                  : (action) => window(context, action),
+                              onNewTab: () async {
+                                m.newTab();
+                              },
+                            )
+                          : Row(
+                              children: [
+                                const SizedBox(width: 12),
+                                if (m.tabs.isNotEmpty)
+                                  Flexible(
+                                    flex: 2,
+                                    child: Text(
+                                      '${m.tabs.length} 个终端 · ${m.tabGroups.length} 个标签组',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: Theme.of(context).hintColor,
+                                      ),
+                                    ),
+                                  ),
+                                // With every tab closed no strip exists;
+                                // keep the new-tab entry where the first
+                                // card would start until one is opened.
+                                if (m.tabGroups.isEmpty)
+                                  Tool(Icons.add, '新建终端标签', () async {
+                                    if (await leave()) m.newTab();
+                                  }, key: const ValueKey('new-terminal')),
+                                Expanded(
+                                  child: WindowDragRegion(
+                                    onAction: (action) =>
+                                        window(context, action),
+                                    child: const SizedBox.expand(),
+                                  ),
+                                ),
+                                if (m.focusedGroup != null &&
+                                    (m.page != WorkPage.workspace ||
+                                        m.startPage))
+                                  TextButton(
+                                    onPressed: () =>
+                                        tab(m.focusedGroup!.selectedId),
+                                    child: const Text('返回终端'),
+                                  ),
+                                if (m.maximizedGroupId != null)
+                                  TextButton.icon(
+                                    onPressed: () =>
+                                        m.maximize(m.maximizedGroupId!),
+                                    icon: const Icon(
+                                      Icons.fullscreen_exit,
+                                      size: 15,
+                                    ),
+                                    label: const Text('恢复布局'),
+                                  ),
+                              ],
+                            ),
+                    ),
+                    if (m.tabGroups.length == 1 &&
+                        m.page == WorkPage.workspace &&
+                        !m.startPage)
+                      GroupActions(model: m, group: m.layoutGroups.single),
+                    PopupMenuButton<String>(
+                      key: const ValueKey('app-menu'),
+                      tooltip: '应用菜单',
+                      icon: const Icon(Icons.more_horiz, size: 18),
+                      onSelected: (s) {
+                        if (s == 'settings') {
+                          _settingsCategory = '外观';
+                          navigate(WorkPage.settings);
+                        }
+                        if (s == 'commands') commandPanel(context);
+                        if (s == 'theme') {
+                          m.chooseTheme(!m.light);
+                        }
+                        if (s == 'sync') {
+                          if (widget.backupSettingsBuilder == null) {
+                            notice(context, '配置同步为原型入口；未连接外部服务');
+                          } else {
+                            _settingsCategory = '加密与同步';
+                            navigate(WorkPage.settings);
+                          }
+                        }
+                      },
+                      itemBuilder: (_) => [
+                        const DeskMenuItem(
+                          value: 'settings',
+                          child: Text('设置'),
+                        ),
+                        const DeskMenuItem(
+                          value: 'commands',
+                          child: Text('应用命令面板'),
+                        ),
+                        DeskMenuItem(
+                          value: 'theme',
+                          enabled: m.themeAvailable,
+                          child: Text('切换深色 / 浅色'),
+                        ),
+                        const DeskMenuDivider(),
+                        DeskMenuItem(
+                          value: 'sync',
+                          child: Text(
+                            widget.backupSettingsBuilder == null
+                                ? '配置同步 / 导入导出 · 原型'
+                                : '加密备份 / 恢复与同步',
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (!touch)
                       WindowCaptionButtons(
                         onAction: (action) => window(context, action),
                       ),
-                    ],
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              if (widget.noticeBuilder != null) widget.noticeBuilder!(context),
+              OperationNotice(model: m),
+              Expanded(
+                child: switch (m.page) {
+                  WorkPage.hosts => HostManager(key: _hosts, model: m),
+                  WorkPage.settings => SettingsPage(
+                    key: _settings,
+                    appearanceSettingsBuilder: widget.appearanceSettingsBuilder,
+                    sftpViewSettingsBuilder: widget.sftpViewSettingsBuilder,
+                    initialCategory: _settingsCategory,
+                    model: m,
+                    transferSettingsBuilder: widget.transferSettingsBuilder,
+                    backupSettingsBuilder: widget.backupSettingsBuilder,
+                    displaySettingsBuilder: widget.displaySettingsBuilder,
+                    historySettingsBuilder: widget.historySettingsBuilder,
+                    paletteSettingsBuilder: widget.paletteSettingsBuilder,
+                    typographySettingsBuilder: widget.typographySettingsBuilder,
+                    terminalPreferencesBuilder:
+                        widget.terminalPreferencesBuilder,
+                    diagnosticsBuilder: widget.diagnosticsBuilder,
+                    fileOpenSettingsBuilder: widget.fileOpenSettingsBuilder,
+                    sshNetworkSettingsBuilder: widget.sshNetworkSettingsBuilder,
                   ),
-                ),
-                const Divider(height: 1),
-                if (widget.noticeBuilder != null)
-                  widget.noticeBuilder!(context),
-                OperationNotice(model: m),
-                Expanded(
-                  child: switch (m.page) {
-                    WorkPage.hosts => HostManager(key: _hosts, model: m),
-                    WorkPage.settings => SettingsPage(
-                      key: _settings,
-                      appearanceSettingsBuilder:
-                          widget.appearanceSettingsBuilder,
-                      sftpViewSettingsBuilder: widget.sftpViewSettingsBuilder,
-                      initialCategory: _settingsCategory,
-                      model: m,
-                      transferSettingsBuilder: widget.transferSettingsBuilder,
-                      backupSettingsBuilder: widget.backupSettingsBuilder,
-                      displaySettingsBuilder: widget.displaySettingsBuilder,
-                      historySettingsBuilder: widget.historySettingsBuilder,
-                      paletteSettingsBuilder: widget.paletteSettingsBuilder,
-                      typographySettingsBuilder:
-                          widget.typographySettingsBuilder,
-                      terminalPreferencesBuilder:
-                          widget.terminalPreferencesBuilder,
-                      diagnosticsBuilder: widget.diagnosticsBuilder,
-                      fileOpenSettingsBuilder: widget.fileOpenSettingsBuilder,
-                      sshNetworkSettingsBuilder:
-                          widget.sshNetworkSettingsBuilder,
-                    ),
-                    WorkPage.workspace =>
-                      m.startPage || m.root == null
-                          ? StartPage(
-                              model: m,
-                              manage: () => navigate(WorkPage.hosts),
-                              create: () async {
-                                await navigate(WorkPage.hosts);
-                                await WidgetsBinding.instance.endOfFrame;
-                                if (m.page == WorkPage.hosts) {
-                                  _hosts.currentState?.choose(null);
-                                }
-                              },
-                            )
-                          : _WorkbenchBody(
-                              model: m,
-                              terminalBuilder: widget.terminalBuilder,
-                              sidebarBuilder: widget.sidebarBuilder,
-                            ),
-                  },
-                ),
+                  WorkPage.workspace =>
+                    m.startPage || m.root == null
+                        ? StartPage(
+                            model: m,
+                            manage: () => navigate(WorkPage.hosts),
+                            create: () async {
+                              await navigate(WorkPage.hosts);
+                              await WidgetsBinding.instance.endOfFrame;
+                              if (m.page == WorkPage.hosts) {
+                                _hosts.currentState?.choose(null);
+                              }
+                            },
+                          )
+                        : _WorkbenchBody(
+                            model: m,
+                            terminalBuilder: widget.terminalBuilder,
+                            sidebarBuilder: widget.sidebarBuilder,
+                            narrow: narrow,
+                          ),
+                },
+              ),
+              if (narrow && !keyboardOpen)
+                _TouchNavBar(model: m, pane: touchPane, navigate: navigate),
+              // While typing on a phone the status line and the
+              // navigation give their height back to the terminal.
+              if (!(narrow && keyboardOpen))
                 Container(
                   height: 34,
                   padding: const EdgeInsets.symmetric(
@@ -523,15 +603,20 @@ class PrototypeAppState extends State<PrototypeApp> {
                         m.isMock ? 'UI 原型 · 模拟数据' : 'HSPTerm',
                         style: const TextStyle(fontSize: 11),
                       ),
-                      const SizedBox(width: 8),
-                      SizedBox(
-                        width: (MediaQuery.sizeOf(context).width * .16).clamp(
-                          0.0,
-                          220.0,
+                      // Phone widths: the quiet notice box gives its room to
+                      // the session text instead of overflowing the row.
+                      if (!(touch && narrow)) ...[
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          width: (MediaQuery.sizeOf(context).width * .16).clamp(
+                            0.0,
+                            220.0,
+                          ),
+                          child: const QuietNoticeView(),
                         ),
-                        child: const QuietNoticeView(),
-                      ),
-                      const SizedBox(width: 8),
+                        const SizedBox(width: 8),
+                      ] else
+                        const SizedBox(width: 8),
                       if (widget.statusBarBuilder != null)
                         Expanded(
                           flex: 5,
@@ -543,15 +628,30 @@ class PrototypeAppState extends State<PrototypeApp> {
                       else ...[
                         const Spacer(),
                         if (m.focus != null)
-                          Text(
-                            m.isMock
-                                ? 'RTT —  ·  PTY 模拟  ·  ${m.transfers.length} 个任务'
-                                : '${m.focus!.statusLabel} · ${m.sessions.length} 个终端 · ${m.totalTransferCount} 个任务',
-                            style: TextStyle(
-                              fontSize: 10,
-                              color: Theme.of(context).hintColor,
+                          if (touch)
+                            Flexible(
+                              child: Text(
+                                m.isMock
+                                    ? 'RTT —  ·  PTY 模拟  ·  ${m.transfers.length} 个任务'
+                                    : '${m.focus!.statusLabel} · ${m.sessions.length} 个终端 · ${m.totalTransferCount} 个任务',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  color: Theme.of(context).hintColor,
+                                ),
+                              ),
+                            )
+                          else
+                            Text(
+                              m.isMock
+                                  ? 'RTT —  ·  PTY 模拟  ·  ${m.transfers.length} 个任务'
+                                  : '${m.focus!.statusLabel} · ${m.sessions.length} 个终端 · ${m.totalTransferCount} 个任务',
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: Theme.of(context).hintColor,
+                              ),
                             ),
-                          ),
                       ],
                       const SizedBox(width: 12),
                       Text(
@@ -564,13 +664,154 @@ class PrototypeAppState extends State<PrototypeApp> {
                     ],
                   ),
                 ),
-              ],
-            ),
-          ),
-        ),
+              if (touch)
+                widget.touchKeybarBuilder?.call(context, keyboardOpen) ??
+                    const SizedBox.shrink(),
+            ],
+          );
+          // Edge-to-edge Android: keep the shell off the status,
+          // cutout and navigation bars. Scaffold already consumed
+          // the keyboard inset above this point.
+          final home = CallbackShortcuts(
+            bindings: {
+              const SingleActivator(
+                LogicalKeyboardKey.keyT,
+                control: true,
+                shift: true,
+              ): () async {
+                if (await leave()) m.newTab();
+              },
+            },
+            child: Scaffold(body: touch ? SafeArea(child: column) : column),
+          );
+          return touch
+              ? PopScope(
+                  canPop: false,
+                  onPopInvokedWithResult: (didPop, _) {
+                    if (!didPop) unawaited(_systemBack(context));
+                  },
+                  child: home,
+                )
+              : home;
+        },
       ),
     ),
   );
+}
+
+/// Title text of the touch shell (no window drag region on Android).
+class _TouchTitle extends StatelessWidget {
+  const _TouchTitle(this.text);
+  final String text;
+  @override
+  Widget build(BuildContext context) => Text(
+    text,
+    style: const TextStyle(
+      fontFamily: Desk.mono,
+      fontWeight: FontWeight.w600,
+      fontSize: 13,
+    ),
+  );
+}
+
+/// Narrow touch shell navigation: terminal / SFTP / queue / hosts / settings,
+/// one pane at a time instead of side-by-side panels.
+class _TouchNavBar extends StatelessWidget {
+  const _TouchNavBar({
+    required this.model,
+    required this.pane,
+    required this.navigate,
+  });
+  final WorkbenchModel model;
+  final Future<void> Function(bool sidebar, {bool queue}) pane;
+  final Future<void> Function(WorkPage) navigate;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = model, scheme = Theme.of(context).colorScheme;
+    final workspace = m.page == WorkPage.workspace && !m.startPage;
+    final items = <(String, IconData, String, bool, Future<void> Function())>[
+      (
+        'terminal',
+        Icons.terminal_outlined,
+        '终端',
+        workspace && !m.sidebar,
+        () => pane(false),
+      ),
+      (
+        'sftp',
+        Icons.folder_open_outlined,
+        'SFTP',
+        workspace && m.sidebar && !m.queueMaximized,
+        () => pane(true),
+      ),
+      (
+        'queue',
+        Icons.swap_vert,
+        '队列',
+        workspace && m.sidebar && m.queueMaximized,
+        () => pane(true, queue: true),
+      ),
+      (
+        'hosts',
+        Icons.dns_outlined,
+        '主机',
+        m.page == WorkPage.hosts,
+        () => navigate(WorkPage.hosts),
+      ),
+      (
+        'settings',
+        Icons.settings_outlined,
+        '设置',
+        m.page == WorkPage.settings,
+        () => navigate(WorkPage.settings),
+      ),
+    ];
+    return Container(
+      key: const ValueKey('touch-nav'),
+      height: 50,
+      decoration: BoxDecoration(
+        color: scheme.surface,
+        border: Border(top: BorderSide(color: Theme.of(context).dividerColor)),
+      ),
+      child: Row(
+        children: [
+          for (final (id, icon, label, active, action) in items)
+            Expanded(
+              child: Semantics(
+                button: true,
+                selected: active,
+                child: InkWell(
+                  key: ValueKey('touch-nav-$id'),
+                  onTap: () => unawaited(action()),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        icon,
+                        size: 18,
+                        color: active
+                            ? scheme.primary
+                            : scheme.onSurfaceVariant,
+                      ),
+                      Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: 10,
+                          color: active
+                              ? scheme.primary
+                              : scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }
 
 class _WorkbenchBody extends StatelessWidget {
@@ -578,14 +819,24 @@ class _WorkbenchBody extends StatelessWidget {
     required this.model,
     this.terminalBuilder,
     this.sidebarBuilder,
+    this.narrow = false,
   });
   final WorkbenchModel model;
   final TerminalSurfaceBuilder? terminalBuilder;
   final WidgetBuilder? sidebarBuilder;
+
+  /// Touch shell below the breakpoint: the SFTP panel and the terminal are
+  /// never side by side; whichever is open takes the full width.
+  final bool narrow;
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, b) {
       final m = model;
+      if (narrow) {
+        return m.sidebar
+            ? sidebarBuilder?.call(context) ?? SftpSidebar(model: m)
+            : TerminalWorkspace(model: m, terminalBuilder: terminalBuilder);
+      }
       final width = m.filesMaximized
           ? b.maxWidth
           : m.sidebarWidth

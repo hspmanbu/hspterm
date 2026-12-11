@@ -486,6 +486,12 @@ class WorkbenchModel extends ChangeNotifier {
   /// pane cannot be stretched far past its content into dead space. Zero
   /// means "not published yet" and leaves the previous bound in place.
   double sftpContentBound = 0;
+
+  /// Published by the Android touch shell: true while the window is narrower
+  /// than the single-column breakpoint, where an open SFTP pane covers the
+  /// terminal. A newly opened session then shows its terminal first. Desktop
+  /// never sets this.
+  bool touchNarrow = false;
   final settings = <String, Object>{};
   String? requestedHostId, requestedHostCategory;
   void editHostSettings(String id, {String category = '连接'}) {
@@ -603,6 +609,8 @@ class WorkbenchModel extends ChangeNotifier {
     focusedGroupId = g.id;
     g.selectedId = t.id;
     if (!recent.contains(host.id)) recent.insert(0, host.id);
+    // Narrow touch shell: the SFTP pane would cover the new terminal.
+    if (touchNarrow) sidebar = false;
     selectTab(t.id);
   }
 

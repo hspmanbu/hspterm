@@ -18,6 +18,7 @@ import 'diagnostics.dart';
 import 'connection_status.dart';
 import '../prototype/command_palette.dart';
 import '../terminal/application_keys.dart' show PaletteBinding;
+import '../terminal/touch_keybar.dart';
 import 'history_controls.dart';
 import '../src/rust/tmux.dart' as tmx;
 import 'tmux_choice.dart';
@@ -56,6 +57,7 @@ import '../src/rust/forwardings/runtime.dart' show RunStatus;
 import 'ssh_network_defaults.dart';
 import 'display_settings.dart';
 import 'temporary_connection.dart';
+import '../platform/touch_shell.dart';
 
 /// Real workbench entry. Mock mode remains a separate explicit entrypoint.
 class WorkbenchApp extends StatefulWidget {
@@ -590,6 +592,33 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     super.dispose();
   }
 
+  /// Android soft-keyboard key strip for the focused terminal while the IME
+  /// is open. Keys take the focused view's hardware-key path (controller.key);
+  /// nothing is typed locally.
+  Widget _touchKeybar(bool keyboardOpen) {
+    final source = m.focus as LiveTerminalSession?;
+    if (!keyboardOpen ||
+        source == null ||
+        m.page != WorkPage.workspace ||
+        m.startPage) {
+      return const SizedBox.shrink();
+    }
+    return TouchKeybar(
+      key: ValueKey('touch-keybar-${source.id}'),
+      controller: source.controller,
+      onKey: (input) {
+        final view = source.view.currentState;
+        if (view != null && identical(view.c, source.controller)) {
+          view.sendKey(input);
+        } else {
+          unawaited(
+            source.controller.key(input).catchError(source.controller.report),
+          );
+        }
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_unlocked) {
@@ -601,6 +630,8 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
             AppearanceStatusPanel(controller: m.appearance),
         sftpViewSettingsBuilder: (_) =>
             SftpViewSettingsPanel(controller: m.sftpView),
+        touchKeybarBuilder: (context, keyboardOpen) =>
+            _touchKeybar(keyboardOpen),
         backupSettingsBuilder: (_) => Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -776,103 +807,107 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
         },
       );
     }
+    // Edge-to-edge Android keeps the lock form off the status and
+    // navigation bars; desktop keeps its plain centered form.
+    final lockBody = Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: SizedBox(
+          width: 380,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Icon(Icons.terminal, color: Desk.accent, size: 34),
+              const SizedBox(height: 18),
+              const Text(
+                'HSPTerm',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 22),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                _vaultExists == null
+                    ? '正在检查本机配置库…'
+                    : _vaultExists!
+                    ? '输入已有主密码解锁配置库。'
+                    : '首次使用，请设置主密码。',
+                style: TextStyle(fontSize: 12),
+              ),
+              const SizedBox(height: 20),
+              TextField(
+                key: const ValueKey('vault-password'),
+                enabled: !_busy && !_lockedClosing && _vaultExists != null,
+                controller: _password,
+                obscureText: true,
+                autofocus: true,
+                decoration: InputDecoration(
+                  labelText: _vaultExists == false ? '设置主密码' : '主密码',
+                ),
+                onSubmitted: (_) {
+                  if (_vaultExists == true) _unlock();
+                },
+              ),
+              const SizedBox(height: 12),
+              if (_vaultExists == false)
+                TextField(
+                  key: const ValueKey('vault-confirm'),
+                  enabled: !_busy && !_lockedClosing,
+                  controller: _confirmation,
+                  obscureText: true,
+                  decoration: const InputDecoration(labelText: '确认主密码'),
+                ),
+              const SizedBox(height: 16),
+              if (_vaultInspectionError != null)
+                TextButton(
+                  onPressed: _inspectVault,
+                  child: Text(_vaultInspectionError!),
+                ),
+              if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Text(
+                    _error!,
+                    style: const TextStyle(color: Desk.warning),
+                  ),
+                ),
+              FilledButton(
+                key: const ValueKey('unlock-vault'),
+                onPressed: _busy || _lockedClosing || _vaultExists == null
+                    ? null
+                    : _unlock,
+                child: Text(
+                  _lockedClosing
+                      ? '正在退出…'
+                      : _busy
+                      ? '正在打开…'
+                      : _vaultExists == false
+                      ? '创建配置库'
+                      : '解锁配置库',
+                ),
+              ),
+              if (Platform.isWindows && _vaultExists == true)
+                TextButton.icon(
+                  key: const ValueKey('unlock-vault-windows'),
+                  onPressed: _busy || _lockedClosing
+                      ? null
+                      : () => _unlock(withWindows: true),
+                  icon: const Icon(Icons.lock_open, size: 16),
+                  label: const Text('使用 Windows 账户解锁（需先启用）'),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+
     return MaterialApp(
       title: 'HSPTerm',
       debugShowCheckedModeBanner: false,
       theme: Desk.theme(false),
       home: Scaffold(
         appBar: widget.frameInitialized ? const _VaultCaption() : null,
-        body: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(24),
-            child: SizedBox(
-              width: 380,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const Icon(Icons.terminal, color: Desk.accent, size: 34),
-                  const SizedBox(height: 18),
-                  const Text(
-                    'HSPTerm',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 22),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    _vaultExists == null
-                        ? '正在检查本机配置库…'
-                        : _vaultExists!
-                        ? '输入已有主密码解锁配置库。'
-                        : '首次使用，请设置主密码。',
-                    style: TextStyle(fontSize: 12),
-                  ),
-                  const SizedBox(height: 20),
-                  TextField(
-                    key: const ValueKey('vault-password'),
-                    enabled: !_busy && !_lockedClosing && _vaultExists != null,
-                    controller: _password,
-                    obscureText: true,
-                    autofocus: true,
-                    decoration: InputDecoration(
-                      labelText: _vaultExists == false ? '设置主密码' : '主密码',
-                    ),
-                    onSubmitted: (_) {
-                      if (_vaultExists == true) _unlock();
-                    },
-                  ),
-                  const SizedBox(height: 12),
-                  if (_vaultExists == false)
-                    TextField(
-                      key: const ValueKey('vault-confirm'),
-                      enabled: !_busy && !_lockedClosing,
-                      controller: _confirmation,
-                      obscureText: true,
-                      decoration: const InputDecoration(labelText: '确认主密码'),
-                    ),
-                  const SizedBox(height: 16),
-                  if (_vaultInspectionError != null)
-                    TextButton(
-                      onPressed: _inspectVault,
-                      child: Text(_vaultInspectionError!),
-                    ),
-                  if (_error != null)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: Text(
-                        _error!,
-                        style: const TextStyle(color: Desk.warning),
-                      ),
-                    ),
-                  FilledButton(
-                    key: const ValueKey('unlock-vault'),
-                    onPressed: _busy || _lockedClosing || _vaultExists == null
-                        ? null
-                        : _unlock,
-                    child: Text(
-                      _lockedClosing
-                          ? '正在退出…'
-                          : _busy
-                          ? '正在打开…'
-                          : _vaultExists == false
-                          ? '创建配置库'
-                          : '解锁配置库',
-                    ),
-                  ),
-                  if (Platform.isWindows && _vaultExists == true)
-                    TextButton.icon(
-                      key: const ValueKey('unlock-vault-windows'),
-                      onPressed: _busy || _lockedClosing
-                          ? null
-                          : () => _unlock(withWindows: true),
-                      icon: const Icon(Icons.lock_open, size: 16),
-                      label: const Text('使用 Windows 账户解锁（需先启用）'),
-                    ),
-                ],
-              ),
-            ),
-          ),
-        ),
+        body: touchShell ? SafeArea(child: lockBody) : lockBody,
       ),
     );
   }

@@ -17,6 +17,7 @@ import 'package:flutter/services.dart';
 
 import '../src/rust/api.dart' as rust;
 import '../run_log.dart';
+import '../platform/touch_shell.dart';
 import 'controller.dart';
 import 'suggestions.dart';
 import 'suggestions_overlay.dart';
@@ -99,6 +100,16 @@ class TerminalViewState extends State<TerminalView>
   int _button = 3;
   bool _remoteDrag = false;
   int? _dragMouseModifiers;
+  // Android touch gesture state (stage 2); desktop never enters these paths.
+  Timer? _touchLongPress;
+  int? _touchPointer, _pinchPointer, _touchMousePointer;
+  Point<int>? _touchCell;
+  Offset _touchOrigin = Offset.zero,
+      _touchLast = Offset.zero,
+      _pinchOrigin = Offset.zero;
+  bool _touchSelecting = false, _touchScrolling = false;
+  double _touchScrollCarry = 0, _pinchBaseSize = 0;
+  double? _pinchDistance;
   Size _cell = const Size(9, 20);
   static const _empty = TextEditingValue(
     text: '\u200b',
@@ -268,6 +279,7 @@ class TerminalViewState extends State<TerminalView>
       c.addListener(_changed);
       _cache.clear();
       _cancelPendingTextKey();
+      _touchReset();
       _ime.reset();
       c.composing = false;
       _preedit.value = '';
@@ -445,6 +457,9 @@ class TerminalViewState extends State<TerminalView>
       // A keystroke pending only its platform delivery is stale once focus
       // leaves; recovering it later would type into an unfocused terminal.
       _cancelPendingTextKey();
+      // Likewise a sticky touch-keybar modifier must not outlive the focus
+      // it was armed under.
+      c.touchModifierBits = 0;
     }
     final id = c.id;
     if (id != null && c.connected) _run(c.focus(_focus.hasFocus));
@@ -820,7 +835,313 @@ class TerminalViewState extends State<TerminalView>
     _run(c.moveCaret(frame, cell));
   }
 
+  /// Android touch gestures (stage 2): single-finger drag scrolls history,
+  /// long press starts a selection with the copy/paste menu, two fingers pinch
+  /// to zoom the font. Desktop never enters these paths.
+  bool get _touch => touchShell;
+  bool _touchEvent(PointerEvent event) =>
+      _touch && event.kind == PointerDeviceKind.touch;
+
+  /// One history line per cell height of finger travel, routed exactly like a
+  /// wheel notch (mouse-reporting programs get their button 4/5 events).
+  void _scrollLines(Offset local, int lines) {
+    if (lines == 0) return;
+    if (_forwardRemoteMouse) {
+      for (var i = 0; i < lines.abs(); i++) {
+        _mouse(local, lines > 0 ? 3 : 4, 3);
+      }
+    } else if (c.id != null) {
+      _run(c.scroll(lines));
+    }
+  }
+
+  static const _touchWordDelimiters = '()[]{}<>"\'`,;:!?=+*/\\|&';
+
+  /// Word under the long-pressed cell (whitespace and punctuation delimit);
+  /// whitespace or an empty cell selects just that cell.
+  (Point<int>, Point<int>) _touchWordRange(Point<int> cell) {
+    final rows = c.rows;
+    if (cell.y < 0 || cell.y >= rows.length) return (cell, cell);
+    final row = rows[cell.y];
+    if (cell.x < 0 || cell.x >= row.length) return (cell, cell);
+    bool word(rust.RenderCell c) =>
+        c.text.isNotEmpty &&
+        c.text.trim().isNotEmpty &&
+        !_touchWordDelimiters.contains(c.text);
+    if (row[cell.x].flags & 64 != 0) {
+      // Trailing half of a wide glyph: the whole glyph.
+      return cell.x > 0 ? (Point(cell.x - 1, cell.y), cell) : (cell, cell);
+    }
+    if (!word(row[cell.x])) return (cell, cell);
+    var left = cell.x, right = cell.x;
+    while (left > 0 && row[left].flags & 64 == 0 && word(row[left - 1])) {
+      left--;
+    }
+    while (right + 1 < row.length &&
+        row[right + 1].flags & 64 == 0 &&
+        word(row[right + 1])) {
+      right++;
+    }
+    return (Point(left, cell.y), Point(right, cell.y));
+  }
+
+  void _touchDown(PointerDownEvent event) {
+    _suppressPassiveMouse = false;
+    _suggestions.dismiss();
+    _focus.requestFocus();
+    // Mouse-reporting programs and the tmux viewer keep the pointer routing
+    // they already have (press/motion/release forwarded as with a mouse).
+    if (_forwardRemoteMouse || c.tmuxReadonly != null) {
+      _touchMousePointer = event.pointer;
+      _pointerDown(event);
+      return;
+    }
+    if (_touchPointer != null) {
+      // Second finger: the gesture becomes a pinch (font zoom, the touch
+      // form of Ctrl+wheel) and any pending/started selection is dropped.
+      _touchLongPress?.cancel();
+      _touchLongPress = null;
+      if (_touchSelecting) c.clearSelection();
+      _anchor = null;
+      _touchSelecting = _touchScrolling = false;
+      _touchScrollCarry = 0;
+      _pinchPointer = event.pointer;
+      // Scale reference: the two fingers as they touch down.
+      _touchOrigin = _touchLast;
+      _pinchOrigin = event.localPosition;
+      _pinchDistance = (event.localPosition - _touchLast).distance;
+      _pinchBaseSize = _typography.size;
+      return;
+    }
+    _touchPointer = event.pointer;
+    _touchOrigin = _touchLast = event.localPosition;
+    _touchCell = _point(event.localPosition);
+    _touchSelecting = _touchScrolling = false;
+    _touchScrollCarry = 0;
+    _touchLongPress = Timer(kLongPressTimeout, _touchLongPressFired);
+  }
+
+  void _touchLongPressFired() {
+    _touchLongPress = null;
+    final cell = _touchCell;
+    if (cell == null || _touchPointer == null || !mounted) return;
+    _touchSelecting = true;
+    final (start, end) = _touchWordRange(cell);
+    _anchor = start;
+    c.select(start, end);
+    unawaited(HapticFeedback.selectionClick());
+    // The menu opens when the finger lifts (Android text-selection order):
+    // until then dragging extends the selection, and pushing a route while
+    // the pointer is down would cancel the gesture.
+  }
+
+  /// Copy/paste menu for the finished long-press selection.
+  void _showTouchMenu(Offset global, Point<int> cell) {
+    final source = c, id = c.id, generation = c.generation;
+    final link = TerminalLink.atGrid(
+      c.rows,
+      cell.y,
+      cell.x,
+      hyperlinks: c.hyperlinks,
+    );
+    unawaited(
+      showMenu<String>(
+        context: context,
+        position: RelativeRect.fromLTRB(
+          global.dx,
+          global.dy,
+          global.dx,
+          global.dy,
+        ),
+        items: [
+          const PopupMenuItem(value: 'copy', child: Text('复制')),
+          PopupMenuItem(
+            value: 'paste',
+            enabled: id != null && c.connected,
+            child: const Text('粘贴'),
+          ),
+          const PopupMenuItem(value: 'search', child: Text('搜索终端历史')),
+          if (link != null)
+            const PopupMenuItem(value: 'copyLink', child: Text('复制链接文本')),
+        ],
+      ).then((value) {
+        if (!mounted ||
+            value == null ||
+            !identical(source, c) ||
+            id != c.id ||
+            generation != c.generation) {
+          return;
+        }
+        if (value == 'copy') _run(copy());
+        if (value == 'paste') _run(paste());
+        if (value == 'search') showSearch();
+        if (value == 'copyLink' && link != null) {
+          _run(Clipboard.setData(ClipboardData(text: link.text)));
+        }
+      }),
+    );
+  }
+
+  void _applyPinch(double size) {
+    final zoom =
+        size.clamp(9.0, 36.0) - (widget.typography?.size ?? widget.fontSize);
+    if (zoom == _zoom) return;
+    setState(() => _zoom = zoom);
+  }
+
+  /// Returns true when the event was consumed by the touch path.
+  bool _touchMove(PointerMoveEvent event) {
+    if (_touchMousePointer == event.pointer) return false;
+    final pinch = _pinchPointer;
+    if (pinch != null &&
+        (event.pointer == pinch || event.pointer == _touchPointer)) {
+      if (event.pointer == pinch) {
+        _pinchOrigin = event.localPosition;
+      } else {
+        _touchOrigin = event.localPosition;
+      }
+      final distance = (_pinchOrigin - _touchOrigin).distance;
+      final base = _pinchDistance ??= distance;
+      if (base > 0 && distance > 0) {
+        final steps = (log(distance / base) / log(1.2)).round();
+        _applyPinch(_pinchBaseSize + steps);
+      }
+      return true;
+    }
+    if (event.pointer != _touchPointer) return true;
+    if (_touchSelecting) {
+      if (_anchor != null) c.select(_anchor!, _point(event.localPosition));
+      _touchLast = event.localPosition;
+      return true;
+    }
+    if (!_touchScrolling &&
+        (event.localPosition - _touchOrigin).distance > kTouchSlop) {
+      _touchScrolling = true;
+      _touchLongPress?.cancel();
+      _touchLongPress = null;
+    }
+    if (_touchScrolling) {
+      _touchScrollCarry += event.localPosition.dy - _touchLast.dy;
+      final lines = (_touchScrollCarry / _cell.height).truncate();
+      if (lines != 0) {
+        _touchScrollCarry -= lines * _cell.height;
+        _scrollLines(event.localPosition, lines);
+      }
+    }
+    _touchLast = event.localPosition;
+    return true;
+  }
+
+  /// Returns true when the event was consumed by the touch path.
+  bool _touchUp(PointerUpEvent event) {
+    if (_touchMousePointer == event.pointer) {
+      _touchMousePointer = null;
+      return false;
+    }
+    if (_pinchPointer != null) {
+      // Either finger lifting ends the pinch; the other one is ignored until
+      // it lifts as well.
+      _touchReset();
+      return true;
+    }
+    if (event.pointer != _touchPointer) return true;
+    _touchLongPress?.cancel();
+    _touchLongPress = null;
+    final selecting = _touchSelecting, scrolling = _touchScrolling;
+    final cell = _touchCell;
+    _touchReset();
+    if (selecting) {
+      _anchor = null;
+      _copySelectionIfWanted();
+      if (c.selectionStart != null && cell != null) {
+        _showTouchMenu(event.position, cell);
+      }
+      return true;
+    }
+    if (scrolling) return true;
+    // A plain tap places the caret exactly like a primary mouse click.
+    if (cell != null &&
+        cell == _point(event.localPosition) &&
+        _mods & 15 == 0) {
+      _clickToCursor(cell);
+    }
+    return true;
+  }
+
+  /// Returns true when the event was consumed by the touch path.
+  bool _touchCancel(PointerCancelEvent event) {
+    if (_touchMousePointer == event.pointer) {
+      _touchMousePointer = null;
+      return false;
+    }
+    if (event.pointer == _touchPointer || event.pointer == _pinchPointer) {
+      final selecting = _touchSelecting;
+      _touchReset();
+      if (selecting) _anchor = null;
+    }
+    return true;
+  }
+
+  void _touchReset() {
+    _touchLongPress?.cancel();
+    _touchLongPress = null;
+    _touchPointer = _pinchPointer = null;
+    _pinchDistance = null;
+    _touchCell = null;
+    _touchSelecting = _touchScrolling = false;
+    _touchScrollCarry = 0;
+  }
+
+  /// Touch keybar entry (Android): the same ordered key path as a hardware
+  /// key — suggestion ownership, scroll-to-bottom snap and passive-mouse
+  /// restore included. Nothing is executed locally.
+  void sendKey(rust.KeyboardInput input) {
+    final down = input.kind != 2, key = input.key, mods = input.modifiers;
+    if (down) {
+      _suppressPassiveMouse = false;
+      _flushStalePendingTextKey();
+    }
+    final composing =
+        _editing.composing.isValid && !_editing.composing.isCollapsed;
+    final suggestionKeys =
+        !composing &&
+        mods == 0 &&
+        _suggestions.showing &&
+        const {'ArrowUp', 'ArrowDown', 'Enter', 'Tab', 'Escape'}.contains(key);
+    final commitKey = key == 'Enter' || key == 'Tab';
+    if (suggestionKeys && (!commitKey || _suggestions.selected >= 0)) {
+      if (down) {
+        if (key == 'ArrowUp') {
+          _suggestions.move(-1);
+        } else if (key == 'ArrowDown') {
+          _suggestions.move(1);
+        } else if (key == 'Escape') {
+          _suggestions.dismiss();
+        } else {
+          _run(_chooseSuggestion(key != 'Tab'));
+        }
+      }
+      return;
+    }
+    if (down &&
+        !(mods == 0 &&
+            const {'ArrowLeft', 'ArrowRight', 'Home', 'End'}.contains(key))) {
+      _suggestions.inputChanged();
+    }
+    if (down) _snapToBottomForInput();
+    _run(c.key(input));
+    _syncSuggestions();
+  }
+
   void down(PointerDownEvent event) {
+    if (_touchEvent(event)) {
+      _touchDown(event);
+      return;
+    }
+    _pointerDown(event);
+  }
+
+  void _pointerDown(PointerDownEvent event) {
     _suppressPassiveMouse = false;
     _suggestions.dismiss();
     _focus.requestFocus();
@@ -1151,6 +1472,7 @@ class TerminalViewState extends State<TerminalView>
                   behavior: HitTestBehavior.opaque,
                   onPointerDown: down,
                   onPointerUp: (e) {
+                    if (_touchEvent(e) && _touchUp(e)) return;
                     final forwarded = _remoteDrag;
                     if (_remoteDrag && _pressCurrent) {
                       _mouse(e.localPosition, 1, _button);
@@ -1184,6 +1506,7 @@ class TerminalViewState extends State<TerminalView>
                     }
                   },
                   onPointerCancel: (e) {
+                    if (_touchEvent(e) && _touchCancel(e)) return;
                     if (_remoteDrag && _pressCurrent) {
                       _mouse(e.localPosition, 1, _button);
                     }
@@ -1195,6 +1518,7 @@ class TerminalViewState extends State<TerminalView>
                     _button = 3;
                   },
                   onPointerMove: (e) {
+                    if (_touchEvent(e) && _touchMove(e)) return;
                     if (_remoteDrag && !_pressCurrent) {
                       _remoteDrag = false;
                       _anchor = null;
@@ -1264,7 +1588,14 @@ class TerminalViewState extends State<TerminalView>
                       cursor: link != null && widget.onOpenLink != null
                           ? SystemMouseCursors.click
                           : SystemMouseCursors.basic,
-                      child: Tooltip(message: link?.text ?? '', child: child!),
+                      child: Tooltip(
+                        // On Android the long press belongs to selection; the
+                        // tooltip's own long-press recognizer (empty text on
+                        // plain cells) must not pop up over the menu.
+                        triggerMode: _touch ? TooltipTriggerMode.manual : null,
+                        message: link?.text ?? '',
+                        child: child!,
+                      ),
                     ),
                     child: RepaintBoundary(
                       child: CustomPaint(
@@ -1454,7 +1785,27 @@ class TerminalViewState extends State<TerminalView>
           text.runes.length == 1) {
         _traceInput('consumed');
         _run(c.key(pending));
+      } else if (change.erase == 0 &&
+          c.touchModifiers.value != 0 &&
+          text.runes.length == 1) {
+        // Android touch keybar sticky Ctrl/Alt: the soft keyboard commits
+        // plain text rather than key events, so the armed modifier is applied
+        // to this one character and consumed.
+        final sticky = c.touchModifiers.value;
+        c.touchModifierBits = 0;
+        _traceInput('sticky', kind: sticky);
+        _run(
+          c.key(
+            rust.KeyboardInput(
+              key: text,
+              text: text,
+              modifiers: sticky,
+              kind: 0,
+            ),
+          ),
+        );
       } else {
+        c.touchModifierBits = 0;
         _traceInput('commit', kind: text.runes.length);
         _run(c.text(text));
       }
@@ -1495,6 +1846,7 @@ class TerminalViewState extends State<TerminalView>
     _searchField.dispose();
     _connection?.close();
     _pendingTextTimer?.cancel();
+    _touchLongPress?.cancel();
     _blinkTimer?.cancel();
     _blink.dispose();
     _preedit.dispose();
