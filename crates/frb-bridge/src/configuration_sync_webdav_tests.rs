@@ -18,6 +18,23 @@ struct Dav {
     /// When armed, a PUT is stored but its response is never written: the
     /// cloud write happened, the client only knows the outcome is unknown.
     blackhole: std::sync::atomic::AtomicBool,
+    /// Validator stripping, the way a reverse proxy or tunnel in front of a
+    /// WebDAV server behaves: `1` = a successful PUT carries no ETag while
+    /// GET keeps its own (conditions are still evaluated upstream); `2` =
+    /// neither PUT nor GET carries an ETag or Last-Modified, and conditional
+    /// headers are not evaluated at all (a server without validators has
+    /// nothing to compare).
+    strip: std::sync::atomic::AtomicU8,
+    /// The precondition each PUT carried, in order: `create`, `match` or
+    /// `none` (a publication no server ETag could guard).
+    preconditions: std::sync::Mutex<Vec<&'static str>>,
+    /// Test hook for a concurrent writer: when non-zero, the request that
+    /// counts it down to zero (a GET) is parked before it is served and
+    /// announced on `parked`; the test rewrites the object meanwhile and
+    /// releases the request through `release`.
+    park: std::sync::atomic::AtomicUsize,
+    parked: tokio::sync::Notify,
+    release: tokio::sync::Notify,
     /// Every request's method and target, to assert the exact object path.
     requests: std::sync::Mutex<Vec<(String, String)>>,
 }
@@ -27,6 +44,11 @@ fn new_dav() -> Dav {
         collection: std::sync::Mutex::new(false),
         hostile: std::sync::atomic::AtomicBool::new(false),
         blackhole: std::sync::atomic::AtomicBool::new(false),
+        strip: std::sync::atomic::AtomicU8::new(0),
+        preconditions: std::sync::Mutex::new(Vec::new()),
+        park: std::sync::atomic::AtomicUsize::new(0),
+        parked: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
         requests: std::sync::Mutex::new(Vec::new()),
     }
 }
@@ -114,6 +136,20 @@ async fn handle(stream: &mut TcpStream, state: std::sync::Arc<Dav>) -> Result<()
             };
         }
         "GET" => {
+            if state
+                .park
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok_and(|left| left == 1)
+            {
+                state.parked.notify_one();
+                let released = state.release.notified();
+                tokio::pin!(released);
+                let _ = tokio::time::timeout(Duration::from_secs(30), released).await;
+            }
             let mut store = state.store.lock().unwrap();
             let served = store.clone();
             if state.hostile.load(std::sync::atomic::Ordering::Acquire) && served.is_some() {
@@ -127,10 +163,18 @@ async fn handle(stream: &mut TcpStream, state: std::sync::Arc<Dav>) -> Result<()
             match served {
                 Some((etag, bytes)) => {
                     payload = bytes;
-                    response = format!(
-                        "HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
-                        payload.len()
-                    );
+                    // Mode 2 strips every validator from GET as well.
+                    response = if state.strip.load(std::sync::atomic::Ordering::Acquire) == 2 {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                            payload.len()
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                            payload.len()
+                        )
+                    };
                 }
                 None => response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into(),
             }
@@ -157,21 +201,42 @@ async fn handle(stream: &mut TcpStream, state: std::sync::Arc<Dav>) -> Result<()
             return Ok(());
         }
         "PUT" => {
+            let strip = state.strip.load(std::sync::atomic::Ordering::Acquire);
             let exists = state.store.lock().unwrap().is_some();
-            let allowed = if let Some(value) = header("if-none-match") {
-                !exists && value.trim() == "*"
-            } else if let Some(value) = header("if-match") {
-                let store = state.store.lock().unwrap();
-                matches!(&*store, Some((etag, _)) if format!("\"{etag}\"") == value)
-            } else {
-                false
-            };
+            let create = header("if-none-match");
+            let r#match = header("if-match");
+            state
+                .preconditions
+                .lock()
+                .unwrap()
+                .push(if create.is_some() {
+                    "create"
+                } else if r#match.is_some() {
+                    "match"
+                } else {
+                    "none"
+                });
+            // Mode 2: no validator exists, so no condition can be evaluated.
+            let allowed = strip == 2
+                || if let Some(value) = create {
+                    !exists && value.trim() == "*"
+                } else if let Some(value) = r#match {
+                    let store = state.store.lock().unwrap();
+                    matches!(&*store, Some((etag, _)) if format!("\"{etag}\"") == value)
+                } else {
+                    false
+                };
             if allowed {
                 let etag = format!("dav-{}", uuid());
                 *state.store.lock().unwrap() = Some((etag.clone(), body));
-                response = format!(
-                    "HTTP/1.1 204 No Content\r\nETag: \"{etag}\"\r\nContent-Length: 0\r\n\r\n"
-                );
+                response = if strip == 0 {
+                    format!(
+                        "HTTP/1.1 204 No Content\r\nETag: \"{etag}\"\r\nContent-Length: 0\r\n\r\n"
+                    )
+                } else {
+                    // Stored; the proxy stripped the ETag from this answer.
+                    "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".into()
+                };
             } else {
                 response = "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n".into();
             }
@@ -1994,4 +2059,362 @@ async fn android_shaped_unusable_temporary_directory_round_trips() {
     assert_eq!(host_note(&prod.id), "edited on the phone");
     close(&mut c).await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ===== A WebDAV behind a proxy or tunnel that strips validators =====
+
+/// The validator this device's ledger recorded for the cloud object, as the
+/// server spells it (a stored server ETag is quoted in the ledger).
+fn ledger_validator() -> Option<String> {
+    with_vault(|vault| {
+        let ledger: serde_json::Value = serde_json::from_slice(
+            &vault
+                .get("local-cloud-sync-ledger-v1")
+                .unwrap()
+                .expect("a ledger"),
+        )
+        .unwrap();
+        ledger["etag"]
+            .as_str()
+            .map(|value| value.trim_matches('"').to_owned())
+    })
+}
+fn host_present(host: &str) -> bool {
+    with_vault(|vault| {
+        use hspterm_storage_sync::Repository;
+        fixture(Repository::new(vault).host(host)).is_some()
+    })
+}
+/// Methods of the last [count] requests the server received, oldest first.
+fn tail(state: &std::sync::Arc<Dav>, count: usize) -> Vec<String> {
+    let requests = state.requests.lock().unwrap().clone();
+    requests
+        .iter()
+        .rev()
+        .take(count)
+        .rev()
+        .map(|(method, _)| method.clone())
+        .collect()
+}
+/// Methods of the requests received since the server saw [mark] requests.
+fn since(state: &std::sync::Arc<Dav>, mark: usize) -> Vec<String> {
+    state.requests.lock().unwrap()[mark..]
+        .iter()
+        .map(|(method, _)| method.clone())
+        .collect()
+}
+async fn prepare_review(owner: &str, operation: &str) -> serde_json::Value {
+    serde_json::from_str(
+        &crate::configuration_sync::prepare(owner.to_owned(), operation.to_owned())
+            .await
+            .unwrap(),
+    )
+    .unwrap()
+}
+/// The controller's auto-confirm of consent-free reviews, until the
+/// operation leaves the review phase.
+async fn finish_review(
+    owner: &str,
+    operation: &str,
+    mut state: serde_json::Value,
+) -> serde_json::Value {
+    for _ in 0..6 {
+        assert_eq!(state["phase"], "review", "{state}");
+        let token = state["review"]["token"].as_str().unwrap().to_owned();
+        state = serde_json::from_str(
+            &crate::configuration_sync::confirm(owner.to_owned(), operation.to_owned(), token)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        if state["phase"] != "review" {
+            return state;
+        }
+    }
+    panic!("the review never settled: {state}");
+}
+
+/// The reported deployment, end to end through the real driver: a reverse
+/// proxy strips the ETag from every successful PUT (GET keeps its own). The
+/// first publication and every later one are confirmed by the read-back —
+/// never `write_unknown` again — and the ledger keeps the ETag the verifying
+/// GET returned.
+#[tokio::test]
+async fn put_responses_without_an_etag_are_confirmed_by_read_back() {
+    let _guard = serial_guard().await;
+    crate::run_log::clear();
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = format!("http://127.0.0.1:{port}/dav/");
+    let state = std::sync::Arc::new(new_dav());
+    state.strip.store(1, std::sync::atomic::Ordering::Release);
+    tokio::spawn(serve(listener, state.clone()));
+    let path_a = dir.path().join("creator.vault");
+    let path_b = dir.path().join("phone.vault");
+    unlock(&path_a).await;
+    add_host("Creator host", "creator-endpoint.invalid");
+    save_settings(&root);
+    let mut a = open_device().await;
+    // First contact: the PUT is answered 201 without an ETag.
+    let first = sync_round(&mut a)
+        .await
+        .unwrap_or_else(|e| panic!("A first: {e}"));
+    assert_eq!(first["phase"], "committed", "{first}");
+    assert_eq!(first["remote_published"], true, "{first}");
+    assert_eq!(first["write_unknown"], false, "{first}");
+    // MKCOL, the 404, the PUT, then the GET that verified the published bytes.
+    assert_eq!(tail(&state, 4), ["MKCOL", "GET", "PUT", "GET"]);
+    assert_eq!(*state.preconditions.lock().unwrap(), ["create"]);
+    let cloud = state.store.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        ledger_validator().as_deref(),
+        Some(cloud.0.as_str()),
+        "the ledger keeps the ETag the verifying GET returned"
+    );
+    close(&mut a).await;
+
+    unlock(&path_b).await;
+    let host_b = add_host("Phone host", "phone-endpoint.invalid");
+    save_settings(&root);
+    let mut b = open_at(&path_b).await;
+    // The phone keeps its own host and publishes the union; the same
+    // stripped answer confirms it.
+    let joined = sync_round_toward(&mut b, "local")
+        .await
+        .unwrap_or_else(|e| panic!("B join: {e}"));
+    assert_eq!(joined["phase"], "committed", "{joined}");
+    assert_eq!(joined["remote_published"], true, "{joined}");
+    assert_eq!(joined["write_unknown"], false, "{joined}");
+    assert_eq!(*state.preconditions.lock().unwrap(), ["create", "match"]);
+    let cloud = state.store.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        ledger_validator().as_deref(),
+        Some(cloud.0.as_str()),
+        "the ledger keeps the ETag the verifying GET returned"
+    );
+    // An idle round publishes nothing; an edit publishes through the
+    // read-back again.
+    let idle = sync_round(&mut b).await.unwrap();
+    assert_eq!(idle["remote_published"], false, "{idle}");
+    edit_host_note(&host_b, "edited on the phone");
+    let edited = sync_round(&mut b)
+        .await
+        .unwrap_or_else(|e| panic!("B edit: {e}"));
+    assert_eq!(edited["phase"], "committed", "{edited}");
+    assert_eq!(edited["remote_published"], true, "{edited}");
+    assert_eq!(edited["write_unknown"], false, "{edited}");
+    assert_eq!(tail(&state, 3), ["GET", "PUT", "GET"]);
+    assert_eq!(
+        *state.preconditions.lock().unwrap(),
+        ["create", "match", "match"]
+    );
+    close(&mut b).await;
+
+    // The creator pulls the phone's host and edit through the same path.
+    unlock(&path_a).await;
+    let mut a = open_at(&path_a).await;
+    expect_committed("A again", &mut a, 1, "local").await;
+    assert!(host_present(&host_b));
+    assert_eq!(host_note(&host_b), "edited on the phone");
+    close(&mut a).await;
+    assert!(
+        !crate::run_log::export().contains("write_unknown"),
+        "{}",
+        crate::run_log::export()
+    );
+    crate::run_log::clear();
+}
+
+/// A server that returns no validator at all (no ETag on PUT or GET, no
+/// Last-Modified; conditional headers unevaluated), through the real driver.
+/// A fresh device adopts; a local edit publishes as GET-compare, PUT,
+/// GET-verify; and another device's write that lands either before the
+/// comparison or right after this device's own is reported as the remote
+/// race and merged on the retry — never overwritten, never `write_unknown`.
+#[tokio::test]
+async fn no_validator_server_converges_and_never_overwrites_another_device() {
+    let _guard = serial_guard().await;
+    crate::run_log::clear();
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = format!("http://127.0.0.1:{port}/dav/");
+    let state = std::sync::Arc::new(new_dav());
+    tokio::spawn(serve(listener, state.clone()));
+    let path_creator = dir.path().join("creator.vault");
+    let path_phone = dir.path().join("phone.vault");
+    let path_other = dir.path().join("other.vault");
+    unlock(&path_creator).await;
+    let shared = add_host("Creator host", "creator-endpoint.invalid");
+    save_settings(&root);
+    let mut creator = open_device().await;
+    expect_committed("Creator", &mut creator, 1, "local").await;
+    close(&mut creator).await;
+    let original = state.store.lock().unwrap().clone();
+    // From here on the server strips every validator.
+    state.strip.store(2, std::sync::atomic::Ordering::Release);
+
+    // A fresh phone adopts the cloud and records the content validator.
+    let mut phone = open_at(&path_phone).await;
+    save_settings(&root);
+    expect_committed("Phone adopt", &mut phone, 1, "local").await;
+    assert!(
+        ledger_validator().unwrap().starts_with("hspterm-sha256:"),
+        "the ledger must record a content validator"
+    );
+    assert_eq!(state.store.lock().unwrap().clone(), original);
+    // Its own edit publishes as compare, write, verify — with no If-Match.
+    state.preconditions.lock().unwrap().clear();
+    edit_host_note(&shared, "edited on the phone");
+    let published = sync_round(&mut phone)
+        .await
+        .unwrap_or_else(|e| panic!("Phone publish: {e}"));
+    assert_eq!(published["phase"], "committed", "{published}");
+    assert_eq!(published["remote_published"], true, "{published}");
+    assert_eq!(published["write_unknown"], false, "{published}");
+    assert_eq!(*state.preconditions.lock().unwrap(), ["none"]);
+    assert_eq!(tail(&state, 3), ["GET", "PUT", "GET"]);
+    let phone_bytes = state.store.lock().unwrap().clone();
+    assert_ne!(phone_bytes, original, "the phone's edit reached the cloud");
+    let idle = sync_round(&mut phone).await.unwrap();
+    assert_eq!(idle["remote_published"], false, "{idle}");
+    assert_eq!(*state.preconditions.lock().unwrap(), ["none"]);
+    close(&mut phone).await;
+
+    // Another device modified the dataset in the meantime, on top of the
+    // phone's last publication. Its write is produced by a real third vault,
+    // so it is a valid document this device has never seen.
+    let mut other = open_at(&path_other).await;
+    save_settings(&root);
+    expect_committed("Other adopt", &mut other, 1, "local").await;
+    let other_host = add_host("Other host", "other-endpoint.invalid");
+    expect_committed("Other publish", &mut other, 2, "local").await;
+    let foreign = state.store.lock().unwrap().clone();
+    close(&mut other).await;
+    // The phone's next exchange starts from its own publication again.
+    *state.store.lock().unwrap() = phone_bytes.clone();
+
+    // Race 1: that write lands between the phone's read and its comparison.
+    let mut phone = open_at(&path_phone).await;
+    save_settings(&root);
+    edit_host_note(&shared, "second phone edit");
+    let owner = phone.owner.clone();
+    let operation = crate::configuration_sync::reserve(&owner).unwrap();
+    let review = prepare_review(&owner, &operation).await;
+    assert_eq!(review["phase"], "review", "{review}");
+    assert!(
+        review["review"]["summary"]["diverged"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{review}"
+    );
+    let mark = state.requests.lock().unwrap().len();
+    // The comparison GET is parked; meanwhile the other device's object
+    // replaces the one this publication was merged on.
+    state.park.store(1, std::sync::atomic::Ordering::Release);
+    let token = review["review"]["token"].as_str().unwrap().to_owned();
+    let confirming = tokio::spawn({
+        let (owner, operation) = (owner.clone(), operation.clone());
+        async move { crate::configuration_sync::confirm(owner, operation, token).await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), state.parked.notified())
+        .await
+        .unwrap();
+    *state.store.lock().unwrap() = foreign.clone();
+    state.release.notify_one();
+    let after: serde_json::Value =
+        serde_json::from_str(&confirming.await.unwrap().unwrap()).unwrap();
+    assert_eq!(after["phase"], "review", "{after}");
+    assert!(after["error"].is_null(), "{after}");
+    // The comparison refused the publication before any PUT was sent; the
+    // driver re-read the moved object and re-merged it for review.
+    assert_eq!(since(&state, mark), ["GET", "GET"]);
+    let settled = finish_review(&owner, &operation, after).await;
+    assert_eq!(settled["phase"], "committed", "{settled}");
+    assert_eq!(settled["write_unknown"], false, "{settled}");
+    assert!(
+        host_present(&other_host),
+        "the other device's write survives"
+    );
+    assert_eq!(host_note(&shared), "second phone edit");
+    assert!(
+        ledger_validator().unwrap().starts_with("hspterm-sha256:"),
+        "a stripped server still records a content validator"
+    );
+    close(&mut phone).await;
+
+    // Race 2: a later write by the other device lands right after the
+    // phone's own PUT. It is built the same way, on top of the current cloud.
+    let current = state.store.lock().unwrap().clone();
+    let mut other = open_at(&path_other).await;
+    save_settings(&root);
+    expect_committed("Other pull", &mut other, 1, "local").await;
+    let later_host = add_host("Later host", "later-endpoint.invalid");
+    expect_committed("Other publish", &mut other, 2, "local").await;
+    let later = state.store.lock().unwrap().clone();
+    close(&mut other).await;
+    *state.store.lock().unwrap() = current.clone();
+
+    let mut phone = open_at(&path_phone).await;
+    save_settings(&root);
+    edit_host_note(&shared, "third phone edit");
+    let owner = phone.owner.clone();
+    let operation = crate::configuration_sync::reserve(&owner).unwrap();
+    let review = prepare_review(&owner, &operation).await;
+    assert_eq!(review["phase"], "review", "{review}");
+    let mark = state.requests.lock().unwrap().len();
+    // The comparison passes and the write lands; the verifying GET is parked
+    // and the other device's object replaces the published bytes.
+    state.park.store(2, std::sync::atomic::Ordering::Release);
+    let token = review["review"]["token"].as_str().unwrap().to_owned();
+    let confirming = tokio::spawn({
+        let (owner, operation) = (owner.clone(), operation.clone());
+        async move { crate::configuration_sync::confirm(owner, operation, token).await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), state.parked.notified())
+        .await
+        .unwrap();
+    assert_eq!(since(&state, mark), ["GET", "PUT", "GET"]);
+    *state.store.lock().unwrap() = later.clone();
+    state.release.notify_one();
+    let after: serde_json::Value =
+        serde_json::from_str(&confirming.await.unwrap().unwrap()).unwrap();
+    assert_eq!(after["phase"], "review", "{after}");
+    assert!(after["error"].is_null(), "{after}");
+    // Comparison, write, read-back, then the re-read of the moved object.
+    assert_eq!(since(&state, mark), ["GET", "PUT", "GET", "GET"]);
+    let settled = finish_review(&owner, &operation, after).await;
+    assert_eq!(settled["phase"], "committed", "{settled}");
+    assert_eq!(settled["write_unknown"], false, "{settled}");
+    assert_eq!(host_note(&shared), "third phone edit");
+    assert!(host_present(&other_host));
+    assert!(host_present(&later_host), "the later write survives");
+    close(&mut phone).await;
+
+    // The creator pulls everything: nothing any device recorded was lost.
+    unlock(&path_creator).await;
+    let mut creator = open_device().await;
+    expect_committed("Creator again", &mut creator, 1, "local").await;
+    assert_eq!(host_note(&shared), "third phone edit");
+    assert!(host_present(&other_host));
+    assert!(host_present(&later_host));
+    close(&mut creator).await;
+    // Every write of the stripped phase was an unconditional PUT, each one
+    // guarded by a comparison read and verified by a read-back.
+    assert!(
+        state
+            .preconditions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|value| *value == "none")
+    );
+    assert!(
+        !crate::run_log::export().contains("write_unknown"),
+        "{}",
+        crate::run_log::export()
+    );
+    crate::run_log::clear();
 }

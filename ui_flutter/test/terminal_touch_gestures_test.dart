@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:math' show Point;
 
 import 'package:flutter/gestures.dart';
@@ -5,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hspterm/platform/touch_shell.dart';
+import 'package:hspterm/src/rust/api.dart' as rust;
+import 'package:hspterm/terminal/backend.dart';
 import 'package:hspterm/terminal/controller.dart';
 import 'package:hspterm/terminal/view.dart';
 
@@ -15,6 +18,29 @@ class TouchBackend extends FakeBackend {
   @override
   Future<void> scroll(int id, int lines) async {
     scrolls.add(lines);
+  }
+}
+
+/// An attached tmux session whose pane history the backend can move.
+class TmuxHistoryTouchBackend extends TouchBackend
+    implements TerminalTmuxHistoryBackend {
+  final history = <(String?, int?)>[];
+  @override
+  Future<String> tmuxHistory(
+    int id,
+    int generation,
+    String? pane,
+    int? offset,
+  ) async {
+    history.add((pane, offset));
+    return jsonEncode({
+      'pane': '%2',
+      'history': 200,
+      'offset': offset ?? 0,
+      'rows': 24,
+      'available': true,
+      'readonly': false,
+    });
   }
 }
 
@@ -67,13 +93,20 @@ void main() {
   late TerminalController c;
   final view = GlobalKey<TerminalViewState>();
 
-  Future<void> mount(WidgetTester tester, {bool mouse = false}) async {
-    b = TouchBackend();
+  Future<void> mount(
+    WidgetTester tester, {
+    bool mouse = false,
+    bool alternate = false,
+    TouchBackend? backend,
+  }) async {
+    b = backend ?? TouchBackend();
     c = TerminalController(b);
     await c.start();
     c.phase = 'Connected';
     c.generation = 1;
-    c.applyFrame(fixture(line: 'hello-world', mouse: mouse));
+    c.applyFrame(
+      fixture(line: 'hello-world', mouse: mouse, alternate: alternate),
+    );
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -87,6 +120,19 @@ void main() {
   Future<void> unmount(WidgetTester tester) async {
     await tester.pumpWidget(const SizedBox());
     c.dispose();
+  }
+
+  /// Rebuilds the mounted view for the same controller, as the workbench
+  /// does when a tab's session state changes.
+  Future<void> repump(WidgetTester tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TerminalView(key: view, controller: c),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
   }
 
   /// The Android shell is selected through the explicit test hook (the host
@@ -767,4 +813,237 @@ void main() {
       await unmount(tester);
     }
   });
+
+  /// Finger down at the first cell, moved [halfCells] half cell heights
+  /// (positive: towards the bottom of the screen, i.e. into older history),
+  /// lifted.
+  Future<void> swipe(WidgetTester tester, int halfCells) async {
+    final cell = view.currentState!.cellSize;
+    final gesture = await tester.startGesture(cellAt(2), kind: _touch);
+    await tester.pump();
+    for (var i = 0; i < halfCells.abs(); i++) {
+      await gesture.moveBy(
+        Offset(0, cell.height / 2 * (halfCells.isNegative ? -1 : 1)),
+      );
+      await tester.pump();
+    }
+    await gesture.up();
+    await tester.pumpAndSettle();
+  }
+
+  /// A bare long press on the last cell: the paste menu, nothing selected.
+  Future<void> blankPress(WidgetTester tester) async {
+    final gesture = await tester.startGesture(cellAt(8), kind: _touch);
+    await tester.pump();
+    await tester.pump(kLongPressTimeout + const Duration(milliseconds: 40));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(find.text('粘贴'), findsOneWidget);
+  }
+
+  testWidgets(
+    'Android: a full-screen tmux without an identity scrolls by copy-mode keys after one confirmation',
+    (tester) => onAndroid(() async {
+      await mount(tester, alternate: true);
+      try {
+        // Nothing is sent before the user says this screen is tmux: these
+        // keys are plain input to any other full-screen program.
+        await swipe(tester, 20);
+        expect(b.keys, isEmpty);
+        expect(b.scrolls, isEmpty, reason: 'no local history to scroll');
+        expect(find.text('拖动滚动 tmux 历史'), findsOneWidget);
+        await tester.tap(find.text('不滚动'));
+        await tester.pumpAndSettle();
+        expect(c.touchTmux.prefix, isNull);
+        await swipe(tester, 20);
+        expect(
+          find.text('拖动滚动 tmux 历史'),
+          findsNothing,
+          reason: 'declined once per full-screen episode',
+        );
+        expect(b.keys, isEmpty);
+
+        // Another program takes the screen: the question is asked again.
+        c.applyFrame(fixture(line: 'hello-world', revision: 2));
+        await tester.pump();
+        c.applyFrame(
+          fixture(line: 'hello-world', revision: 3, alternate: true),
+        );
+        await tester.pump();
+        await swipe(tester, 20);
+        expect(find.text('拖动滚动 tmux 历史'), findsOneWidget);
+        await tester.tap(find.text('tmux · 前缀 Ctrl+B'));
+        await tester.pumpAndSettle();
+        expect(c.touchTmux.prefix, 'b');
+
+        // Ten lines of history: prefix + [ enters copy-mode, then one view
+        // line (Ctrl+Y) per line of finger travel (pointer positions are
+        // quantized to physical pixels, so nine or ten lines arrive).
+        b.keys.clear();
+        await swipe(tester, 20);
+        expect(b.keys.take(2).map((k) => (k.key, k.modifiers)), [
+          ('b', 4),
+          ('[', 0),
+        ]);
+        final up = b.keys.skip(2).where((k) => k.key == 'y').length;
+        expect(up, inInclusiveRange(9, 10));
+        expect(b.keys, hasLength(2 + up));
+        expect(b.keys.skip(2).every((k) => k.modifiers == 4), isTrue);
+        expect(b.keys.any((k) => k.key == 'q'), isFalse);
+        expect(c.touchTmux.pending, isTrue);
+        expect(b.scrolls, isEmpty);
+
+        // A long press selects what is on screen; it never enters copy-mode
+        // and its menu still works.
+        b.keys.clear();
+        await select(tester, [cellAt(1), cellAt(5)]);
+        expect(c.selectedText(), 'ello-');
+        expect(find.text('复制'), findsOneWidget);
+        expect(b.keys, isEmpty);
+        await dismissMenu(tester);
+
+        // Back down to the live view leaves copy-mode exactly once; the way
+        // down may quantize to one line less, so the drag repeats until the
+        // pane is live again and then sends nothing more.
+        b.keys.clear();
+        for (var i = 0; i < 3 && c.touchTmux.pending; i++) {
+          await swipe(tester, -20);
+        }
+        final down = b.keys.where((k) => k.key == 'e').length;
+        expect(down, inInclusiveRange(up - 1, up));
+        expect(
+          b.keys.every((k) => k.key == 'e' && k.modifiers == 4 || k.key == 'q'),
+          isTrue,
+        );
+        expect(b.keys.where((k) => k.key == 'q'), hasLength(1));
+        expect(b.keys.last.key, 'q');
+        expect(c.touchTmux.pending, isFalse);
+        // Dragging on towards the live bottom sends nothing.
+        b.keys.clear();
+        await swipe(tester, -20);
+        expect(b.keys, isEmpty);
+
+        // A tap returns the pane to its live view before the keyboard opens.
+        await swipe(tester, 6);
+        b.keys.clear();
+        expect(c.touchTmux.pending, isTrue);
+        final shows = keyboardShows(tester);
+        await tester.tapAt(cellAt(3), kind: _touch);
+        await tester.pumpAndSettle();
+        expect(keyboardShows(tester), shows + 1);
+        expect(b.keys.map((k) => k.key), ['q']);
+        expect(c.touchTmux.pending, isFalse);
+
+        // Typed text leaves copy-mode first; the text itself follows.
+        await swipe(tester, 4);
+        b.keys.clear();
+        await c.text('ls');
+        expect(b.keys.map((k) => k.key), ['q']);
+        expect(b.texts, ['ls']);
+
+        // The user's own plain q is the exit, not a second one.
+        await swipe(tester, 4);
+        b.keys.clear();
+        await c.key(const rust.KeyboardInput(key: 'q', modifiers: 0, kind: 0));
+        expect(b.keys.map((k) => k.key), ['q']);
+        await c.key(const rust.KeyboardInput(key: 'q', modifiers: 0, kind: 2));
+        expect(b.keys.map((k) => k.key), ['q', 'q']);
+
+        // A paste is ordered behind the exit.
+        await swipe(tester, 4);
+        b.keys.clear();
+        await c.paste('x', false);
+        expect(b.keys.map((k) => k.key), ['q']);
+        expect(b.pastes, [('x', false)]);
+
+        // The long-press menu turns the route off and leaves copy-mode.
+        await swipe(tester, 4);
+        b.keys.clear();
+        await blankPress(tester);
+        await tester.tap(find.text('关闭 tmux 拖动滚动'));
+        await tester.pumpAndSettle();
+        expect(c.touchTmux.prefix, isNull);
+        expect(b.keys.map((k) => k.key), ['q']);
+        expect(c.touchTmux.pending, isFalse);
+      } finally {
+        await unmount(tester);
+      }
+    }),
+  );
+
+  testWidgets(
+    'Android: an attached tmux session scrolls through its guarded history request; a read-only viewer does not',
+    (tester) => onAndroid(() async {
+      final history = TmuxHistoryTouchBackend();
+      await mount(tester, alternate: true, backend: history);
+      try {
+        c.tmuxReadonly = false;
+        c.notifyListeners();
+        await repump(tester);
+        expect(history.history, [(null, null)], reason: 'the rail polls');
+        history.history.clear();
+        // Ten lines of finger travel move the pane ten lines into history,
+        // through the same request the desktop rail uses.
+        await swipe(tester, 20);
+        final moved = history.history.last.$2!;
+        expect(moved, inInclusiveRange(9, 10));
+        expect(history.history.last.$1, '%2');
+        expect(history.history.every((request) => request.$1 == '%2'), isTrue);
+        expect(b.scrolls, isEmpty);
+        expect(b.keys, isEmpty);
+        expect(find.text('拖动滚动 tmux 历史'), findsNothing);
+        expect(c.touchTmux.pending, isTrue);
+        // A tap leaves copy-mode before the keyboard opens.
+        history.history.clear();
+        await tester.tapAt(cellAt(3), kind: _touch);
+        await tester.pumpAndSettle();
+        expect(history.history.first, ('%2', 0));
+        expect(c.touchTmux.pending, isFalse);
+        // A read-only viewer cannot enter copy-mode: nothing is sent and
+        // no keys are offered.
+        c.tmuxReadonly = true;
+        c.notifyListeners();
+        await tester.pumpAndSettle();
+        history.history.clear();
+        await swipe(tester, 20);
+        expect(history.history.where((request) => request.$2 != null), isEmpty);
+        expect(b.keys, isEmpty);
+        expect(b.scrolls, isEmpty);
+        expect(find.text('拖动滚动 tmux 历史'), findsNothing);
+      } finally {
+        await unmount(tester);
+      }
+    }),
+  );
+
+  testWidgets(
+    'desktop: a full-screen program keeps the local wheel scroll and sends nothing',
+    (tester) async {
+      expect(touchShellOverride, isNull);
+      await mount(tester, alternate: true);
+      try {
+        final mouse = TestPointer(1, PointerDeviceKind.mouse);
+        await tester.sendEventToBinding(mouse.hover(cellAt(3)));
+        await tester.sendEventToBinding(mouse.scroll(const Offset(0, -60)));
+        await tester.pumpAndSettle();
+        expect(b.scrolls, [3]);
+        // A touch drag on desktop stays a plain selection, as before.
+        final gesture = await tester.startGesture(
+          cellAt(1),
+          kind: PointerDeviceKind.touch,
+        );
+        await tester.pump();
+        await gesture.moveTo(cellAt(5));
+        await tester.pump();
+        await gesture.up();
+        await tester.pumpAndSettle();
+        expect(c.selectedText(), 'ello-');
+        expect(b.keys, isEmpty);
+        expect(find.text('拖动滚动 tmux 历史'), findsNothing);
+        expect(c.touchTmux.pending, isFalse);
+      } finally {
+        await unmount(tester);
+      }
+    },
+  );
 }

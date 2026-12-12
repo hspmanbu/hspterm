@@ -61,7 +61,9 @@ pub(crate) struct Status {
 /// host name, address, user name, credential, command, URL, ETag, header
 /// value or record body: steps and checks are fixed words, errors are
 /// reported by their variant name, diverged units by category and a short
-/// digest of the opaque id, and the transport by method/status/ETag state.
+/// digest of the opaque id, and the transport by method/status/ETag state
+/// plus, for a write no server ETag guards, the GET that served as its
+/// comparison or verification (`step`).
 #[derive(Clone, Debug, Default, Serialize)]
 pub(crate) struct Detail {
     /// The driver step that failed (`prepare.capture`, `confirm.publish`, ...).
@@ -168,13 +170,16 @@ impl Detail {
                 &mut parts,
                 "http",
                 format!(
-                    "{}:status={},etag={},failure={}",
+                    "{}:status={},etag={},failure={}{}",
                     http.method,
                     http.status
                         .map(|status| status.to_string())
                         .unwrap_or_else(|| "-".into()),
                     etag_state(http.etag),
-                    http.failure.unwrap_or("-")
+                    http.failure.unwrap_or("-"),
+                    http.step
+                        .map(|step| format!(",step={step}"))
+                        .unwrap_or_default()
                 ),
             );
         }

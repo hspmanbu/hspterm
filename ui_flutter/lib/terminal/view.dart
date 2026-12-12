@@ -147,6 +147,14 @@ class TerminalViewState extends State<TerminalView>
   // closed: re-focusing the view must not raise the soft keyboard. Only a
   // plain tap raises it, like every Android text view.
   bool _touchKeyboardSuppressed = false;
+
+  /// Android: the drag crossed a full-screen program the local terminal
+  /// cannot scroll; when it ends, the tmux copy-mode route is offered once.
+  bool _touchTmuxOffer = false;
+
+  /// Shared tmux history request state of this terminal: the desktop rail and
+  /// the Android touch drag use the same single outstanding request.
+  late TmuxHistoryTracker _tmuxHistory;
   Size _cell = const Size(9, 20);
   static const _empty = TextEditingValue(
     text: '\u200b',
@@ -295,6 +303,8 @@ class TerminalViewState extends State<TerminalView>
     };
     c.addListener(_changed);
     c.touchShiftEnterLf = _touch;
+    _tmuxHistory = TmuxHistoryTracker(c);
+    c.touchTmux.tracker = _tmuxHistory;
     _suggestions = TerminalSuggestionsController(c);
   }
 
@@ -318,6 +328,10 @@ class TerminalViewState extends State<TerminalView>
       c.addListener(_changed);
       _cache.clear();
       _cancelPendingTextKey();
+      oldWidget.controller.touchTmux.tracker = null;
+      _tmuxHistory.dispose();
+      _tmuxHistory = TmuxHistoryTracker(c);
+      c.touchTmux.tracker = _tmuxHistory;
       _touchReset();
       _ime.reset();
       c.composing = false;
@@ -913,7 +927,68 @@ class TerminalViewState extends State<TerminalView>
   /// the same local scroll: the touch shell sends no button 4/5 events.
   void _scrollLines(Offset local, int lines) {
     if (lines == 0 || c.id == null) return;
+    if (_touch && _touchTmuxScroll(lines)) return;
     _run(c.scroll(lines));
+  }
+
+  /// Android: a full-screen program (tmux, any TUI) leaves the local
+  /// scrollback empty, so a drag there would move nothing. The lines go to
+  /// the history tmux keeps instead: the guarded view request of a session
+  /// the app attached, or copy-mode keys once the user confirmed this screen
+  /// is tmux (see TouchTmuxScroll). True when the lines were consumed there.
+  /// The local scroll serves every other screen, desktop included.
+  bool _touchTmuxScroll(int lines) {
+    final frame = c.metadata;
+    if (frame == null || !frame.alternateScreen) return false;
+    if (c.touchTmux.drag(lines)) return true;
+    // Keys are the remaining route; a dialog mid-gesture would cancel it,
+    // so the question waits for the finger to lift.
+    _touchTmuxOffer = true;
+    return true;
+  }
+
+  /// Asks once per full-screen episode whether this is tmux and which prefix
+  /// it uses. The answer holds until another program takes the screen.
+  Future<void> _offerTouchTmuxScroll() async {
+    final tmux = c.touchTmux;
+    if (tmux.offered || tmux.prefix != null || !mounted) return;
+    tmux.offered = true;
+    final source = c, id = c.id, generation = c.generation;
+    final prefix = await showAppDialog<String>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('拖动滚动 tmux 历史'),
+        content: const Text(
+          '当前是全屏程序，终端本地没有可滚动的历史。'
+          '如果这是 tmux 会话，拖动时会用 tmux 复制模式滚动：'
+          '向 tmux 发送「前缀 + [」进入复制模式，再用 Ctrl+Y / Ctrl+E 逐行滚动。'
+          '拖回底部或下一次输入前自动退出复制模式。请选择该 tmux 的前缀键；'
+          '不是 tmux 请选“不滚动”，这些按键对其他程序是普通输入。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialog).pop(),
+            child: const Text('不滚动'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialog).pop('a'),
+            child: const Text('tmux · 前缀 Ctrl+A'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialog).pop('b'),
+            child: const Text('tmux · 前缀 Ctrl+B'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted ||
+        prefix == null ||
+        !identical(source, c) ||
+        id != c.id ||
+        generation != c.generation) {
+      return;
+    }
+    tmux.prefix = prefix;
   }
 
   void _touchDown(PointerDownEvent event) {
@@ -1037,6 +1112,13 @@ class TerminalViewState extends State<TerminalView>
               value: 'commandCopy',
               child: Text('复制所在命令的输出（OSC133）'),
             ),
+          // Confirmed earlier in this full-screen episode; turning it off
+          // also leaves the tmux copy-mode a drag may have opened.
+          if (c.touchTmux.prefix != null)
+            const PopupMenuItem(
+              value: 'tmuxScrollOff',
+              child: Text('关闭 tmux 拖动滚动'),
+            ),
           if (c.rows.isNotEmpty && (c.metadata?.columns ?? 0) > 0)
             const PopupMenuItem(value: 'selectAll', child: Text('全选当前屏幕')),
           const PopupMenuItem(value: 'search', child: Text('搜索终端历史')),
@@ -1076,6 +1158,10 @@ class TerminalViewState extends State<TerminalView>
         if (value == 'copy') _run(copy());
         if (value == 'paste') _run(paste());
         if (value == 'selectAll') _touchSelectAll(global, cell);
+        if (value == 'tmuxScrollOff') {
+          c.touchTmux.prefix = null;
+          _run(c.touchTmux.leave());
+        }
         if (value == 'commandCopy' && frame != null && commandRow != null) {
           _run(() async {
             final text = await source.copyCommandAt(
@@ -1191,6 +1277,11 @@ class TerminalViewState extends State<TerminalView>
     final selecting = _touchSelecting, scrolling = _touchScrolling;
     final extended = _touchExtended;
     final cell = _touchCell;
+    // A drag over a full-screen program may have found no tmux route; the
+    // question about copy-mode keys waits for this lift.
+    final offer = scrolling && _touchTmuxOffer;
+    _touchTmuxOffer = false;
+    c.touchTmux.dragEnd();
     _touchReset();
     if (selecting) {
       _anchor = null;
@@ -1209,9 +1300,14 @@ class TerminalViewState extends State<TerminalView>
       }
       return true;
     }
-    if (scrolling) return true;
-    // A plain tap brings the keyboard back and leaves no finished selection
-    // (Android taps clear the selection).
+    if (scrolling) {
+      if (offer) unawaited(_offerTouchTmuxScroll());
+      return true;
+    }
+    // A tap brings the keyboard back and leaves no finished selection
+    // (Android taps clear the selection). A pane still showing tmux history
+    // returns to its live view first, so the keyboard types into it.
+    if (c.touchTmux.pending) _run(c.touchTmux.leave());
     if (c.selectionStart != null) {
       setState(() => c.clearSelection());
     }
@@ -1228,6 +1324,7 @@ class TerminalViewState extends State<TerminalView>
   /// Returns true when the event was consumed by the touch path.
   bool _touchCancel(PointerCancelEvent event) {
     if (event.pointer == _touchPointer || event.pointer == _pinchPointer) {
+      c.touchTmux.dragEnd();
       final selecting = _touchSelecting, extended = _touchExtended;
       _touchReset();
       if (selecting) {
@@ -1949,7 +2046,7 @@ class TerminalViewState extends State<TerminalView>
               width: 12,
               child: c.tmuxReadonly == null
                   ? HistoryScrollbar(controller: c)
-                  : TmuxHistoryScrollbar(controller: c),
+                  : TmuxHistoryScrollbar(controller: c, tracker: _tmuxHistory),
             ),
             TerminalSuggestionsOverlay(
               controller: _suggestions,
@@ -2188,6 +2285,10 @@ class TerminalViewState extends State<TerminalView>
     _connection?.close();
     _pendingTextTimer?.cancel();
     _touchLongPress?.cancel();
+    if (identical(c.touchTmux.tracker, _tmuxHistory)) {
+      c.touchTmux.tracker = null;
+    }
+    _tmuxHistory.dispose();
     _blinkTimer?.cancel();
     _blink.dispose();
     _preedit.dispose();

@@ -114,7 +114,7 @@ fn independently_valid_jump_edits_get_metadata_only_repair_and_full_validation_b
         panic!("a valid explicit repair needs review/publication");
     };
     assert!(
-        matches!(upload.condition(), PublicationCondition::Match(tag) if tag.header_value() == "\"original\"")
+        matches!(upload.condition(), PublicationCondition::Match(tag) if tag.header_value() == Some("\"original\""))
     );
     assert_eq!(upload.summary().credential_changes, 2);
     Document::decrypt(upload.ciphertext(), b"synthetic-e2e", COLLECTION, NOW + 10)
@@ -233,6 +233,6 @@ fn a_412_reread_keeps_original_local_security_summary_and_requires_new_condition
         panic!("must still publish repaired proposal");
     };
     assert!(
-        matches!(upload.condition(), PublicationCondition::Match(tag) if tag.header_value() == "\"etag-2\"")
+        matches!(upload.condition(), PublicationCondition::Match(tag) if tag.header_value() == Some("\"etag-2\""))
     );
 }

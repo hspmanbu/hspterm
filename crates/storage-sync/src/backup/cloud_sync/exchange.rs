@@ -3,7 +3,9 @@
 use super::*;
 
 /// Only a successful provider read constructs these. Network/TLS/permission
-/// errors must return an error, never Missing. Present requires a strong ETag.
+/// errors must return an error, never Missing. Present carries the validator
+/// of the stored content: the server's strong ETag, or — when the server sent
+/// none — the digest of the very bytes returned here.
 pub enum RemoteRead {
     Missing,
     Present {
@@ -62,7 +64,8 @@ pub struct PendingUpload {
 }
 /// Acknowledgment capability, not a serializable payload or diagnostic record.
 /// The driver must create it ONLY after a successful conditional PUT with a
-/// strong ETag, or a verified GET whose plaintext already equals the merge.
+/// strong ETag, a PUT whose published bytes were read back and matched, or a
+/// verified GET whose plaintext already equals the merge.
 pub struct Acknowledged {
     pub(super) operation: u128,
     pub(super) document: Document,
@@ -378,7 +381,8 @@ impl PendingUpload {
     }
     /// A timeout/aborted PUT has UNKNOWN outcome, not success or confirmed
     /// precondition failure. The driver re-reads before any later publication.
-    /// Missing response ETag also requires re-read rather than a fabricated tag.
+    /// A PUT response without an ETag is acknowledged only with the validator
+    /// of the bytes read back after it, never with a fabricated server tag.
     pub fn acknowledge(self, etag: EntityTag) -> Acknowledged {
         Acknowledged {
             operation: self.operation,

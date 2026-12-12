@@ -1,13 +1,25 @@
 //! Exact-object WebDAV GET/conditional PUT plus ONE explicit first-sync MKCOL
 //! of the object's parent collection. No directory scans, nested MKCOL trees,
 //! DELETE, redirects, ambient proxy, SSH credentials or automatic retry.
+//!
+//! A strong ETag is the preferred validator: it acknowledges a PUT and guards
+//! the next one atomically through `If-Match`. A server behind a reverse proxy
+//! or tunnel that strips the ETag from a 2xx PUT is still supported: the
+//! published bytes are read back and must match exactly, and the validator
+//! recorded for the object is the one that GET returned (its strong ETag,
+//! else the digest of the content). Without a strong ETag on GET either, a
+//! later publication cannot be conditional: it compares the stored content by
+//! GET immediately before the PUT and verifies the write by GET right after,
+//! so another device's write is never replaced unnoticed.
 //! The stored endpoint stays the exact derived object
 //! `<normalized root>hspterm/config.hspterm`; users only enter a root.
 use super::{
     Acknowledged, EntityTag, MAX_ENCRYPTED_BYTES, PendingUpload, PublicationCondition, RemoteRead,
+    valid_last_modified,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, header};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     sync::{Mutex, OnceLock},
     time::Duration,
@@ -64,17 +76,27 @@ pub enum EtagState {
 }
 
 /// Non-sensitive outcome of the LAST request this client sent: the method, the
-/// HTTP status, the ETag state and a fixed failure class. It never carries a
-/// URL, a header value, a body, an address or a credential. It exists so a
-/// failed exchange names the exact transport result (for example a `302` on a
-/// publication, or a `204` without an ETag) in the run log and status detail.
+/// HTTP status, the ETag state, the publication check it served and a fixed
+/// failure class. It never carries a URL, a header value, a body, an address
+/// or a credential. It exists so a failed exchange names the exact transport
+/// result (for example a `302` on a publication, or a read-back that did not
+/// return the published bytes) in the run log and status detail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct RequestDiag {
     pub method: &'static str,
     pub status: Option<u16>,
     pub etag: EtagState,
     pub failure: Option<&'static str>,
+    /// The publication check this request served, when it served one: the GET
+    /// that compares the stored content right before a write no server ETag
+    /// guards (`precondition`), and the GET that reads the published bytes
+    /// back after a PUT that returned no usable ETag (`readback`). `None` for
+    /// every other request.
+    pub step: Option<&'static str>,
 }
+/// Diagnostic names of the two GETs a publication without a server ETag needs.
+const PRECONDITION: &str = "precondition";
+const READBACK: &str = "readback";
 
 /// One object URL, not a base directory. Creating parent directories is an
 /// explicit server-side setup task, never an implicit sync write elsewhere.
@@ -85,6 +107,12 @@ pub struct WebDav {
     /// Outcome of the most recent request on this client (diagnostic only).
     last: Mutex<Option<RequestDiag>>,
 }
+/// `Confirmed` is returned only for a verified write: the server answered the
+/// conditional PUT with a strong ETag, or the object was read back and holds
+/// exactly the published bytes. `PreconditionFailed` means the stored content
+/// is not the one this publication was built on (a 412, or another object on
+/// the GET before or after the write): nothing is acknowledged, and the
+/// driver re-reads and merges.
 pub enum PutResponse {
     Confirmed(Acknowledged),
     PreconditionFailed,
@@ -281,6 +309,7 @@ impl WebDav {
     }
     fn note(
         &self,
+        step: Option<&'static str>,
         method: &'static str,
         status: Option<u16>,
         etag: EtagState,
@@ -292,7 +321,18 @@ impl WebDav {
                 status,
                 etag,
                 failure,
+                step,
             });
+        }
+    }
+    /// Names the last request of a publication check as the one that rejected
+    /// it, keeping that request's own method, status and ETag state.
+    fn rejected(&self, step: &'static str, failure: &'static str) {
+        if let Ok(mut last) = self.last.lock()
+            && last.is_some_and(|note| note.step == Some(step))
+            && let Some(note) = last.as_mut()
+        {
+            note.failure = Some(failure);
         }
     }
     fn authenticate(&self, request: RequestBuilder) -> RequestBuilder {
@@ -307,7 +347,7 @@ impl WebDav {
     pub async fn read(&self, cancel: &CancellationToken) -> Result<RemoteRead> {
         tokio::select! { biased;
             _ = cancel.cancelled() => Err(TransportError::Cancelled),
-            result = self.read_inner() => result,
+            result = self.fetch(None) => result,
         }
     }
     /// One explicit MKCOL of the object's PARENT collection before the first
@@ -340,12 +380,13 @@ impl WebDav {
             Ok(response) => response,
             Err(error) => {
                 let failure = failure_class(&error);
-                self.note("MKCOL", None, EtagState::NotApplicable, Some(failure));
+                self.note(None, "MKCOL", None, EtagState::NotApplicable, Some(failure));
                 return Err(TransportError::Network);
             }
         };
         let status = response.status();
         self.note(
+            None,
             "MKCOL",
             Some(status.as_u16()),
             EtagState::NotApplicable,
@@ -363,7 +404,9 @@ impl WebDav {
             _ => Err(TransportError::Directory),
         }
     }
-    async fn read_inner(&self) -> Result<RemoteRead> {
+    /// One bounded GET of the exact object. `step` names the publication
+    /// check the read serves (diagnostics only); an ordinary read passes None.
+    async fn fetch(&self, step: Option<&'static str>) -> Result<RemoteRead> {
         let sent = self
             .authenticate(self.client.get(self.endpoint.clone()))
             .send()
@@ -372,12 +415,18 @@ impl WebDav {
             Ok(response) => response,
             Err(error) => {
                 let failure = failure_class(&error);
-                self.note("GET", None, EtagState::NotApplicable, Some(failure));
+                self.note(step, "GET", None, EtagState::NotApplicable, Some(failure));
                 return Err(TransportError::Network);
             }
         };
         let status = response.status();
-        self.note("GET", Some(status.as_u16()), EtagState::NotApplicable, None);
+        self.note(
+            step,
+            "GET",
+            Some(status.as_u16()),
+            EtagState::NotApplicable,
+            None,
+        );
         match status {
             StatusCode::NOT_FOUND => return Ok(RemoteRead::Missing),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(TransportError::Denied),
@@ -391,6 +440,7 @@ impl WebDav {
                 .is_some_and(|v| v.as_bytes() != b"identity")
         {
             self.note(
+                step,
                 "GET",
                 Some(status.as_u16()),
                 EtagState::NotApplicable,
@@ -398,24 +448,28 @@ impl WebDav {
             );
             return Err(TransportError::Response);
         }
-        let etag = match classify_etag(&response) {
-            Ok(tag) => tag,
+        // A strong ETag is the only validator a server can check for a later
+        // write. Without one (absent, or weak) the content itself identifies
+        // the stored object for this device.
+        let (server, state) = match classify_etag(&response) {
+            Ok(tag) => (Some(tag), EtagState::Strong),
+            Err(state @ (EtagState::Missing | EtagState::Weak)) => (None, state),
             Err(state) => {
-                self.note("GET", Some(status.as_u16()), state, Some("etag"));
+                self.note(step, "GET", Some(status.as_u16()), state, Some("etag"));
                 return Err(TransportError::Response);
             }
         };
-        self.note("GET", Some(status.as_u16()), EtagState::Strong, None);
+        let last_modified = if server.is_none() {
+            last_modified(&response)
+        } else {
+            None
+        };
+        self.note(step, "GET", Some(status.as_u16()), state, None);
         if response
             .content_length()
             .is_some_and(|n| n > MAX_ENCRYPTED_BYTES as u64)
         {
-            self.note(
-                "GET",
-                Some(status.as_u16()),
-                EtagState::Strong,
-                Some("capacity"),
-            );
+            self.note(step, "GET", Some(status.as_u16()), state, Some("capacity"));
             return Err(TransportError::Capacity);
         }
         let mut bytes = Vec::new();
@@ -424,12 +478,7 @@ impl WebDav {
             match chunk {
                 Err(error) => {
                     let failure = failure_class(&error);
-                    self.note(
-                        "GET",
-                        Some(status.as_u16()),
-                        EtagState::Strong,
-                        Some(failure),
-                    );
+                    self.note(step, "GET", Some(status.as_u16()), state, Some(failure));
                     return Err(TransportError::Network);
                 }
                 Ok(None) => break,
@@ -439,18 +488,14 @@ impl WebDav {
                         .checked_add(chunk.len())
                         .is_none_or(|n| n > MAX_ENCRYPTED_BYTES)
                     {
-                        self.note(
-                            "GET",
-                            Some(status.as_u16()),
-                            EtagState::Strong,
-                            Some("capacity"),
-                        );
+                        self.note(step, "GET", Some(status.as_u16()), state, Some("capacity"));
                         return Err(TransportError::Capacity);
                     }
                     bytes.extend_from_slice(&chunk);
                 }
             }
         }
+        let etag = server.unwrap_or_else(|| EntityTag::content(sha256(&bytes), last_modified));
         Ok(RemoteRead::Present {
             etag,
             ciphertext: bytes,
@@ -469,14 +514,27 @@ impl WebDav {
         }
     }
     async fn publish_inner(&self, upload: PendingUpload) -> Result<PutResponse> {
+        // No strong server ETag backs this publication, so there is no atomic
+        // precondition. The stored content must still be the one this upload
+        // was merged on: it is compared by GET right before the write.
+        if let PublicationCondition::Match(expected) = upload.condition()
+            && expected.is_content()
+            && !self.unchanged(expected.clone()).await?
+        {
+            return Ok(PutResponse::PreconditionFailed);
+        }
         let mut request = self
             .authenticate(self.client.put(self.endpoint.clone()))
             .header(header::CONTENT_TYPE, "application/octet-stream");
         request = match upload.condition() {
             PublicationCondition::CreateOnly => request.header(header::IF_NONE_MATCH, "*"),
-            PublicationCondition::Match(tag) => {
-                request.header(header::IF_MATCH, tag.header_value())
-            }
+            PublicationCondition::Match(tag) => match tag.header_value() {
+                Some(value) => request.header(header::IF_MATCH, value),
+                // A content validator is not a server ETag. Sent as If-Match
+                // it would be ignored by a server without ETags or rejected
+                // forever; the GET above guards this write instead.
+                None => request,
+            },
         };
         // Only ciphertext enters the HTTP library. Its internal request buffer
         // cannot contain decrypted host credentials or command history.
@@ -489,6 +547,7 @@ impl WebDav {
                 // from a refused/reset connection.
                 let failure = failure_class(&error);
                 self.note(
+                    None,
                     "PUT",
                     error.status().map(|s| s.as_u16()),
                     EtagState::NotApplicable,
@@ -498,20 +557,27 @@ impl WebDav {
             }
         };
         let status = response.status();
-        self.note("PUT", Some(status.as_u16()), EtagState::NotApplicable, None);
+        self.note(
+            None,
+            "PUT",
+            Some(status.as_u16()),
+            EtagState::NotApplicable,
+            None,
+        );
         match status {
             StatusCode::PRECONDITION_FAILED => Ok(PutResponse::PreconditionFailed),
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
                 match classify_etag(&response) {
                     Ok(tag) => {
-                        self.note("PUT", Some(status.as_u16()), EtagState::Strong, None);
+                        self.note(None, "PUT", Some(status.as_u16()), EtagState::Strong, None);
                         Ok(PutResponse::Confirmed(upload.acknowledge(tag)))
                     }
                     Err(state) => {
-                        // Stored, but without a usable validator: never a
-                        // confirmed publication.
-                        self.note("PUT", Some(status.as_u16()), state, Some("etag"));
-                        Err(TransportError::WriteUnknown)
+                        // Stored, but the response carries no usable
+                        // validator (a reverse proxy or tunnel may strip
+                        // it): confirm by reading the published bytes back.
+                        self.note(None, "PUT", Some(status.as_u16()), state, None);
+                        self.read_back(upload).await
                     }
                 }
             }
@@ -520,6 +586,7 @@ impl WebDav {
             // Preserve the local baseline, and re-read on a future explicit run.
             _ => {
                 self.note(
+                    None,
                     "PUT",
                     Some(status.as_u16()),
                     EtagState::NotApplicable,
@@ -529,6 +596,61 @@ impl WebDav {
             }
         }
     }
+    /// Whether the stored object is still the content a content validator was
+    /// derived from. A failed read is the read's own error (nothing was sent
+    /// yet); a 404 or other content reports a moved remote exactly like a 412.
+    async fn unchanged(&self, expected: EntityTag) -> Result<bool> {
+        let RemoteRead::Present { etag, .. } = self.fetch(Some(PRECONDITION)).await? else {
+            self.rejected(PRECONDITION, "missing");
+            return Ok(false);
+        };
+        if etag.same_content(&expected) {
+            return Ok(true);
+        }
+        self.rejected(PRECONDITION, "mismatch");
+        Ok(false)
+    }
+    /// A 2xx PUT that returned no usable validator: the write is confirmed
+    /// only by reading the object back and finding exactly the published
+    /// bytes. The validator recorded for it is the one that GET returned.
+    async fn read_back(&self, upload: PendingUpload) -> Result<PutResponse> {
+        match self.fetch(Some(READBACK)).await {
+            Ok(RemoteRead::Present { etag, ciphertext }) if ciphertext == upload.ciphertext() => {
+                Ok(PutResponse::Confirmed(upload.acknowledge(etag)))
+            }
+            // The object is gone, or another writer replaced it between this
+            // write and the read-back. The published bytes are not the stored
+            // content, so nothing is acknowledged: the driver re-reads and
+            // merges, exactly as after a lost If-Match.
+            Ok(_) => {
+                self.rejected(READBACK, "mismatch");
+                Ok(PutResponse::PreconditionFailed)
+            }
+            // The server accepted the PUT, so the write may have landed; only
+            // its verification failed. The read's own class stays in the note.
+            Err(_) => Err(TransportError::WriteUnknown),
+        }
+    }
+}
+/// The response's Last-Modified, kept only as a recorded attribute of a
+/// content validator. An HTTP date is printable ASCII; anything else is
+/// ignored.
+fn last_modified(response: &Response) -> Option<String> {
+    let value = response
+        .headers()
+        .get(header::LAST_MODIFIED)?
+        .to_str()
+        .ok()?
+        .trim();
+    valid_last_modified(value).then(|| value.to_owned())
+}
+/// Lowercase SHA-256 of stored bytes: the validator of content a server
+/// returned without a strong ETag.
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 /// The response's one strong ETag, or why it cannot be used.
 fn classify_etag(response: &Response) -> std::result::Result<EntityTag, EtagState> {
@@ -550,6 +672,11 @@ fn classify_etag(response: &Response) -> std::result::Result<EntityTag, EtagStat
 }
 pub(super) fn response_tag(response: &Response) -> Result<EntityTag> {
     classify_etag(response).map_err(|_| TransportError::Response)
+}
+/// The `If-Match` precondition of a strong server ETag. A content validator
+/// has none: a server that sent no ETag cannot match one.
+pub(super) fn if_match(tag: &EntityTag) -> Result<&str> {
+    tag.header_value().ok_or(TransportError::Configuration)
 }
 /// Fixed class of a failed HTTP request. Only enum-like words: the transport
 /// error text can hold a URL, an address or a peer name.

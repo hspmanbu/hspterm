@@ -116,4 +116,117 @@ void main() {
       }
     },
   );
+  testWidgets(
+    'a touch drag accumulates between answers, coalesces into one request and leaves copy-mode once answered',
+    (tester) async {
+      final backend = HistoryBackend();
+      final c = TerminalController(backend);
+      await c.start();
+      c.phase = 'Connected';
+      c.generation = 3;
+      c.tmuxReadonly = false;
+      final tracker = TmuxHistoryTracker(c);
+      try {
+        tracker.sync();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 1));
+        await tester.pump();
+        expect(backend.requests, [(1, 3, null, null)]);
+        expect(tracker.snapshot?.offset, 0);
+        // The first delta leaves at once; the next ones add up while its
+        // answer is still outstanding and leave as one position.
+        backend.hold = Completer<String>();
+        expect(tracker.dragBy(4), 4);
+        expect(tracker.dragBy(5), 9);
+        expect(tracker.dragBy(-2), 7);
+        expect(backend.requests.length, 2);
+        expect(backend.requests.last, (1, 3, '%2', 4));
+        final held = backend.hold!;
+        backend.hold = null;
+        held.complete(
+          jsonEncode({
+            'pane': '%2',
+            'history': 200,
+            'offset': 4,
+            'rows': 24,
+            'available': true,
+            'readonly': false,
+          }),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(backend.requests.last, (1, 3, '%2', 7));
+        expect(tracker.snapshot?.offset, 7);
+        // Never below the live view, never beyond the retained history.
+        expect(tracker.dragBy(-100), 0);
+        expect(tracker.dragBy(1000), 200);
+        await tester.pump();
+        await tester.pump();
+        await tester.pump();
+        expect(tracker.snapshot?.offset, 200);
+        tracker.dragEnd();
+        // A new drag starts from the position the server reports.
+        expect(tracker.dragBy(1), 200);
+        // Leaving copy-mode waits for the answer of the cancel request.
+        backend.hold = Completer<String>();
+        var left = false;
+        unawaited(tracker.leaveCopyMode().then((_) => left = true));
+        await tester.pump();
+        expect(backend.requests.last, (1, 3, '%2', 0));
+        expect(left, isFalse);
+        final cancel = backend.hold!;
+        backend.hold = null;
+        cancel.complete(
+          jsonEncode({
+            'pane': '%2',
+            'history': 200,
+            'offset': 0,
+            'rows': 24,
+            'available': true,
+            'readonly': false,
+          }),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(left, isTrue);
+        // Without a proven snapshot (the first answer is still outstanding)
+        // there is nothing to scroll with; neither for a read-only viewer,
+        // which tmux never lets into copy-mode.
+        final viewer = TerminalController(backend);
+        await viewer.start();
+        viewer.phase = 'Connected';
+        viewer.generation = 3;
+        viewer.tmuxReadonly = true;
+        backend.hold = Completer<String>();
+        final unproven = TmuxHistoryTracker(viewer);
+        unproven.sync();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 1));
+        await tester.pump();
+        expect(unproven.snapshot, isNull);
+        expect(unproven.dragBy(5), isNull);
+        final first = backend.hold!;
+        backend.hold = null;
+        first.complete(
+          jsonEncode({
+            'pane': '%2',
+            'history': 200,
+            'offset': 0,
+            'rows': 24,
+            'available': true,
+            'readonly': true,
+          }),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(unproven.snapshot?.readonly, isTrue);
+        expect(unproven.dragBy(5), isNull);
+        unproven.dispose();
+        await closeTerminal(tester, viewer);
+      } finally {
+        tracker.dispose();
+        await closeTerminal(tester, c);
+      }
+    },
+  );
 }

@@ -345,7 +345,7 @@ impl DriveFiles {
             media.query_pairs_mut().append_pair("alt", "media");
             let mut response = self
                 .request(self.client.get(media))?
-                .header(header::IF_MATCH, etag.header_value())
+                .header(header::IF_MATCH, webdav::if_match(&etag)?)
                 .send()
                 .await
                 .map_err(|_| TransportError::Network)?;
@@ -386,7 +386,7 @@ impl DriveFiles {
             metadata_url.query_pairs_mut().append_pair("fields", FIELDS);
             let mut response = self
                 .request(self.client.get(metadata_url))?
-                .header(header::IF_MATCH, tag.header_value())
+                .header(header::IF_MATCH, webdav::if_match(tag)?)
                 .send()
                 .await
                 .map_err(|_| TransportError::Network)?;
@@ -417,7 +417,7 @@ impl DriveFiles {
             .append_pair("fields", "id");
         let request = self
             .request(self.client.patch(url))?
-            .header(header::IF_MATCH, tag.header_value())
+            .header(header::IF_MATCH, webdav::if_match(tag)?)
             .header(header::CONTENT_TYPE, MIME)
             .body(upload.ciphertext().to_vec());
         self.send_publication(request, id, upload, cancel).await

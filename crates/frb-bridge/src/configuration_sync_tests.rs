@@ -173,6 +173,7 @@ fn failure_detail_line_names_step_cause_error_transport_and_units() {
         status: Some(302),
         etag: webdav::EtagState::NotApplicable,
         failure: Some("status"),
+        step: None,
     });
     let line = detail.line();
     for expected in [
@@ -193,6 +194,22 @@ fn failure_detail_line_names_step_cause_error_transport_and_units() {
     ] {
         assert!(line.contains(expected), "{line} lacks {expected}");
     }
+    assert!(!line.contains("step="), "{line}");
+    // A publication without a server ETag names the GET that rejected it.
+    let verified = Detail {
+        http: Some(webdav::RequestDiag {
+            method: "GET",
+            status: Some(200),
+            etag: webdav::EtagState::Missing,
+            failure: Some("mismatch"),
+            step: Some("readback"),
+        }),
+        ..Detail::default()
+    };
+    assert_eq!(
+        verified.line(),
+        "http=GET:status=200,etag=missing,failure=mismatch,step=readback"
+    );
     // The status JSON carries the same detail under `detail`.
     let json = serde_json::to_value(&detail).unwrap();
     assert_eq!(json["http"]["method"], "PUT");

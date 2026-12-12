@@ -89,7 +89,7 @@ fn read(vault: &Vault) -> Result<Snapshot> {
             || ledger
                 .etag
                 .as_deref()
-                .is_some_and(|e| EntityTag::parse(e).is_err())
+                .is_some_and(|e| EntityTag::decode(e).is_err())
         {
             return Err(SyncError::Invalid);
         }

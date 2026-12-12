@@ -13,9 +13,11 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge.dart'
 
 import '../src/rust/api.dart' as rust;
 import '../src/rust/tmux.dart' as tmx;
+import '../platform/touch_shell.dart';
 import 'backend.dart';
 import 'caret_navigation.dart';
 import 'notifications.dart';
+import 'touch_tmux_scroll.dart';
 
 typedef TerminalTransportInfo = ({
   int? rttMicros,
@@ -224,6 +226,11 @@ class TerminalController extends ChangeNotifier {
   /// so hardware Shift+Enter keeps the negotiated keyboard encoding.
   bool touchShiftEnterLf = false;
 
+  /// Android touch shell: a drag that reaches history only tmux holds leaves
+  /// copy-mode up; the next input leaves it first (see [TouchTmuxScroll]).
+  /// Desktop never arms it.
+  late final TouchTmuxScroll touchTmux = TouchTmuxScroll(this);
+
   /// True while the private plain-shell input proof is ready. An exited TUI
   /// often leaves mouse reporting on; forwarding events then only feeds the
   /// shell echo stream, so the view keeps them local instead.
@@ -237,6 +244,15 @@ class TerminalController extends ChangeNotifier {
       if (identical(pending, _inputTail)) return;
     }
   }
+
+  /// Sends [inputs] as one batch on the ordered input queue: nothing the user
+  /// types can land between them. A stale or closed source is proved unsent.
+  Future<void> orderedKeys(List<rust.KeyboardInput> inputs) =>
+      _ordered((id) async {
+        for (final input in inputs) {
+          await backend.key(id, input);
+        }
+      });
 
   /// Keep controlled actions ordered with real keys/IME commits. A stale source
   /// is proved unsent; an unknown native outcome is never repeated here.
@@ -644,6 +660,9 @@ class TerminalController extends ChangeNotifier {
 
   void applyFrame(rust.RenderFrame frame) {
     if (_disposed) return;
+    // Another program owns the primary screen now: what was confirmed about
+    // the full-screen one (tmux, its prefix) and its copy-mode are gone.
+    if (touchShell && !frame.alternateScreen) touchTmux.leftAlternateScreen();
     if (frame.osc52Enabled != null) osc52Enabled = frame.osc52Enabled!;
     if (frame.rightClickPaste != null) rightClickPaste = frame.rightClickPaste!;
     if (frame.copyOnSelection != null) copyOnSelection = frame.copyOnSelection!;
@@ -950,6 +969,13 @@ class TerminalController extends ChangeNotifier {
       return;
     }
     try {
+      // Touch shell: history shown through tmux copy-mode is left before the
+      // input, so it reaches the live pane (see TouchTmuxScroll).
+      if (touchShell &&
+          touchTmux.pending &&
+          await touchTmux.leave(key: input)) {
+        return;
+      }
       if (input.key == 'Enter' &&
           input.modifiers == 1 &&
           (touchShiftEnterLf || (tmuxReadonly != null && tmuxShiftEnterLf))) {
@@ -979,6 +1005,12 @@ class TerminalController extends ChangeNotifier {
     final value = id;
     if (value != null && connected && text.isNotEmpty) {
       try {
+        // Touch shell: leave tmux copy-mode before the text is typed.
+        if (touchShell &&
+            touchTmux.pending &&
+            await touchTmux.leave(text: text)) {
+          return;
+        }
         await _ordered((id) async {
           _clearCaretEdit();
           if (_shutdownInputEligible) {
@@ -1022,6 +1054,8 @@ class TerminalController extends ChangeNotifier {
   Future<rust.PasteResult> paste(String text, bool confirmed) {
     final result = Completer<rust.PasteResult>();
     final value = id, expected = generation;
+    // Touch shell: leaving tmux copy-mode is ordered ahead of the paste.
+    final leaving = touchShell && touchTmux.pending ? touchTmux.leave() : null;
     _inputTail = _inputTail
         .then((_) async {
           if (value == null ||
@@ -1030,6 +1064,7 @@ class TerminalController extends ChangeNotifier {
               generation != expected) {
             throw StateError('粘贴所属连接已结束');
           }
+          await leaving;
           final before = metadata;
           final pane = _tmuxPane;
           _clearCaretEdit();

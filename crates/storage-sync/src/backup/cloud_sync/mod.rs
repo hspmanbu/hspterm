@@ -75,10 +75,7 @@ pub enum SyncError {
     Storage(#[from] crate::StorageError),
 }
 fn opaque(value: &str) -> bool {
-    value.len() == 32
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    opaque_hex(value, 32)
 }
 /// Variant name of a storage error, for the failure detail only. The payload
 /// of a lower-level database/IO error is never formatted.
@@ -835,12 +832,24 @@ impl Document {
     }
 }
 
-/// Strong ETag only: a weak validator cannot be used for If-Match publication.
-/// Provider HTTP implementations must disable redirects and never log this
-/// opaque server value, credentials, URLs or response bodies.
+/// Validator of one stored cloud object: the server's strong ETag — the only
+/// form that may travel back as an `If-Match` precondition — or, for a server
+/// that returns no ETag, a validator derived from the verified content itself.
+/// A weak ETag (`W/`) is neither: it cannot guard a publication.
+///
+/// Both spell in one string, which is also the device-local ledger spelling:
+/// a server ETag exactly as sent (quotes included), or a content validator
+/// under its reserved unquoted prefix. Provider HTTP implementations must
+/// disable redirects and never log this opaque server value, credentials,
+/// URLs or response bodies.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EntityTag(String);
+/// Spelling of a content validator: the SHA-256 of the exact ciphertext that
+/// was read back, optionally followed by the server's Last-Modified. A server
+/// ETag always starts with a quote, so the prefix can never collide with one.
+const CONTENT_VALIDATOR: &str = "hspterm-sha256:";
 impl EntityTag {
+    /// A strong ETag exactly as the server sent it.
     pub fn parse(value: &str) -> Result<Self> {
         let bytes = value.as_bytes();
         if bytes.len() < 2
@@ -855,13 +864,79 @@ impl EntityTag {
         }
         Ok(Self(value.into()))
     }
-    pub fn header_value(&self) -> &str {
-        &self.0
+    /// The validator of content a server returned without a strong ETag (some
+    /// reverse proxies and tunnels strip it from PUT, GET or both). It
+    /// identifies the stored content for this device only: it is compared
+    /// against a fresh GET before a publication and never sent to a server.
+    pub(crate) fn content(digest: String, last_modified: Option<String>) -> Self {
+        Self(match last_modified {
+            Some(modified) => format!("{CONTENT_VALIDATOR}{digest};last-modified={modified}"),
+            None => format!("{CONTENT_VALIDATOR}{digest}"),
+        })
     }
+    /// True when no strong server ETag backs this validator: a publication
+    /// must not send `If-Match` for it.
+    pub fn is_content(&self) -> bool {
+        self.0.starts_with(CONTENT_VALIDATOR)
+    }
+    /// The `If-Match` value, for a strong server ETag only.
+    pub fn header_value(&self) -> Option<&str> {
+        (!self.is_content()).then_some(self.0.as_str())
+    }
+    /// Whether both validators identify the same stored content. Content
+    /// validators match by digest alone (a server may touch Last-Modified
+    /// without a write); anything else matches only itself.
+    pub fn same_content(&self, other: &Self) -> bool {
+        if self.is_content() && other.is_content() {
+            self.digest() == other.digest()
+        } else {
+            self == other
+        }
+    }
+    fn digest(&self) -> &str {
+        self.0[CONTENT_VALIDATOR.len()..]
+            .split(';')
+            .next()
+            .unwrap_or_default()
+    }
+    /// Device-local ledger spelling (the same string).
+    pub(crate) fn encode(&self) -> String {
+        self.0.clone()
+    }
+    /// The validator a ledger stored, in either spelling.
+    pub(crate) fn decode(stored: &str) -> Result<Self> {
+        if !stored.starts_with(CONTENT_VALIDATOR) {
+            return Self::parse(stored);
+        }
+        let rest = &stored[CONTENT_VALIDATOR.len()..];
+        let (digest, modified) = match rest.split_once(";last-modified=") {
+            Some((digest, modified)) => (digest, Some(modified)),
+            None => (rest, None),
+        };
+        if !opaque_hex(digest, 64) || modified.is_some_and(|value| !valid_last_modified(value)) {
+            return Err(SyncError::Invalid);
+        }
+        Ok(Self(stored.into()))
+    }
+}
+/// A recorded Last-Modified is a printable ASCII HTTP-date of bounded length.
+fn valid_last_modified(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+/// Lowercase hexadecimal of the given length: the 32-character collection and
+/// actor identifiers, and the 64-character SHA-256 of a content validator.
+fn opaque_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Absence is only an authenticated successful 404, not a timeout, denied
-/// request, missing ETag or decoding failure. Never perform an unconditional PUT.
+/// request, missing ETag or decoding failure. A write is never blind: a strong
+/// server ETag guards it atomically through `If-Match`; without one (a content
+/// validator) the transport compares the stored content by GET immediately
+/// before the PUT and reads the published bytes back after it.
 #[derive(Clone)]
 pub enum PublicationCondition {
     CreateOnly,
@@ -1137,7 +1212,7 @@ impl Baseline {
             scope: vault.instance_id().into(),
             prior,
             actor,
-            etag: etag.as_deref().map(EntityTag::parse).transpose()?,
+            etag: etag.as_deref().map(EntityTag::decode).transpose()?,
             document,
             pending: journal.as_ref().map(|j| j.pending_len()),
         })
@@ -1247,7 +1322,7 @@ impl Baseline {
         let next = json(&LedgerRef {
             version: 1,
             actor: &self.actor,
-            etag: etag.as_ref().map(EntityTag::header_value),
+            etag: etag.as_ref().map(EntityTag::encode).as_deref(),
             document: merged.serializable(),
         })
         .map_err(backup_error)?;

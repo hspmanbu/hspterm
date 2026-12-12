@@ -35,14 +35,13 @@ class TmuxHistorySnapshot {
 
 /// Metadata only; one request at a time, only for a visible attached terminal.
 /// Seeking coalesces pointer events and stays bound to the original pane/id.
-class TmuxHistoryScrollbar extends StatefulWidget {
-  const TmuxHistoryScrollbar({super.key, required this.controller});
-  final TerminalController controller;
-  @override
-  State<TmuxHistoryScrollbar> createState() => _TmuxHistoryScrollbarState();
-}
-
-class _TmuxHistoryScrollbarState extends State<TmuxHistoryScrollbar> {
+///
+/// One tracker serves every caller of a terminal (the desktop history rail
+/// and the Android touch drag): the bounded inspection channel refuses a
+/// second concurrent request, so they share the single outstanding one.
+class TmuxHistoryTracker extends ChangeNotifier {
+  TmuxHistoryTracker(this.c);
+  final TerminalController c;
   Timer? _timer;
   TmuxHistorySnapshot? _snapshot;
   (String, int)? _pending;
@@ -59,31 +58,25 @@ class _TmuxHistoryScrollbarState extends State<TmuxHistoryScrollbar> {
   static const int _busyBaseMs = 1000;
   static const int _busyDelayCapMs = 60000;
   String? _degradedNotice;
-  TerminalController get c => widget.controller;
+  bool _disposed = false;
+  // The pane of the last proven snapshot: a request that leaves copy-mode may
+  // still target it while a fresh snapshot is on its way.
+  String? _lastPane;
+  // Where a touch drag is heading, between two answers: the drag accumulates
+  // against its own target, not against a position that lags behind.
+  int? _dragOffset;
+  // Completes once no seek is left outstanding.
+  Completer<void>? _drain;
+
+  TmuxHistorySnapshot? get snapshot => _snapshot;
+  String? get error => _error;
+  String? get degradedNotice => _degradedNotice;
+  bool get eligible => _eligible;
   bool get _eligible =>
       c.visible &&
       c.connected &&
       c.tmuxReadonly != null &&
       c.backend is TerminalTmuxHistoryBackend;
-  @override
-  void initState() {
-    super.initState();
-    c.addListener(_sync);
-    _sync();
-  }
-
-  @override
-  void didUpdateWidget(covariant TmuxHistoryScrollbar oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.controller != c) {
-      oldWidget.controller.removeListener(_sync);
-      c.addListener(_sync);
-      _snapshot = null;
-      _pending = null;
-      _resetBusyState();
-      _sync();
-    }
-  }
 
   void _resetBusyState() {
     _busyStreak = 0;
@@ -96,20 +89,21 @@ class _TmuxHistoryScrollbarState extends State<TmuxHistoryScrollbar> {
     _timer?.cancel();
     final delay = _busyStreak == 0
         ? _busyBaseMs
-        : math.min(
-            _busyBaseMs << math.min(_busyStreak, 6),
-            _busyDelayCapMs,
-          );
+        : math.min(_busyBaseMs << math.min(_busyStreak, 6), _busyDelayCapMs);
     _timer = Timer(Duration(milliseconds: delay), () {
       _timer = null;
-      unawaited(_request());
+      unawaited(request());
     });
   }
 
-  void _sync() {
+  /// Re-evaluates eligibility after a controller notification: a changed
+  /// terminal drops the stale snapshot, an eligible one starts polling.
+  void sync() {
+    if (_disposed) return;
     if (_terminal != c.id || _generation != c.generation || !_eligible) {
       _snapshot = null;
       _pending = null;
+      _dragOffset = null;
       _resetBusyState();
       _terminal = c.id;
       _generation = c.generation;
@@ -117,14 +111,21 @@ class _TmuxHistoryScrollbarState extends State<TmuxHistoryScrollbar> {
     if (!_eligible) {
       _timer?.cancel();
       _timer = null;
+      _settle();
     } else if (_timer == null && !_busy) {
       // No synchronous setState while a parent is building a terminal.
-      unawaited(Future<void>.delayed(Duration.zero, _request));
+      unawaited(Future<void>.delayed(Duration.zero, request));
     }
   }
 
-  Future<void> _request() async {
-    if (!mounted || !_eligible || _busy || c.id == null) return;
+  Future<void> request() async {
+    if (_disposed) return;
+    if (!_eligible || c.id == null) {
+      // Nothing can be asked or answered any more: release a waiting leave.
+      _settle();
+      return;
+    }
+    if (_busy) return;
     final source = c, id = c.id!, generation = c.generation;
     final pending = _pending;
     _pending = null;
@@ -137,23 +138,23 @@ class _TmuxHistoryScrollbarState extends State<TmuxHistoryScrollbar> {
         pending?.$1,
         pending?.$2,
       );
-      if (mounted &&
+      if (!_disposed &&
           identical(source, c) &&
           c.id == id &&
           c.generation == generation &&
           _eligible) {
         final snapshot = TmuxHistorySnapshot(raw);
+        _lastPane = snapshot.pane;
         c.reportTmuxShell(
           snapshot.pane,
           snapshot.shell && snapshot.available && snapshot.offset == 0,
         );
         // An in-flight response from a different pane cannot redirect a drag.
         if (pending != null && pending.$1 != snapshot.pane) _pending = null;
-        setState(() {
-          _snapshot = snapshot;
-          _error = null;
-          _resetBusyState();
-        });
+        _snapshot = snapshot;
+        _error = null;
+        _resetBusyState();
+        notifyListeners();
       }
     } catch (error) {
       busyRetry = appMessage(error) == '远端检查正在处理或等待旧通道结束；未开始新请求';
@@ -161,8 +162,9 @@ class _TmuxHistoryScrollbarState extends State<TmuxHistoryScrollbar> {
         // Preserve the proven snapshot while the channel is owned elsewhere.
         // Retry a pending seek via the backed-off poll, never a busy loop.
         _busyStreak += 1;
-        if (_busyStreak >= _busyStreakLimit && mounted) {
-          setState(() => _degradedNotice = '远端检查通道未释放，建议重连会话');
+        if (_busyStreak >= _busyStreakLimit && !_disposed) {
+          _degradedNotice = '远端检查通道未释放，建议重连会话';
+          notifyListeners();
         }
         if (_pending == null &&
             c.id == id &&
@@ -174,39 +176,149 @@ class _TmuxHistoryScrollbarState extends State<TmuxHistoryScrollbar> {
         _resetBusyState();
       }
       if (!busyRetry &&
-          mounted &&
+          !_disposed &&
           identical(source, c) &&
           c.id == id &&
           c.generation == generation) {
-        setState(() {
-          _snapshot = null;
-          _pending = null;
-          _error = 'tmux历史暂不可用（需要远端Python 3）';
-        });
+        _snapshot = null;
+        _pending = null;
+        _dragOffset = null;
+        _error = 'tmux历史暂不可用（需要远端Python 3）';
+        notifyListeners();
       }
     } finally {
       _busy = false;
-      if (!busyRetry && mounted && _pending != null && _eligible) {
-        unawaited(_request());
-      } else if (_eligible && _timer == null) {
+      if (!busyRetry && !_disposed && _pending != null && _eligible) {
+        unawaited(request());
+      } else if (_eligible && _timer == null && !_disposed) {
         _arm();
       }
+      if (_pending == null || !_eligible) _settle();
+    }
+  }
+
+  void _settle() {
+    final drain = _drain;
+    _drain = null;
+    drain?.complete();
+  }
+
+  /// Moves the pane to [offset] lines above its live view (0 leaves
+  /// copy-mode). The latest position wins while one request is outstanding.
+  void seek(String pane, int offset) {
+    if (_disposed) return;
+    _pending = (pane, offset);
+    if (!_busy) unawaited(request());
+  }
+
+  /// A touch drag of [lines] (positive: towards older history). It adds to
+  /// the position this drag last asked for, so a fast finger loses nothing
+  /// while an answer is still on its way. Returns the position it asked for,
+  /// or null when there is nothing to scroll with (no proven snapshot, or a
+  /// read-only attach).
+  int? dragBy(int lines) {
+    final s = _snapshot;
+    if (_disposed || s == null || !s.available || s.readonly) return null;
+    final current = _dragOffset ?? s.offset;
+    final next = (current + lines).clamp(0, s.history);
+    _dragOffset = next;
+    if (next != current) seek(s.pane, next);
+    return next;
+  }
+
+  /// The drag ended: the next one starts from what the server reports.
+  void dragEnd() {
+    _dragOffset = null;
+  }
+
+  /// Leaves copy-mode, returning the pane to its live view, and settles once
+  /// that request was answered (or nothing was left to ask). Without a known
+  /// pane there is nothing to address.
+  Future<void> leaveCopyMode() {
+    if (_disposed) return Future.value();
+    final pane = _snapshot?.pane ?? _lastPane;
+    if (pane == null) return Future.value();
+    _dragOffset = 0;
+    final drain = _drain ??= Completer<void>();
+    seek(pane, 0);
+    return drain.future;
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _timer?.cancel();
+    _settle();
+    super.dispose();
+  }
+}
+
+class TmuxHistoryScrollbar extends StatefulWidget {
+  const TmuxHistoryScrollbar({
+    super.key,
+    required this.controller,
+    this.tracker,
+  });
+  final TerminalController controller;
+
+  /// Shared request state; one is created for this rail when omitted.
+  final TmuxHistoryTracker? tracker;
+  @override
+  State<TmuxHistoryScrollbar> createState() => _TmuxHistoryScrollbarState();
+}
+
+class _TmuxHistoryScrollbarState extends State<TmuxHistoryScrollbar> {
+  late TmuxHistoryTracker _tracker;
+  late bool _owned;
+  TerminalController get c => widget.controller;
+  void _changed() {
+    // No synchronous setState while a parent is building a terminal.
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _tracker = widget.tracker ?? TmuxHistoryTracker(c);
+    _owned = widget.tracker == null;
+    _tracker.addListener(_changed);
+    c.addListener(_tracker.sync);
+    _tracker.sync();
+  }
+
+  @override
+  void didUpdateWidget(covariant TmuxHistoryScrollbar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != c || oldWidget.tracker != widget.tracker) {
+      oldWidget.controller.removeListener(_tracker.sync);
+      _tracker.removeListener(_changed);
+      if (_owned) _tracker.dispose();
+      _tracker = widget.tracker ?? TmuxHistoryTracker(c);
+      _owned = widget.tracker == null;
+      _tracker.addListener(_changed);
+      c.addListener(_tracker.sync);
+      _tracker.sync();
     }
   }
 
   @override
   void dispose() {
-    c.removeListener(_sync);
-    _timer?.cancel();
+    c.removeListener(_tracker.sync);
+    _tracker.removeListener(_changed);
+    if (_owned) _tracker.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, size) {
-      final s = _snapshot;
+      final s = _tracker.snapshot;
       final enabled =
-          _eligible && s != null && s.available && !s.readonly && s.history > 0;
+          _tracker.eligible &&
+          s != null &&
+          s.available &&
+          !s.readonly &&
+          s.history > 0;
       final height = s == null
           ? size.maxHeight
           : math
@@ -222,14 +334,13 @@ class _TmuxHistoryScrollbarState extends State<TmuxHistoryScrollbar> {
             ((1 - ((y - height / 2) / travel).clamp(0.0, 1.0)) * s.history)
                 .round()
                 .clamp(0, s.history);
-        _pending = (s.pane, offset);
-        unawaited(_request());
+        _tracker.seek(s.pane, offset);
       }
 
       return Tooltip(
         message:
-            _error ??
-            _degradedNotice ??
+            _tracker.error ??
+            _tracker.degradedNotice ??
             (s == null ? '读取tmux历史' : 'tmux历史 ${s.history} 行 · 位置 ${s.offset}'),
         child: MouseRegion(
           cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
