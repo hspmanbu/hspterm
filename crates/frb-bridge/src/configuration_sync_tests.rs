@@ -10,6 +10,10 @@ fn fixture() -> (Arc<Owner>, Arc<Operation>) {
         attempting_put: AtomicBool::new(false),
         remote_published: AtomicBool::new(false),
         authorization_unknown: AtomicBool::new(false),
+        stage: Mutex::new("fixture"),
+        error: Mutex::new(None),
+        progress: Mutex::new(Progress::default()),
+        notes: Mutex::new(None),
         _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
     });
     let owner = Arc::new(Owner {
@@ -21,6 +25,7 @@ fn fixture() -> (Arc<Owner>, Arc<Operation>) {
             operation: Some(op.id.clone()),
             phase: "reading",
             error: None,
+            detail: None,
             review: None,
             snapshots: vec![],
             commits: 0,
@@ -134,4 +139,94 @@ async fn vault_replacement_keeps_original_worker_discoverable_until_close_drains
     closing.await.unwrap().unwrap();
     assert!(owner(&id).is_err());
     assert!(retiring().lock().is_empty());
+}
+
+/// The failure detail is one bounded line of fixed words and counts: the
+/// step, the check, the error's own variant, the transport outcome and the
+/// diverged units by category (opaque host/group ids only as digests).
+#[test]
+fn failure_detail_line_names_step_cause_error_transport_and_units() {
+    let mut detail = Detail {
+        stage: Some("confirm.publish"),
+        reason: Some("transport"),
+        error: Some("TransportError::WriteUnknown"),
+        inner: Some("BackupError::Selection"),
+        ..Detail::default()
+    };
+    detail.diverged = vec![cloud::diag::DivergedUnit {
+        kind: "host",
+        unit: "h:1a2b3c4d".into(),
+        state: cloud::diag::UnitState::LocalOnly,
+    }];
+    detail.diverged_total = 2;
+    detail.diverged_by_kind = vec![("group", 1), ("host", 1)];
+    detail.ledger = Some(true);
+    detail.ledger_items = Some(12);
+    detail.journal_pending = Some(0);
+    detail.first_contact = Some(false);
+    detail.derivation = Some("v2");
+    detail.folds = Some(0);
+    detail.reads = Some(1);
+    detail.restamped = Some(2);
+    detail.http = Some(webdav::RequestDiag {
+        method: "PUT",
+        status: Some(302),
+        etag: webdav::EtagState::NotApplicable,
+        failure: Some("status"),
+    });
+    let line = detail.line();
+    for expected in [
+        "stage=confirm.publish",
+        "reason=transport",
+        "error=TransportError::WriteUnknown",
+        "inner=BackupError::Selection",
+        "diverged=2[group:1,host:1]",
+        "units=host:h:1a2b3c4d:local_only",
+        "ledger=present:12",
+        "journal_pending=0",
+        "first_contact=no",
+        "derivation=v2",
+        "folds=0",
+        "reads=1",
+        "restamped=2",
+        "http=PUT:status=302,etag=n/a,failure=status",
+    ] {
+        assert!(line.contains(expected), "{line} lacks {expected}");
+    }
+    // The status JSON carries the same detail under `detail`.
+    let json = serde_json::to_value(&detail).unwrap();
+    assert_eq!(json["http"]["method"], "PUT");
+    assert_eq!(json["diverged"][0]["state"], "local_only");
+    // Without a ledger the unit count is reported on its own, and nothing
+    // is printed for what a step did not know.
+    let bare = Detail {
+        ledger: Some(false),
+        ..Detail::default()
+    };
+    assert_eq!(bare.line(), "ledger=none");
+    assert_eq!(Detail::default().line(), "");
+    // A truncated list still carries the exact count.
+    let truncated = Detail {
+        diverged_total: 13,
+        diverged_by_kind: vec![("host", 13)],
+        ..Detail::default()
+    };
+    assert_eq!(truncated.line(), "diverged=13[host:13]");
+}
+/// The error name of a failure is a variant or this crate's own static
+/// message, never a foreign error's text.
+#[test]
+fn variant_names_come_from_the_error_enum_or_our_static_messages() {
+    let error = anyhow::Error::new(cloud::SyncError::Changed);
+    assert_eq!(variant_name(&error), Some("SyncError::Changed"));
+    let error = anyhow::Error::new(webdav::TransportError::WriteUnknown);
+    assert_eq!(variant_name(&error), Some("TransportError::WriteUnknown"));
+    let error = anyhow::Error::new(FirstReadMismatch);
+    assert_eq!(variant_name(&error), Some("FirstReadMismatch"));
+    let error = anyhow::anyhow!("原同步操作已取消");
+    assert_eq!(variant_name(&error), Some("原同步操作已取消"));
+    let error = anyhow::Error::new(std::io::Error::other("/private/path"));
+    assert_eq!(variant_name(&error), Some("io::Error"));
+    let wrapped = error.context("wrapper");
+    assert_eq!(variant_name(&wrapped), Some("io::Error"));
 }

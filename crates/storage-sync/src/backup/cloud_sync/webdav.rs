@@ -7,7 +7,11 @@ use super::{
     Acknowledged, EntityTag, MAX_ENCRYPTED_BYTES, PendingUpload, PublicationCondition, RemoteRead,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, header};
-use std::{sync::OnceLock, time::Duration};
+use serde::Serialize;
+use std::{
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -45,12 +49,41 @@ pub struct Authentication {
     pub username: String,
     pub password: Zeroizing<String>,
 }
+/// How the ETag of the last response could be used (or why it could not).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EtagState {
+    /// The exchange step carries no validator (MKCOL, a failed send, a 412).
+    #[default]
+    NotApplicable,
+    Strong,
+    Missing,
+    Weak,
+    Malformed,
+    Multiple,
+}
+
+/// Non-sensitive outcome of the LAST request this client sent: the method, the
+/// HTTP status, the ETag state and a fixed failure class. It never carries a
+/// URL, a header value, a body, an address or a credential. It exists so a
+/// failed exchange names the exact transport result (for example a `302` on a
+/// publication, or a `204` without an ETag) in the run log and status detail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct RequestDiag {
+    pub method: &'static str,
+    pub status: Option<u16>,
+    pub etag: EtagState,
+    pub failure: Option<&'static str>,
+}
+
 /// One object URL, not a base directory. Creating parent directories is an
 /// explicit server-side setup task, never an implicit sync write elsewhere.
 pub struct WebDav {
     client: Client,
     endpoint: Url,
     authentication: Option<Authentication>,
+    /// Outcome of the most recent request on this client (diagnostic only).
+    last: Mutex<Option<RequestDiag>>,
 }
 pub enum PutResponse {
     Confirmed(Acknowledged),
@@ -239,7 +272,28 @@ impl WebDav {
             client,
             endpoint,
             authentication,
+            last: Mutex::new(None),
         })
+    }
+    /// The outcome of the last request this client sent, if any was sent.
+    pub fn diagnostic(&self) -> Option<RequestDiag> {
+        self.last.lock().ok().and_then(|last| *last)
+    }
+    fn note(
+        &self,
+        method: &'static str,
+        status: Option<u16>,
+        etag: EtagState,
+        failure: Option<&'static str>,
+    ) {
+        if let Ok(mut last) = self.last.lock() {
+            *last = Some(RequestDiag {
+                method,
+                status,
+                etag,
+                failure,
+            });
+        }
     }
     fn authenticate(&self, request: RequestBuilder) -> RequestBuilder {
         let request = request
@@ -278,12 +332,26 @@ impl WebDav {
         collection.set_path(parent);
         let method =
             reqwest::Method::from_bytes(b"MKCOL").map_err(|_| TransportError::Configuration)?;
-        let response = self
+        let sent = self
             .authenticate(self.client.request(method, collection))
             .send()
-            .await
-            .map_err(|_| TransportError::Network)?;
-        match response.status() {
+            .await;
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) => {
+                let failure = failure_class(&error);
+                self.note("MKCOL", None, EtagState::NotApplicable, Some(failure));
+                return Err(TransportError::Network);
+            }
+        };
+        let status = response.status();
+        self.note(
+            "MKCOL",
+            Some(status.as_u16()),
+            EtagState::NotApplicable,
+            None,
+        );
+        match status {
             StatusCode::CREATED => Ok(CollectionReady::Created),
             StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::METHOD_NOT_ALLOWED => {
                 Ok(CollectionReady::Exists)
@@ -296,12 +364,21 @@ impl WebDav {
         }
     }
     async fn read_inner(&self) -> Result<RemoteRead> {
-        let mut response = self
+        let sent = self
             .authenticate(self.client.get(self.endpoint.clone()))
             .send()
-            .await
-            .map_err(|_| TransportError::Network)?;
-        match response.status() {
+            .await;
+        let mut response = match sent {
+            Ok(response) => response,
+            Err(error) => {
+                let failure = failure_class(&error);
+                self.note("GET", None, EtagState::NotApplicable, Some(failure));
+                return Err(TransportError::Network);
+            }
+        };
+        let status = response.status();
+        self.note("GET", Some(status.as_u16()), EtagState::NotApplicable, None);
+        match status {
             StatusCode::NOT_FOUND => return Ok(RemoteRead::Missing),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(TransportError::Denied),
             StatusCode::OK => {}
@@ -313,29 +390,66 @@ impl WebDav {
                 .get(header::CONTENT_ENCODING)
                 .is_some_and(|v| v.as_bytes() != b"identity")
         {
+            self.note(
+                "GET",
+                Some(status.as_u16()),
+                EtagState::NotApplicable,
+                Some("headers"),
+            );
             return Err(TransportError::Response);
         }
-        let etag = response_tag(&response)?;
+        let etag = match classify_etag(&response) {
+            Ok(tag) => tag,
+            Err(state) => {
+                self.note("GET", Some(status.as_u16()), state, Some("etag"));
+                return Err(TransportError::Response);
+            }
+        };
+        self.note("GET", Some(status.as_u16()), EtagState::Strong, None);
         if response
             .content_length()
             .is_some_and(|n| n > MAX_ENCRYPTED_BYTES as u64)
         {
+            self.note(
+                "GET",
+                Some(status.as_u16()),
+                EtagState::Strong,
+                Some("capacity"),
+            );
             return Err(TransportError::Capacity);
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| TransportError::Network)?
-        {
-            if bytes
-                .len()
-                .checked_add(chunk.len())
-                .is_none_or(|n| n > MAX_ENCRYPTED_BYTES)
-            {
-                return Err(TransportError::Capacity);
+        loop {
+            let chunk = response.chunk().await;
+            match chunk {
+                Err(error) => {
+                    let failure = failure_class(&error);
+                    self.note(
+                        "GET",
+                        Some(status.as_u16()),
+                        EtagState::Strong,
+                        Some(failure),
+                    );
+                    return Err(TransportError::Network);
+                }
+                Ok(None) => break,
+                Ok(Some(chunk)) => {
+                    if bytes
+                        .len()
+                        .checked_add(chunk.len())
+                        .is_none_or(|n| n > MAX_ENCRYPTED_BYTES)
+                    {
+                        self.note(
+                            "GET",
+                            Some(status.as_u16()),
+                            EtagState::Strong,
+                            Some("capacity"),
+                        );
+                        return Err(TransportError::Capacity);
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
             }
-            bytes.extend_from_slice(&chunk);
         }
         Ok(RemoteRead::Present {
             etag,
@@ -366,32 +480,126 @@ impl WebDav {
         };
         // Only ciphertext enters the HTTP library. Its internal request buffer
         // cannot contain decrypted host credentials or command history.
-        let response = request
-            .body(upload.ciphertext().to_vec())
-            .send()
-            .await
-            .map_err(|_| TransportError::WriteUnknown)?;
-        match response.status() {
+        let sent = request.body(upload.ciphertext().to_vec()).send().await;
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) => {
+                // The request may have reached storage before the failure:
+                // the outcome stays unknown, the class tells a timeout apart
+                // from a refused/reset connection.
+                let failure = failure_class(&error);
+                self.note(
+                    "PUT",
+                    error.status().map(|s| s.as_u16()),
+                    EtagState::NotApplicable,
+                    Some(failure),
+                );
+                return Err(TransportError::WriteUnknown);
+            }
+        };
+        let status = response.status();
+        self.note("PUT", Some(status.as_u16()), EtagState::NotApplicable, None);
+        match status {
             StatusCode::PRECONDITION_FAILED => Ok(PutResponse::PreconditionFailed),
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
-                let tag = response_tag(&response).map_err(|_| TransportError::WriteUnknown)?;
-                Ok(PutResponse::Confirmed(upload.acknowledge(tag)))
+                match classify_etag(&response) {
+                    Ok(tag) => {
+                        self.note("PUT", Some(status.as_u16()), EtagState::Strong, None);
+                        Ok(PutResponse::Confirmed(upload.acknowledge(tag)))
+                    }
+                    Err(state) => {
+                        // Stored, but without a usable validator: never a
+                        // confirmed publication.
+                        self.note("PUT", Some(status.as_u16()), state, Some("etag"));
+                        Err(TransportError::WriteUnknown)
+                    }
+                }
             }
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(TransportError::Denied),
             // Server errors/redirects can arrive after a write reached storage.
             // Preserve the local baseline, and re-read on a future explicit run.
-            _ => Err(TransportError::WriteUnknown),
+            _ => {
+                self.note(
+                    "PUT",
+                    Some(status.as_u16()),
+                    EtagState::NotApplicable,
+                    Some("status"),
+                );
+                Err(TransportError::WriteUnknown)
+            }
         }
     }
 }
-pub(super) fn response_tag(response: &Response) -> Result<EntityTag> {
+/// The response's one strong ETag, or why it cannot be used.
+fn classify_etag(response: &Response) -> std::result::Result<EntityTag, EtagState> {
     let mut tags = response.headers().get_all(header::ETAG).iter();
-    let value = tags.next().ok_or(TransportError::Response)?;
+    let Some(value) = tags.next() else {
+        return Err(EtagState::Missing);
+    };
     if tags.next().is_some() {
-        return Err(TransportError::Response);
+        return Err(EtagState::Multiple);
     }
-    EntityTag::parse(value.to_str().map_err(|_| TransportError::Response)?)
-        .map_err(|_| TransportError::Response)
+    let Ok(text) = value.to_str() else {
+        return Err(EtagState::Malformed);
+    };
+    match EntityTag::parse(text) {
+        Ok(tag) => Ok(tag),
+        Err(_) if text.trim_start().starts_with("W/") => Err(EtagState::Weak),
+        Err(_) => Err(EtagState::Malformed),
+    }
+}
+pub(super) fn response_tag(response: &Response) -> Result<EntityTag> {
+    classify_etag(response).map_err(|_| TransportError::Response)
+}
+/// Fixed class of a failed HTTP request. Only enum-like words: the transport
+/// error text can hold a URL, an address or a peer name.
+fn failure_class(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        return "timeout";
+    }
+    if error.is_dns() {
+        return "dns";
+    }
+    if error.is_connect() {
+        return "connect";
+    }
+    if error.is_redirect() {
+        return "redirect";
+    }
+    if error.is_builder() {
+        return "builder";
+    }
+    // Underneath a failed send sits the socket I/O error: its KIND is the most
+    // specific class a log may carry (its message can hold an address).
+    let mut source = std::error::Error::source(error);
+    while let Some(inner) = source {
+        if let Some(io) = inner.downcast_ref::<std::io::Error>() {
+            return match io.kind() {
+                std::io::ErrorKind::ConnectionReset => "io.connection_reset",
+                std::io::ErrorKind::ConnectionAborted => "io.connection_aborted",
+                std::io::ErrorKind::ConnectionRefused => "io.connection_refused",
+                std::io::ErrorKind::UnexpectedEof => "io.unexpected_eof",
+                std::io::ErrorKind::BrokenPipe => "io.broken_pipe",
+                std::io::ErrorKind::PermissionDenied => "io.permission_denied",
+                std::io::ErrorKind::NotFound => "io.not_found",
+                std::io::ErrorKind::TimedOut => "timeout",
+                _ => "io.other",
+            };
+        }
+        if inner.is::<rustls::Error>() {
+            return "tls";
+        }
+        source = inner.source();
+    }
+    if error.is_body() {
+        "body"
+    } else if error.is_decode() {
+        "decode"
+    } else if error.is_request() {
+        "request"
+    } else {
+        "other"
+    }
 }
 
 #[cfg(test)]

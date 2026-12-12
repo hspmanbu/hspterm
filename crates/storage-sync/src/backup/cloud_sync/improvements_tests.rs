@@ -1085,3 +1085,238 @@ fn materialized_representation_drift_is_published_instead_of_failing_forever() {
 fn decrypt(ciphertext: &[u8]) -> Document {
     Document::decrypt(ciphertext, PW, COLLECTION, NOW + 5).unwrap()
 }
+
+fn edit_note(v: &mut Vault, host: &str, note: &str) {
+    let mut record = Repository::new(v).host(host).unwrap().unwrap();
+    record.note = note.into();
+    Repository::new(v).save(record, None).unwrap();
+}
+fn host_note(v: &mut Vault, host: &str) -> String {
+    Repository::new(v).host(host).unwrap().unwrap().note
+}
+/// The journal loses its pending stamps WITHOUT any journal write, the way an
+/// older apply retired them without reporting the materialized difference.
+fn lose_pending_stamps(v: &mut Vault) {
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&v.get(journal::RECORD).unwrap().unwrap()).unwrap();
+    journal["pending"] = serde_json::json!({});
+    v.put(journal::RECORD, &serde_json::to_vec(&journal).unwrap())
+        .unwrap();
+}
+
+/// A device whose configuration diverged from its acknowledged ledger with NO
+/// pending journal stamp could never synchronize again: every capture read
+/// the divergence as an unjournaled edit and failed with `Changed`
+/// ("source_changed"), and the repair itself needs an exchange. The apply-time
+/// drift check only prevents NEW such states; a device left in one by an
+/// older version (same-endpoint folds, records re-serialized on restore) or
+/// by a configuration restored under a newer ledger stayed broken forever.
+/// The divergence is now recorded as the pending local mutation it is, the
+/// device publishes it under the ordinary three-way merge, and nothing that
+/// the device holds is dropped.
+#[test]
+fn unstamped_divergence_is_restamped_and_published_instead_of_failing_forever() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = vault(dir.path(), "stuck-publisher.vault");
+    let shared = own_host(&mut a, "shared", "10.0.0.61", "synthetic-shared");
+    remember(&mut a, &shared.id, &["ls -la"]);
+    journal::enable(&mut a).unwrap();
+    let mut cloud = None;
+    exchange_round(&mut a, &mut cloud, NOW, Divergence::PreferLocal);
+
+    let mut b = vault(dir.path(), "stuck-device.vault");
+    journal::enable(&mut b).unwrap();
+    exchange_round(&mut b, &mut cloud, NOW + 10_000, Divergence::PreferLocal);
+    edit_note(&mut b, &shared.id, "first edit");
+    edit_note(&mut b, &shared.id, "second edit");
+    lose_pending_stamps(&mut b);
+
+    // The capture itself still fails closed and names every diverged unit.
+    diag::reset();
+    let baseline = Baseline::load(&b, COLLECTION, NOW + 20_000).unwrap();
+    assert!(matches!(
+        baseline.capture_local(&b, NOW + 20_001),
+        Err(SyncError::Changed)
+    ));
+    let notes = diag::take();
+    assert_eq!(notes.reason, Some("capture.unstamped"));
+    assert_eq!(notes.diverged_total, 1);
+    assert_eq!(notes.diverged_by_kind, [("host", 1)]);
+    assert_eq!(notes.diverged[0].kind, "host");
+    assert_eq!(notes.diverged[0].state, diag::UnitState::Different);
+    assert!(
+        !notes.diverged[0].unit.contains(&shared.id),
+        "opaque ids are digested"
+    );
+    assert_eq!(notes.journal_pending, Some(0));
+    assert_eq!(notes.ledger_items, Some(4));
+    diag::reset();
+
+    // The repair records the divergence as a pending local mutation ...
+    // (Stamps follow the wall clock, exactly as in the running application:
+    // a local edit made afterwards is journaled against the real time.)
+    let restamped = baseline
+        .restamp_unjournaled(&mut b, journal::now_millis().unwrap())
+        .unwrap();
+    assert_eq!(restamped, vec![shared.id.clone()]);
+    assert_eq!(pending_units(&b), vec![shared.id.clone()]);
+    // ... the capture passes ...
+    baseline.capture_local(&b, NOW + 20_003).unwrap();
+    // ... and the device publishes its form. Nothing is lost on either side.
+    assert!(exchange_round(
+        &mut b,
+        &mut cloud,
+        NOW + 20_004,
+        Divergence::PreferLocal
+    ));
+    assert_eq!(host_note(&mut b, &shared.id), "second edit");
+    assert!(pending_units(&b).is_empty());
+    assert!(!exchange_round(
+        &mut b,
+        &mut cloud,
+        NOW + 30_000,
+        Divergence::PreferLocal
+    ));
+    exchange_round(&mut a, &mut cloud, NOW + 40_000, Divergence::PreferLocal);
+    assert_eq!(host_note(&mut a, &shared.id), "second edit");
+    assert!(acknowledged_history(&a).contains("ls -la"));
+    assert!(acknowledged_history(&b).contains("ls -la"));
+
+    // A unit the cloud changed as well still needs the explicit direction:
+    // the repair never silently overwrites a remote change.
+    edit_note(&mut b, &shared.id, "third edit");
+    edit_note(&mut a, &shared.id, "edited on A");
+    exchange_round(&mut a, &mut cloud, NOW + 50_000, Divergence::PreferLocal);
+    lose_pending_stamps(&mut b);
+    let baseline = Baseline::load(&b, COLLECTION, NOW + 60_000).unwrap();
+    assert_eq!(
+        baseline
+            .restamp_unjournaled(&mut b, journal::now_millis().unwrap())
+            .unwrap(),
+        vec![shared.id.clone()]
+    );
+    let proposal = baseline.capture_local(&b, NOW + 60_001).unwrap();
+    let (_, summary) = proposal
+        .document()
+        .merge(
+            baseline.document(),
+            &decrypt(&cloud.clone().unwrap().1),
+            NOW + 60_002,
+        )
+        .unwrap();
+    assert_eq!(summary.diverged, vec![shared.id.clone()]);
+
+    // The direction is honored, and a converged device has nothing to repair.
+    exchange_round(&mut b, &mut cloud, NOW + 70_000, Divergence::PreferRemote);
+    assert_eq!(host_note(&mut b, &shared.id), "edited on A");
+    let baseline = Baseline::load(&b, COLLECTION, NOW + 80_000).unwrap();
+    assert!(
+        baseline
+            .restamp_unjournaled(&mut b, NOW + 80_000)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(pending_units(&b).is_empty());
+}
+
+/// The ledger acknowledges a history unit, this device holds no history
+/// record. The application never deletes that record (a clear keeps it with a
+/// new epoch), so it was lost or never materialized by an apply. The capture
+/// used to fail with `Changed` on every attempt; now the acknowledged unit is
+/// kept as it is and the exchange simply restores the history.
+#[test]
+fn history_record_missing_locally_is_restored_instead_of_a_permanent_source_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = vault(dir.path(), "history-lost-publisher.vault");
+    let shared = own_host(&mut a, "shared", "10.0.0.62", "synthetic-shared");
+    remember(&mut a, &shared.id, &["ls -la", "df -h"]);
+    journal::enable(&mut a).unwrap();
+    let mut cloud = None;
+    exchange_round(&mut a, &mut cloud, NOW, Divergence::PreferLocal);
+    let mut b = vault(dir.path(), "history-lost-device.vault");
+    journal::enable(&mut b).unwrap();
+    exchange_round(&mut b, &mut cloud, NOW + 10_000, Divergence::PreferLocal);
+    assert!(acknowledged_history(&b).contains("ls -la"));
+    // The record disappears without any journal entry (an external writer).
+    b.db.execute("DELETE FROM records WHERE id=?1", [HISTORY])
+        .unwrap();
+    let baseline = Baseline::load(&b, COLLECTION, NOW + 20_000).unwrap();
+    let proposal = baseline.capture_local(&b, NOW + 20_001).unwrap();
+    let mut exchange = Exchange::new(&proposal, baseline.document());
+    let (etag, ciphertext) = cloud.clone().unwrap();
+    let acknowledged = match exchange
+        .accept_read(
+            RemoteRead::Present { etag, ciphertext },
+            PW,
+            NOW + 20_002,
+            false,
+        )
+        .unwrap()
+    {
+        ExchangeStep::AlreadyCurrent(acknowledged) => acknowledged,
+        ExchangeStep::Upload(_) => panic!("nothing changed on the cloud"),
+        ExchangeStep::References(_) => unreachable!(),
+    };
+    baseline
+        .prepare_acknowledged(&b, &proposal, &acknowledged, NOW + 20_003)
+        .unwrap()
+        .commit(&mut b)
+        .unwrap();
+    let raw = HistoryRepository::new(&mut b).export_payload().unwrap();
+    let raw = std::str::from_utf8(&raw).unwrap();
+    assert!(raw.contains("ls -la") && raw.contains("df -h"));
+    assert!(pending_units(&b).is_empty());
+    assert!(!exchange_round(
+        &mut b,
+        &mut cloud,
+        NOW + 30_000,
+        Divergence::PreferLocal
+    ));
+}
+
+/// A group was deleted while an UNSAVED draft still referenced it
+/// (`delete_group` moves formal hosts to the default group but leaves drafts
+/// alone). Every later apply on this device failed while materializing the
+/// candidate — after the cloud write was already confirmed — with a
+/// misleading reference-conflict status. The draft is device-only data: the
+/// apply must leave it exactly as it is.
+#[test]
+fn orphaned_draft_group_no_longer_blocks_every_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = vault(dir.path(), "orphan-publisher.vault");
+    let shared = own_host(&mut a, "shared", "10.0.0.63", "synthetic-shared");
+    journal::enable(&mut a).unwrap();
+    let mut cloud = None;
+    exchange_round(&mut a, &mut cloud, NOW, Divergence::PreferLocal);
+    let mut b = vault(dir.path(), "orphan-device.vault");
+    let group = Repository::new(&mut b).create_group("Lab".into()).unwrap();
+    let mut draft = HostRecord::new(
+        "unsaved".into(),
+        "10.0.0.64".into(),
+        "fixture".into(),
+        crate::AuthMethod::Password,
+    );
+    draft.group_id = group.id.clone();
+    let draft_id = draft.id.clone();
+    Repository::new(&mut b)
+        .save_draft(&crate::HostDraft {
+            host: draft,
+            credential: None,
+            proxy_credential: None,
+        })
+        .unwrap();
+    Repository::new(&mut b).delete_group(&group.id).unwrap();
+    journal::enable(&mut b).unwrap();
+    // Used to fail in the apply with `References` on every attempt.
+    exchange_round(&mut b, &mut cloud, NOW + 10_000, Divergence::PreferLocal);
+    assert!(Repository::new(&mut b).host(&shared.id).unwrap().is_some());
+    let draft: crate::HostDraft =
+        serde_json::from_slice(&b.get(&format!("draft-{draft_id}")).unwrap().unwrap()).unwrap();
+    assert_eq!(draft.host.group_id, group.id, "the draft is untouched");
+    assert!(!exchange_round(
+        &mut b,
+        &mut cloud,
+        NOW + 20_000,
+        Divergence::PreferLocal
+    ));
+}

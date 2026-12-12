@@ -10,6 +10,7 @@ use crate::{
     repository::{Catalog, HostRecord, valid_id},
 };
 use rand::{RngCore, rngs::OsRng};
+pub(crate) use restore::record_class;
 pub use restore::{DiffItem, PreparedRestore, Preview, prepare_restore, preview};
 #[cfg(unix)]
 use std::fs::File;

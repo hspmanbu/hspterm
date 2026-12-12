@@ -95,11 +95,24 @@ pub(crate) fn decision(operation: &'static str, reason: &'static str, id: u32, g
 }
 /// Typed configuration-sync failure category: bounded enum names only, never
 /// foreign error text, credentials or endpoints.
-pub(crate) fn sync_failure(code: &'static str, kind: &'static str) {
+/// `detail` is the structured reason of the failure (step, check, error
+/// variant, transport outcome, unit counts): fixed words and numbers built by
+/// the sync driver, never a foreign error text or an endpoint.
+pub(crate) fn sync_failure(code: &'static str, kind: &'static str, detail: &str) {
     log().lock().push(
         "ERROR",
         "configuration_sync",
-        &format!("status={code} kind={kind}"),
+        &format!("status={code} kind={kind} {detail}"),
+    );
+}
+/// The device recovered configuration that had diverged from its
+/// acknowledged ledger without a journal stamp (see
+/// `Baseline::restamp_unjournaled`): counts and fixed words only.
+pub(crate) fn sync_recovery(units: usize, kinds: &str, refs: &str) {
+    log().lock().push(
+        "WARN",
+        "configuration_sync",
+        &format!("recovered_unstamped units={units} kinds={kinds} units_ref={refs}"),
     );
 }
 pub(crate) fn failure(

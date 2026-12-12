@@ -92,6 +92,31 @@ impl Journal {
     pub(super) fn stamp(&self, id: &str) -> Result<Stamp> {
         self.pending.get(id).cloned().ok_or(SyncError::Changed)
     }
+    pub(super) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+    pub(super) fn is_pending(&self, id: &str) -> bool {
+        self.pending.contains_key(id)
+    }
+    /// Give units that diverged without any journal entry a fresh pending
+    /// stamp each, in the given (id) order. The journal clock advances per
+    /// unit, so the stamps are totally ordered and newer than every stamp the
+    /// journal has seen.
+    pub(super) fn restamp(
+        &mut self,
+        ids: impl IntoIterator<Item = String>,
+        now: u64,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        for id in ids {
+            if !projection::allowed_id(&id) {
+                return Err(SyncError::Invalid);
+            }
+            let stamp = Stamp::next(self.clock.as_ref(), &self.actor, now)?;
+            self.clock = Some(stamp.clone());
+            self.pending.insert(id, stamp);
+        }
+        self.encode()
+    }
     /// Retires every published mutation. `drifted` names acknowledged units whose
     /// materialized local form differs from the acknowledged bytes: they stay pending
     /// with a fresh stamp, so the next capture treats them as what they are — a local

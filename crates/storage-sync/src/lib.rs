@@ -5,6 +5,7 @@ pub mod sftp_view_settings;
 pub use backup::cloud_sync;
 pub mod bookmarks;
 mod checked_records;
+pub(crate) use checked_records::CheckedMismatch;
 pub mod command_history;
 pub mod display_settings;
 pub mod edit_blobs;

@@ -24,6 +24,36 @@ impl Vault {
     ) -> Result<bool, StorageError> {
         self.apply_checked_inner(expected, changes, Some(version))
     }
+    /// Which precondition of a failed [`Self::apply_checked_data_version`]
+    /// did not hold. Diagnostic only: a record is reported by its fixed
+    /// category, never by its id or content.
+    pub(crate) fn checked_mismatch(
+        &self,
+        expected: &[(&str, Option<&[u8]>)],
+        version: i64,
+    ) -> Result<CheckedMismatch, StorageError> {
+        let tx = self.db.unchecked_transaction()?;
+        let actual: i64 = tx.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        if actual != version {
+            return Ok(CheckedMismatch::DataVersion);
+        }
+        for (id, wanted) in expected {
+            let row: Option<(Vec<u8>, Vec<u8>)> = tx
+                .query_row(
+                    "SELECT nonce, ciphertext FROM records WHERE id=?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let found = row
+                .map(|row| decrypt_record(&self.key, id, row))
+                .transpose()?;
+            if found.as_deref().map(Vec::as_slice) != *wanted {
+                return Ok(CheckedMismatch::Record(super::backup::record_class(id)));
+            }
+        }
+        Ok(CheckedMismatch::Record("unknown"))
+    }
     fn apply_checked_inner(
         &mut self,
         expected: &[(&str, Option<&[u8]>)],
@@ -76,6 +106,14 @@ impl Vault {
         }
         Ok(true)
     }
+}
+
+/// Outcome of [`Vault::checked_mismatch`]: the database moved under the plan
+/// (another connection committed), or one record category changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckedMismatch {
+    DataVersion,
+    Record(&'static str),
 }
 
 #[cfg(test)]

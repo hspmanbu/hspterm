@@ -1,4 +1,5 @@
 use super::*;
+use crate::CheckedMismatch;
 use crate::repository::{HostDraft, HostGroup};
 use serde::Serialize;
 
@@ -311,9 +312,17 @@ impl PreparedRestore {
     /// Caller serializes with active Agent consent and final source checks.
     /// No network awaits are allowed while holding the Vault operation gate.
     pub fn commit(self, vault: &mut Vault) -> Result<()> {
-        if vault.instance_id() != self.scope
-            || Snapshot::capture(vault)?.revision(vault) != self.revision
-        {
+        let reason = if vault.instance_id() != self.scope {
+            Some("commit.scope")
+        } else if Snapshot::capture(vault)?.revision(vault) != self.revision {
+            // Another writer committed between the plan's capture and this
+            // transaction: the candidate would silently drop its rows.
+            Some("commit.source_revision")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            cloud_sync::diag::set(|notes| notes.reason = Some(reason));
             return Err(BackupError::Changed);
         }
         let expected: Vec<_> = self
@@ -333,12 +342,62 @@ impl PreparedRestore {
                 .map(|id| RecordChange::Delete(id)),
         );
         if !vault.apply_checked_data_version(&expected, &changes, self.data_version)? {
+            // Which precondition failed: the database moved under the plan, or
+            // one record no longer has the bytes the plan captured.
+            let mismatch = vault.checked_mismatch(&expected, self.data_version)?;
+            cloud_sync::diag::set(|notes| {
+                notes.reason = Some(match mismatch {
+                    CheckedMismatch::DataVersion => "commit.cas_data_version",
+                    CheckedMismatch::Record(_) => "commit.cas_record",
+                });
+                notes.inner = Some(match mismatch {
+                    CheckedMismatch::DataVersion => "data_version",
+                    CheckedMismatch::Record(class) => class,
+                });
+            });
             return Err(BackupError::Changed);
         }
         // Same database/key, new proposal scope: all old settings/history/key
         // previews become stale even when a restored value equals older bytes.
         vault.instance_id = self.next_scope;
         Ok(())
+    }
+}
+/// Fixed category of a record id, for the failure detail only.
+pub(crate) fn record_class(id: &str) -> &'static str {
+    if id == CATALOG {
+        "catalog"
+    } else if valid_id(id, "host") {
+        "host"
+    } else if valid_id(id, "credential") {
+        "credential"
+    } else if id == cloud_sync::LEDGER {
+        "ledger"
+    } else if id == cloud_sync::journal::RECORD {
+        "journal"
+    } else if id == cloud_sync::reconciliation::IDENTITIES {
+        "identities"
+    } else if id == cloud_sync::journal::DIRECTION {
+        "direction"
+    } else if id == cloud_sync::settings::CONFIG || id == cloud_sync::settings::SECRET {
+        "target"
+    } else if GLOBALS.contains(&id) {
+        "global"
+    } else if id == TYPOGRAPHY || font_key(id) {
+        "typography"
+    } else if trust_key(id) {
+        "trust"
+    } else if [
+        "host-proxy-credential-",
+        "host-forwarding-v1-",
+        "host-terminal-decorations-v1-",
+    ]
+    .iter()
+    .any(|prefix| id.starts_with(prefix))
+    {
+        "host_subrecord"
+    } else {
+        "other"
     }
 }
 pub fn prepare_restore(
@@ -348,11 +407,18 @@ pub fn prepare_restore(
     revision: &str,
     use_incoming: &[String],
 ) -> Result<PreparedRestore> {
-    if vault.instance_id() != scope {
+    let reason = if vault.instance_id() != scope {
+        Some("restore.scope")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        cloud_sync::diag::set(|notes| notes.reason = Some(reason));
         return Err(BackupError::Changed);
     }
     let current = Snapshot::capture(vault)?;
     if current.revision(vault) != revision {
+        cloud_sync::diag::set(|notes| notes.reason = Some("restore.source_revision"));
         return Err(BackupError::Changed);
     }
     let local = units(&current)?;
@@ -399,6 +465,9 @@ pub fn prepare_restore(
                     let body = rows.remove(old).ok_or(BackupError::Invalid)?;
                     let fresh = format!("credential-{:032x}", rand::random::<u128>());
                     if read_record(vault, &fresh)?.is_some() {
+                        cloud_sync::diag::set(|notes| {
+                            notes.reason = Some("restore.credential_id_collision")
+                        });
                         return Err(BackupError::Changed);
                     }
                     rows.insert(fresh.clone(), body);
@@ -480,14 +549,17 @@ pub fn prepare_restore(
             .get_bounded(&format!("draft-{id}"), 2 * 1024 * 1024)?
             .ok_or(BackupError::Invalid)?;
         let draft: HostDraft = decode(&raw)?;
-        if !next.groups.iter().any(|g| g.id == draft.host.group_id) {
-            let group = original
-                .groups
-                .iter()
-                .find(|g| g.id == draft.host.group_id)
-                .ok_or(BackupError::Invalid)?;
+        if !next.groups.iter().any(|g| g.id == draft.host.group_id)
+            && let Some(group) = original.groups.iter().find(|g| g.id == draft.host.group_id)
+        {
             next.groups.push(group.clone());
         }
+        // A draft whose group was deleted on this device (delete_group moves
+        // formal hosts to the default group but leaves unsaved drafts alone)
+        // already references a group that no longer exists. Failing here used
+        // to block EVERY later apply on this device — after the cloud write
+        // was already confirmed — with a misleading reference-conflict
+        // status. The draft is device-only data: leave it exactly as it is.
     }
     next.drafts = original.drafts;
     check_catalog(&next)?;

@@ -2,6 +2,7 @@
 //! Only allowlisted, canonical configuration units enter an E2E document.
 //! No startup/background polling or credential-bearing Debug representations.
 pub mod archives;
+pub mod diag;
 pub mod drive_files;
 pub mod drive_oauth;
 pub mod drive_setup;
@@ -20,7 +21,7 @@ mod tests;
 pub mod webdav;
 
 use super::{BackupError, Bytes, PreparedRestore, Snapshot, json, restore, slice};
-use crate::Vault;
+use crate::{RecordChange, Vault};
 pub use exchange::{Acknowledged, Exchange, ExchangeStep, PendingUpload, RemoteRead};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
@@ -79,7 +80,38 @@ fn opaque(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+/// Variant name of a storage error, for the failure detail only. The payload
+/// of a lower-level database/IO error is never formatted.
+pub fn storage_variant(error: &crate::StorageError) -> &'static str {
+    match error {
+        crate::StorageError::Io(_) => "StorageError::Io",
+        crate::StorageError::Database(_) => "StorageError::Database",
+        crate::StorageError::Authentication => "StorageError::Authentication",
+        crate::StorageError::Format => "StorageError::Format",
+        crate::StorageError::InvalidId => "StorageError::InvalidId",
+        crate::StorageError::RecordTooLarge => "StorageError::RecordTooLarge",
+        crate::StorageError::Derivation => "StorageError::Derivation",
+    }
+}
+/// Variant name of a backup/restore error, for the failure detail only.
+/// `Selection` carries a host name, which must never reach a log.
+pub fn backup_variant(error: &BackupError) -> &'static str {
+    match error {
+        BackupError::Storage(e) => storage_variant(e),
+        BackupError::Io(_) => "BackupError::Io",
+        BackupError::Invalid => "BackupError::Invalid",
+        BackupError::Capacity => "BackupError::Capacity",
+        BackupError::Changed => "BackupError::Changed",
+        BackupError::Selection(_) => "BackupError::Selection",
+        BackupError::Published => "BackupError::Published",
+    }
+}
 fn backup_error(error: BackupError) -> SyncError {
+    // The variant name is the only thing a diagnostic may keep: it tells a
+    // reference conflict apart from a data, I/O or capacity failure, which all
+    // used to surface under one misleading "references" code.
+    let inner = backup_variant(&error);
+    diag::set(|notes| notes.inner = Some(inner));
     match error {
         BackupError::Storage(e) => SyncError::Storage(e),
         BackupError::Capacity => SyncError::Capacity,
@@ -268,7 +300,73 @@ pub enum Divergence {
     PreferLocal,
     PreferRemote,
 }
+/// How the acknowledged form of a unit relates to this device's local form.
+enum Relation {
+    /// Byte-for-byte the same unit (a completed catalog order counts as same).
+    Same,
+    /// Not the same unit. A pending journal stamp must explain it as a local
+    /// edit or deletion.
+    Diverged(diag::UnitState),
+}
+fn relation(
+    id: &str,
+    old: Option<&Item>,
+    value: Option<&Bundle>,
+    effective: Option<&projection::Projection>,
+) -> Relation {
+    if let Some(old) = old
+        && (old.value.as_ref() == value
+            || id == "catalog-order" && effective.and_then(|p| p.units.get(id)) == value)
+    {
+        return Relation::Same;
+    }
+    Relation::Diverged(match (old.is_some(), value.is_some()) {
+        (true, false) => diag::UnitState::LedgerOnly,
+        (false, true) => diag::UnitState::LocalOnly,
+        _ => diag::UnitState::Different,
+    })
+}
 impl Document {
+    /// Every unit whose local form diverged from this acknowledged document
+    /// and that the journal holds no stamp for, in id order.
+    fn unstamped(
+        &self,
+        vault: &Vault,
+        journal: &journal::Journal,
+    ) -> Result<Vec<(String, diag::UnitState)>> {
+        let local = projection::Projection::capture(vault)?;
+        let before = self.by_id();
+        let effective = if self.items.is_empty() {
+            None
+        } else {
+            Some(projection::Projection::from_snapshot(
+                &self.projection().snapshot()?,
+            )?)
+        };
+        let ids: std::collections::BTreeSet<_> = before
+            .keys()
+            .copied()
+            .chain(local.units.keys().map(String::as_str))
+            .collect();
+        let mut result = Vec::new();
+        for id in ids {
+            // Only what this device HOLDS is recorded as its own mutation. A
+            // live acknowledged unit it lacks is restored by the exchange
+            // (see `capture`), never re-stamped into a deletion.
+            if let Relation::Diverged(
+                state @ (diag::UnitState::LocalOnly | diag::UnitState::Different),
+            ) = relation(
+                id,
+                before.get(id).copied(),
+                local.units.get(id),
+                effective.as_ref(),
+            ) && !journal.is_pending(id)
+            {
+                result.push(((*id).to_owned(), state));
+            }
+        }
+        Ok(result)
+    }
     fn serializable(&self) -> DocumentRef<'_> {
         DocumentRef {
             version: if self.snapshots.is_empty() { 1 } else { 2 },
@@ -373,7 +471,16 @@ impl Document {
     pub fn capture(&self, vault: &Vault, actor: &str, now: u64) -> Result<Self> {
         self.validate(now)?;
         let (_, journal) = journal::load(vault, now)?;
+        let context = |notes: &mut diag::Notes| {
+            notes.ledger = Some(true);
+            notes.ledger_items = Some(self.items.len());
+            notes.journal_pending = journal.as_ref().map(|j| j.pending_len());
+        };
         if journal.as_ref().is_some_and(|j| j.actor != actor) {
+            diag::set(|notes| {
+                notes.reason = Some("capture.journal_actor");
+                context(notes);
+            });
             return Err(SyncError::Changed);
         }
         let local = projection::Projection::capture(vault)?;
@@ -396,18 +503,37 @@ impl Document {
         let latest = self.items.iter().map(|i| &i.stamp).max();
         let mut tick = None;
         let mut items = Vec::with_capacity(ids.len());
+        // Diverged units the journal holds no stamp for. The whole list is
+        // collected before failing, so the diagnostic names every unit.
+        let mut unstamped: Vec<(String, diag::UnitState)> = Vec::new();
         for id in ids {
             let value = local.units.get(id);
-            if let Some(old) = before.get(id)
-                && (old.value.as_ref() == value
-                    || id == "catalog-order"
-                        && effective.as_ref().and_then(|p| p.units.get(id)) == value)
-            {
-                items.push((**old).clone());
-                continue;
-            }
-            if id == super::HISTORY && value.is_none() {
-                return Err(SyncError::Changed);
+            match relation(id, before.get(id).copied(), value, effective.as_ref()) {
+                Relation::Same => {
+                    items.push((*before[id]).clone());
+                    continue;
+                }
+                Relation::Diverged(state) => {
+                    if let Some(journal) = &journal
+                        && !journal.is_pending(id)
+                    {
+                        if state == diag::UnitState::LedgerOnly {
+                            // The ledger acknowledges a live unit this device
+                            // holds no record for and no stamp explains the
+                            // absence: it was lost, never materialized by an
+                            // apply, or removed by an unjournaled writer (the
+                            // application journals every deletion it does).
+                            // Keep the acknowledged unit as it is: the
+                            // exchange restores the ledger's/cloud's form
+                            // here instead of publishing a deletion on every
+                            // device or failing on every attempt.
+                            items.push((*before[id]).clone());
+                            continue;
+                        }
+                        unstamped.push((id.to_owned(), state));
+                        continue;
+                    }
+                }
             }
             let stamp = if let Some(journal) = &journal {
                 journal.stamp(id)?
@@ -422,6 +548,14 @@ impl Document {
                 stamp,
                 value: value.cloned(),
             });
+        }
+        if !unstamped.is_empty() {
+            diag::set(|notes| {
+                notes.reason = Some("capture.unstamped");
+                context(notes);
+            });
+            diag::diverged(&unstamped);
+            return Err(SyncError::Changed);
         }
         let mut next = Self {
             version: 1,
@@ -742,6 +876,9 @@ pub struct Baseline {
     document: Document,
     actor: String,
     etag: Option<EntityTag>,
+    /// Pending stamps in the journal at load time; `None` when this device
+    /// keeps no journal. Diagnostic metadata only.
+    pending: Option<usize>,
 }
 pub struct LocalProposal {
     operation: u128,
@@ -763,6 +900,16 @@ impl LocalProposal {
         &self.source_revision
     }
 }
+/// Non-secret baseline metadata for failure diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct BaselineInfo {
+    /// No stored ETag: this device never completed an exchange with the target.
+    pub first_contact: bool,
+    /// This device holds an acknowledged ledger (false: an unpublished baseline).
+    pub ledger: bool,
+    pub ledger_items: usize,
+    pub journal_pending: Option<usize>,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ledger {
@@ -779,21 +926,96 @@ struct LedgerRef<'a> {
     document: DocumentRef<'a>,
 }
 impl Baseline {
+    /// Diagnostic metadata of the loaded baseline: whether this is a first
+    /// contact (no stored ETag), the number of acknowledged ledger units and
+    /// the number of pending journal stamps (`None`: no journal).
+    pub fn diagnostics(&self) -> BaselineInfo {
+        BaselineInfo {
+            first_contact: self.etag.is_none(),
+            ledger: self.prior.is_some(),
+            ledger_items: self.items(),
+            journal_pending: self.pending,
+        }
+    }
+    pub fn items(&self) -> usize {
+        self.document.items.len()
+    }
+    /// Recover a device whose configuration diverged from its acknowledged
+    /// ledger WITHOUT any pending journal stamp. `Document::capture` reads
+    /// such a unit as an edit no journal entry explains and fails every
+    /// exchange with `Changed`, so nothing could ever repair it: the repair
+    /// itself needs an exchange. The divergence is exactly what this device
+    /// holds (a changed or added unit), so it is recorded as what it is — a
+    /// pending local mutation — and the next exchange publishes it under the
+    /// ordinary three-way merge. A unit the cloud changed as well still needs
+    /// the explicit direction.
+    ///
+    /// This state is left behind when an apply materializes a unit in this
+    /// device's own representation without reporting the difference (versions
+    /// before the apply-time drift check did so for same-endpoint host folds
+    /// and records re-serialized on restore), and by a configuration restored
+    /// from a backup under a newer ledger. Nothing is dropped: the local form
+    /// is published, never replaced.
+    ///
+    /// Returns the re-stamped unit ids (empty when nothing needed repair).
+    pub fn restamp_unjournaled(&self, vault: &mut Vault, now: u64) -> Result<Vec<String>> {
+        let (raw, journal) = journal::load(vault, now)?;
+        // Without a journal the capture allocates its own stamps for every
+        // changed unit, so there is nothing a stamp could explain.
+        let Some(mut journal) = journal else {
+            return Ok(Vec::new());
+        };
+        // `load` reports this as a source change; do not paper over it.
+        if journal.actor != self.actor {
+            return Ok(Vec::new());
+        }
+        // A failure below is about this device's records or a concurrent
+        // writer, never about a source that moved during an exchange.
+        diag::set(|notes| notes.reason = Some("recover.materialize"));
+        let diverged = self.document.unstamped(vault, &journal)?;
+        if diverged.is_empty() {
+            diag::reset();
+            return Ok(Vec::new());
+        }
+        let units: Vec<String> = diverged.iter().map(|(id, _)| id.clone()).collect();
+        diag::diverged(&diverged);
+        let encoded = journal.restamp(units.iter().cloned(), now)?;
+        if !vault.apply_checked(
+            &[(journal::RECORD, raw.as_ref().map(slice))],
+            &[RecordChange::Put(journal::RECORD, &encoded)],
+        )? {
+            diag::set(|notes| notes.reason = Some("recover.journal_cas"));
+            return Err(SyncError::Changed);
+        }
+        // The repair succeeded: nothing of it belongs to a later failure.
+        diag::reset();
+        Ok(units)
+    }
     pub fn ensure_current(&self, vault: &Vault, proposal: &LocalProposal, now: u64) -> Result<()> {
-        if vault.instance_id() != self.scope
-            || proposal.scope != self.scope
-            || vault
-                .get_bounded(LEDGER, MAX_PLAIN)?
-                .as_deref()
-                .map(Vec::as_slice)
-                != self.prior.as_ref().map(slice)
-            || !journal::same_source(vault, proposal.journal.as_ref().map(slice), now)?
-            || !settings::checkpoint(vault)?.same_binding(&proposal.settings)
-            || Snapshot::capture_kind(vault, false)
-                .map_err(backup_error)?
-                .revision(vault)
-                != proposal.source_revision
+        let reason = if vault.instance_id() != self.scope || proposal.scope != self.scope {
+            Some("ensure.scope")
+        } else if vault
+            .get_bounded(LEDGER, MAX_PLAIN)?
+            .as_deref()
+            .map(Vec::as_slice)
+            != self.prior.as_ref().map(slice)
         {
+            Some("ensure.ledger_replaced")
+        } else if !journal::same_source(vault, proposal.journal.as_ref().map(slice), now)? {
+            Some("ensure.journal_actor")
+        } else if !settings::checkpoint(vault)?.same_binding(&proposal.settings) {
+            Some("ensure.settings_binding")
+        } else if Snapshot::capture_kind(vault, false)
+            .map_err(backup_error)?
+            .revision(vault)
+            != proposal.source_revision
+        {
+            Some("ensure.source_revision")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            diag::set(|notes| notes.reason = Some(reason));
             return Err(SyncError::Changed);
         }
         Ok(())
@@ -806,6 +1028,7 @@ impl Baseline {
         now: u64,
     ) -> Result<ApplyPlan> {
         if acknowledged.operation != proposal.operation {
+            diag::set(|notes| notes.reason = Some("apply.operation"));
             return Err(SyncError::Changed);
         }
         self.prepare_apply_folded(
@@ -831,18 +1054,33 @@ impl Baseline {
                 .map(Vec::as_slice)
                 != self.prior.as_ref().map(slice)
         {
+            diag::set(|notes| notes.reason = Some("capture.ledger_replaced"));
             return Err(SyncError::Changed);
         }
         let settings = settings::checkpoint(vault)?;
-        let (journal, _) = journal::load(vault, now)?;
+        let (journal, journal_state) = journal::load(vault, now)?;
         let before = Snapshot::capture_kind(vault, false).map_err(backup_error)?;
         let document = self.document.capture(vault, &self.actor, now)?;
         let after = Snapshot::capture_kind(vault, false).map_err(backup_error)?;
         let revision = before.revision(vault);
-        if after.revision(vault) != revision
-            || !journal::same_source(vault, journal.as_ref().map(slice), now)?
-            || !settings::checkpoint(vault)?.same_binding(&settings)
-        {
+        // A write that landed while the proposal was captured would freeze a
+        // state that no longer exists.
+        let reason = if after.revision(vault) != revision {
+            Some("capture.source_changed_during_capture")
+        } else if !journal::same_source(vault, journal.as_ref().map(slice), now)? {
+            Some("capture.journal_actor")
+        } else if !settings::checkpoint(vault)?.same_binding(&settings) {
+            Some("capture.settings_binding")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            diag::set(|notes| {
+                notes.reason = Some(reason);
+                notes.ledger = Some(true);
+                notes.ledger_items = Some(self.items());
+                notes.journal_pending = journal_state.as_ref().map(|j| j.pending_len());
+            });
             return Err(SyncError::Changed);
         }
         Ok(LocalProposal {
@@ -884,6 +1122,15 @@ impl Baseline {
             ),
         };
         if journal.as_ref().is_some_and(|j| j.actor != actor) {
+            // The device-local journal was rebased under another actor than
+            // the ledger (an interrupted target switch), never a retry state.
+            diag::set(|notes| {
+                notes.reason = Some("baseline.journal_actor");
+                notes.ledger = Some(prior.is_some());
+                notes.first_contact = Some(etag.is_none());
+                notes.ledger_items = Some(document.items.len());
+                notes.journal_pending = journal.as_ref().map(|j| j.pending_len());
+            });
             return Err(SyncError::Changed);
         }
         Ok(Self {
@@ -892,6 +1139,7 @@ impl Baseline {
             actor,
             etag: etag.as_deref().map(EntityTag::parse).transpose()?,
             document,
+            pending: journal.as_ref().map(|j| j.pending_len()),
         })
     }
     /// The caller only prepares this after the provider has acknowledged a
@@ -920,28 +1168,33 @@ impl Baseline {
         folds: &BTreeMap<String, String>,
         now: u64,
     ) -> Result<ApplyPlan> {
+        let source_changed = |reason: &'static str| {
+            diag::set(|notes| notes.reason = Some(reason));
+            Err(SyncError::Changed)
+        };
         if vault.instance_id() != self.scope
             || proposal.scope != self.scope
             || merged.collection != self.document.collection
         {
-            return Err(SyncError::Changed);
+            return source_changed("apply.scope_or_collection");
         }
         let actual = vault.get_bounded(LEDGER, MAX_PLAIN)?;
         if actual.as_deref().map(Vec::as_slice) != self.prior.as_ref().map(slice) {
-            return Err(SyncError::Changed);
+            return source_changed("apply.ledger_replaced");
         }
         let (journal_raw, journal) = journal::load(vault, now)?;
-        if !journal::same_source(vault, proposal.journal.as_ref().map(slice), now)?
-            || !settings::checkpoint(vault)?.same_binding(&proposal.settings)
-        {
-            return Err(SyncError::Changed);
+        if !journal::same_source(vault, proposal.journal.as_ref().map(slice), now)? {
+            return source_changed("apply.journal_actor");
+        }
+        if !settings::checkpoint(vault)?.same_binding(&proposal.settings) {
+            return source_changed("apply.settings_binding");
         }
         if Snapshot::capture_kind(vault, false)
             .map_err(backup_error)?
             .revision(vault)
             != proposal.source_revision
         {
-            return Err(SyncError::Changed);
+            return source_changed("apply.source_revision_before");
         }
         merged.validate(now)?;
         let current = Snapshot::capture(vault).map_err(backup_error)?;
@@ -953,8 +1206,12 @@ impl Baseline {
             .revision(vault)
             != proposal.source_revision
         {
-            return Err(SyncError::Changed);
+            return source_changed("apply.source_revision_after");
         }
+        // From here on the candidate is this device's materialization of the
+        // acknowledged document: a failure is about the data or this device's
+        // own records, never about a source that moved.
+        diag::set(|notes| notes.reason = Some("apply.materialize"));
         let local = projection::Projection::from_snapshot(&current)?;
         let mut remote = merged.projection();
         let identities = remote.localize(vault, &local, folds)?;

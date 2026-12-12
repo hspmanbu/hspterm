@@ -1327,3 +1327,671 @@ async fn external_webdav_three_devices_one_dataset() {
     assert_eq!(roots.len(), 3, "three roots: A|B|C");
     three_devices_one_dataset(&roots[0], &roots[1], &roots[2], "remote", None).await;
 }
+
+// ===== A realistic dataset, a second desktop, a journal backlog, a stuck device and a fresh phone =====
+
+fn save_bookmark(host: Option<&str>, path: &str) {
+    with_vault(|vault| {
+        use hspterm_storage_sync::bookmarks::{Bookmark, BookmarkRepository};
+        fixture(BookmarkRepository::new(vault).save(Bookmark {
+            id: String::new(),
+            name: path.into(),
+            path: path.into(),
+            host_id: host.map(str::to_owned),
+        }));
+    });
+}
+fn bookmark_count() -> usize {
+    with_vault(|vault| {
+        vault
+            .get("sftp-bookmarks-v1")
+            .unwrap()
+            .map(|raw| {
+                let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                value["items"].as_array().map(Vec::len).unwrap_or(0)
+            })
+            .unwrap_or(0)
+    })
+}
+/// Formal host ids grouped by server address.
+fn hosts_by_address() -> std::collections::BTreeMap<String, Vec<String>> {
+    with_vault(|vault| {
+        use hspterm_storage_sync::Repository;
+        let mut map: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for host in fixture(Repository::new(vault).list()) {
+            map.entry(host.address).or_default().push(host.id);
+        }
+        map
+    })
+}
+fn one_host(address: &str) -> String {
+    let hosts = hosts_by_address();
+    assert_eq!(
+        hosts[address].len(),
+        1,
+        "one entry for {address}: {hosts:?}"
+    );
+    hosts[address][0].clone()
+}
+/// Ids of the UNSAVED drafts the catalog lists (device-only data).
+fn draft_ids() -> Vec<String> {
+    with_vault(|vault| {
+        let catalog: serde_json::Value =
+            serde_json::from_slice(&vault.get("host-catalog-v1").unwrap().unwrap()).unwrap();
+        catalog["drafts"]
+            .as_array()
+            .map(|drafts| {
+                drafts
+                    .iter()
+                    .map(|id| id.as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+/// An UNSAVED draft left in a group that was deleted afterwards
+/// (`delete_group` moves formal hosts away but leaves drafts alone).
+fn orphaned_draft() {
+    with_vault(|vault| {
+        use hspterm_storage_sync::{AuthMethod, HostDraft, HostRecord, Repository};
+        let group = fixture(Repository::new(vault).create_group("已删除的分组".into()));
+        let mut draft = HostRecord::new(
+            "unsaved".into(),
+            "10.0.0.99".into(),
+            "draft".into(),
+            AuthMethod::Password,
+        );
+        draft.group_id = group.id.clone();
+        fixture(Repository::new(vault).save_draft(&HostDraft {
+            host: draft,
+            credential: None,
+            proxy_credential: None,
+        }));
+        fixture(Repository::new(vault).delete_group(&group.id));
+    });
+}
+/// A richer dataset than the fixtures: credentials, a jump route, an
+/// authenticated proxy, bookmarks, renamed/extra groups, per-host and global
+/// decorations, and every sync-eligible preference record.
+fn realistic_creator_configuration(prod: &hspterm_storage_sync::HostRecord) {
+    with_vault(|vault| {
+        use hspterm_storage_sync::ssh_proxy::{ProxyCredential, ProxyKind};
+        use hspterm_storage_sync::{
+            AuthMethod, Credential, HostRecord, Repository, appearance, display_settings,
+            file_open_settings, sftp_view_settings, ssh_proxy::ProxySettings, terminal_preferences,
+            transfer_settings,
+        };
+        let jump = fixture(Repository::new(vault).save(
+            HostRecord::new(
+                "jump".into(),
+                "10.0.0.12".into(),
+                "ops".into(),
+                AuthMethod::Password,
+            ),
+            Some(Credential {
+                secret: "synthetic-pw-jump".into(),
+                passphrase: None,
+            }),
+        ));
+        let mut via_jump = HostRecord::new(
+            "via-jump".into(),
+            "10.0.0.13".into(),
+            "deploy".into(),
+            AuthMethod::Password,
+        );
+        via_jump.jump_host_id = Some(jump.id.clone());
+        fixture(Repository::new(vault).save(
+            via_jump,
+            Some(Credential {
+                secret: "synthetic-pw-via".into(),
+                passphrase: None,
+            }),
+        ));
+        let mut proxied = HostRecord::new(
+            "proxied".into(),
+            "10.0.0.14".into(),
+            "dev".into(),
+            AuthMethod::Password,
+        );
+        proxied.proxy = Some(ProxySettings {
+            kind: ProxyKind::HttpConnect,
+            address: "10.0.0.1".into(),
+            port: 3128,
+            authenticate: true,
+            enabled: true,
+        });
+        fixture(Repository::new(vault).save_with_proxy(
+            proxied,
+            Some(Credential {
+                secret: "synthetic-pw-proxied".into(),
+                passphrase: None,
+            }),
+            Some(ProxyCredential {
+                username: "proxyuser".into(),
+                password: "synthetic-proxy-secret".into(),
+            }),
+        ));
+        let lab = fixture(Repository::new(vault).create_group("实验".into()));
+        let mut lab_host = fixture(Repository::new(vault).save(
+            HostRecord::new(
+                "lab".into(),
+                "10.0.0.15".into(),
+                "lab".into(),
+                AuthMethod::Password,
+            ),
+            Some(Credential {
+                secret: "synthetic-pw-lab".into(),
+                passphrase: None,
+            }),
+        ));
+        lab_host.group_id = lab.id.clone();
+        fixture(Repository::new(vault).save(lab_host, None));
+        fixture(Repository::new(vault).rename_group("group-default", "生产环境".into()));
+        fixture(display_settings::DisplaySettings::save(
+            vault,
+            Some(&prod.id),
+            0,
+            Some(Default::default()),
+        ));
+        fixture(display_settings::DisplaySettings::save(
+            vault,
+            None,
+            0,
+            Some(Default::default()),
+        ));
+        fixture(
+            transfer_settings::TransferSettings {
+                concurrency: 6,
+                ..Default::default()
+            }
+            .save(vault),
+        );
+        let view = fixture(sftp_view_settings::load(vault));
+        fixture(sftp_view_settings::save(
+            vault,
+            sftp_view_settings::Proposal {
+                vault_scope: view.vault_scope,
+                revision: view.revision,
+                settings: sftp_view_settings::Settings {
+                    folders_first: true,
+                    show_hidden: true,
+                    compact: false,
+                    restore_last_directory: false,
+                },
+            },
+        ));
+        let appearance = fixture(appearance::load(vault));
+        fixture(appearance::save(
+            vault,
+            &appearance.vault_scope,
+            &appearance.revision,
+            appearance::Theme::Dark,
+        ));
+        let preferences = fixture(terminal_preferences::load(vault));
+        fixture(terminal_preferences::save(
+            vault,
+            &preferences.vault_scope,
+            &preferences.revision,
+            terminal_preferences::Settings {
+                history_lines: 50_000,
+                cursor_blink: true,
+                ..Default::default()
+            },
+        ));
+        fixture(
+            file_open_settings::FileOpenSettings {
+                confirmation_mib: 250,
+                ..Default::default()
+            }
+            .save(vault),
+        );
+    });
+}
+fn journal_edit(edit: impl FnOnce(&mut serde_json::Value)) {
+    with_vault(|vault| {
+        let mut journal: serde_json::Value =
+            serde_json::from_slice(&vault.get("local-cloud-sync-mutations-v1").unwrap().unwrap())
+                .unwrap();
+        edit(&mut journal);
+        vault
+            .put(
+                "local-cloud-sync-mutations-v1",
+                &serde_json::to_vec(&journal).unwrap(),
+            )
+            .unwrap();
+    });
+}
+/// The journal loses its pending stamps without any journal write, as an
+/// older apply did when it materialized a unit in this device's own form.
+fn lose_pending_stamps() {
+    journal_edit(|journal| journal["pending"] = serde_json::json!({}));
+}
+/// The journal is rebased under another actor than the ledger (an interrupted
+/// target switch): the driver must report it, never paper over it.
+fn break_journal_actor() {
+    journal_edit(|journal| {
+        journal["actor"] = serde_json::json!("cccccccccccccccccccccccccccccccc")
+    });
+}
+fn restore_journal_actor() {
+    let actor = with_vault(|vault| {
+        let ledger: serde_json::Value =
+            serde_json::from_slice(&vault.get("local-cloud-sync-ledger-v1").unwrap().unwrap())
+                .unwrap();
+        ledger["actor"].clone()
+    });
+    journal_edit(move |journal| journal["actor"] = actor);
+}
+
+/// The reported deployment, end to end, through the real driver against one
+/// WebDAV dataset: the creator (domain root), a second desktop (intranet
+/// root + trailing slash) that first adopts and then adds its own hosts —
+/// one of them a second entry for the creator's server — plus an orphaned
+/// draft, a fresh phone, a journal backlog left by failed rounds, and a
+/// device whose ledger acknowledges a form it does not hold. Every round must
+/// converge, every failure must carry its structured cause, and nothing any
+/// device recorded may be lost.
+async fn realistic_dataset_round_trips(
+    root_a: &str,
+    root_b: &str,
+    root_phone: &str,
+    dav: Option<std::sync::Arc<Dav>>,
+) {
+    let addresses = [
+        "10.0.0.11",
+        "10.0.0.12",
+        "10.0.0.13",
+        "10.0.0.14",
+        "10.0.0.15",
+        "10.0.0.21",
+    ];
+    let commands = [
+        "ls -la",
+        "df -h",
+        "uptime",
+        "free -m",
+        "systemctl status nginx",
+        "cat /etc/hosts",
+        "git status --short",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let path_a = dir.path().join("creator-a.vault");
+    let path_b = dir.path().join("desktop-b.vault");
+    let path_phone = dir.path().join("phone.vault");
+
+    // --- A: the creator, a domain root without a trailing slash ---
+    unlock(&path_a).await;
+    let prod = save_host(
+        new_host(
+            "prod",
+            "10.0.0.11",
+            "root",
+            hspterm_storage_sync::AuthMethod::Password,
+        ),
+        "synthetic-pw-prod",
+    );
+    realistic_creator_configuration(&prod);
+    remember(&prod.id, &commands[..3]);
+    save_bookmark(Some(&prod.id), "/var/log");
+    let collection = save_root(root_a, None, false);
+    let mut a = open_device().await;
+    expect_committed("A", &mut a, 2, "local").await;
+    close(&mut a).await;
+
+    // --- B: the second desktop, intranet root WITH a trailing slash, first
+    // contact: it adopts the cloud wholesale ---
+    unlock(&path_b).await;
+    assert_eq!(save_root(root_b, None, false), collection);
+    let mut b = open_at(&path_b).await;
+    expect_committed("B adopt", &mut b, 2, "local").await;
+    assert_eq!(hosts_by_address().len(), 5, "A's servers arrived");
+    close(&mut b).await;
+
+    // B then records its own content: a laptop, a second entry for the
+    // creator's server (one cloud identity), bookmarks and history, and an
+    // unsaved draft in a deleted group (used to fail EVERY later apply).
+    let laptop = save_host(
+        new_host(
+            "laptop",
+            "10.0.0.21",
+            "me",
+            hspterm_storage_sync::AuthMethod::Password,
+        ),
+        "synthetic-pw-laptop",
+    );
+    let alias = save_host(
+        new_host(
+            "prod-alias",
+            "10.0.0.11",
+            "root",
+            hspterm_storage_sync::AuthMethod::Password,
+        ),
+        "synthetic-pw-alias",
+    );
+    remember(&laptop.id, &commands[3..5]);
+    remember(&alias.id, &commands[5..6]);
+    save_bookmark(Some(&laptop.id), "/home/me");
+    orphaned_draft();
+    let drafts_b = draft_ids();
+    assert_eq!(drafts_b.len(), 1);
+    let mut b = open_at(&path_b).await;
+    expect_committed("B own content", &mut b, 3, "local").await;
+    let hosts_b = hosts_by_address();
+    for address in addresses {
+        assert_eq!(
+            hosts_b[address].len(),
+            1,
+            "B: one entry for {address}: {hosts_b:?}"
+        );
+    }
+    assert_eq!(
+        draft_ids(),
+        drafts_b,
+        "the draft is device-only and untouched"
+    );
+    close(&mut b).await;
+    let _ = alias;
+    let _ = prod;
+
+    // --- A changes the duplicated server's entry and publishes; B pulls it.
+    // Which entry keeps that server depends on the random ids; the fold is
+    // the same on every device.
+    unlock(&path_a).await;
+    let prod_a = one_host("10.0.0.11");
+    edit_host_note(&prod_a, "rotated on A");
+    remember(&prod_a, &commands[6..]);
+    save_bookmark(None, "/srv/shared");
+    let mut a2 = open_at(&path_a).await;
+    expect_committed("A", &mut a2, 2, "local").await;
+    close(&mut a2).await;
+    let mut b2 = open_at(&path_b).await;
+    expect_committed("B", &mut b2, 2, "local").await;
+    let prod_b = one_host("10.0.0.11");
+    assert_eq!(prod_a, prod_b, "all devices keep the same cloud identity");
+    assert_eq!(host_note(&prod_b), "rotated on A");
+    assert!(raw_history().contains("git status --short"));
+    assert_eq!(bookmark_count(), 3);
+    close(&mut b2).await;
+
+    // --- B: several failed rounds leave a journal backlog ---
+    let mut b3 = open_at(&path_b).await;
+    if let Some(dav) = &dav {
+        dav.blackhole
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    for attempt in 0..3 {
+        edit_host_note(&laptop.id, &format!("edit {attempt} during failures"));
+        let _ = sync_round(&mut b3).await;
+        let failed = status(&b3.owner);
+        assert_eq!(failed["phase"], "failed", "round {attempt}: {failed}");
+        assert_eq!(failed["write_unknown"], true, "round {attempt}: {failed}");
+        // The status names the step, the error and the transport outcome.
+        let detail = &failed["detail"];
+        assert_eq!(detail["stage"], "confirm.publish", "{failed}");
+        assert_eq!(detail["error"], "TransportError::WriteUnknown", "{failed}");
+        assert_eq!(detail["http"]["method"], "PUT", "{failed}");
+        assert_eq!(detail["http"]["etag"], "not_applicable", "{failed}");
+        assert!(
+            detail["http"]["failure"].is_string(),
+            "the transport failure class is named: {failed}"
+        );
+        assert_eq!(detail["first_contact"], false, "{failed}");
+        assert_eq!(detail["derivation"], "v2", "{failed}");
+        assert_eq!(detail["ledger"], true, "{failed}");
+    }
+    let log = crate::run_log::export();
+    let failure_lines: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("status=write_unknown kind=webdav.write_unknown"))
+        .collect();
+    assert_eq!(failure_lines.len(), 3, "one line per failed round: {log}");
+    for line in failure_lines {
+        assert!(line.contains("stage=confirm.publish"), "{line}");
+        assert!(
+            line.contains("error=TransportError::WriteUnknown"),
+            "{line}"
+        );
+        assert!(line.contains("first_contact=no"), "{line}");
+        assert!(line.contains("derivation=v2"), "{line}");
+        assert!(
+            line.contains("http=PUT:status=-,etag=n/a,failure="),
+            "{line}"
+        );
+    }
+    if let Some(dav) = &dav {
+        dav.blackhole
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+    // The backlog converges: the last local edit lands, the earlier ones were
+    // superseded, nothing else moved.
+    expect_committed("B backlog", &mut b3, 1, "local").await;
+    assert_eq!(host_note(&laptop.id), "edit 2 during failures");
+    assert_eq!(host_note(&prod_b), "rotated on A");
+    close(&mut b3).await;
+    let mut a3 = open_at(&path_a).await;
+    expect_committed("A", &mut a3, 2, "local").await;
+    assert_eq!(host_note(&laptop.id), "edit 2 during failures");
+    close(&mut a3).await;
+
+    // --- a fresh phone adopts the whole dataset (first contact), carrying
+    // an unsaved draft in a deleted group ---
+    unlock(&path_phone).await;
+    orphaned_draft();
+    assert_eq!(save_root(root_phone, None, false), collection);
+    let mut c = open_at(&path_phone).await;
+    expect_committed("C adopt", &mut c, 3, "local").await;
+    let hosts_c = hosts_by_address();
+    for address in addresses {
+        assert_eq!(hosts_c[address].len(), 1, "the phone must hold {address}");
+    }
+    assert_eq!(draft_ids().len(), 1);
+    assert_eq!(bookmark_count(), 3);
+    close(&mut c).await;
+
+    // --- B's ledger acknowledges a form it does not hold, with no stamp ---
+    // (an older apply, or a configuration restored under a newer ledger).
+    // Every prepare used to fail with source_changed, forever.
+    let mut b4 = open_at(&path_b).await;
+    edit_host_note(&prod_b, "unjournaled on B");
+    lose_pending_stamps();
+    expect_committed("B recover", &mut b4, 2, "local").await;
+    assert_eq!(host_note(&prod_b), "unjournaled on B");
+    assert!(
+        crate::run_log::export().contains("recovered_unstamped units=1 kinds=host:1"),
+        "the repair must be visible in the run log"
+    );
+    close(&mut b4).await;
+    let mut a4 = open_at(&path_a).await;
+    expect_committed("A", &mut a4, 2, "local").await;
+    assert_eq!(host_note(&prod_a), "unjournaled on B");
+    close(&mut a4).await;
+    let mut c2 = open_at(&path_phone).await;
+    expect_committed("C", &mut c2, 2, "local").await;
+    assert_eq!(host_note(&prod_a), "unjournaled on B");
+    close(&mut c2).await;
+
+    // --- a failure the driver must not repair names its cause ---
+    let mut b5 = open_at(&path_b).await;
+    break_journal_actor();
+    let owner = b5.owner.clone();
+    let operation = crate::configuration_sync::reserve(&owner).unwrap();
+    assert!(
+        crate::configuration_sync::prepare(owner.clone(), operation.clone())
+            .await
+            .is_err()
+    );
+    let failed = status(&b5.owner);
+    assert_eq!(failed["error"], "source_changed", "{failed}");
+    let detail = &failed["detail"];
+    assert_eq!(detail["stage"], "prepare.baseline", "{failed}");
+    assert_eq!(detail["reason"], "baseline.journal_actor", "{failed}");
+    assert_eq!(detail["error"], "SyncError::Changed", "{failed}");
+    assert_eq!(detail["first_contact"], false, "{failed}");
+    assert_eq!(detail["derivation"], "v2", "{failed}");
+    assert_eq!(detail["ledger"], true, "{failed}");
+    let log = crate::run_log::export();
+    let source_changed: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("status=source_changed kind=sync.changed"))
+        .collect();
+    assert!(
+        source_changed.iter().any(|line| {
+            line.contains(
+                "stage=prepare.baseline reason=baseline.journal_actor error=SyncError::Changed",
+            ) && line.contains("first_contact=no")
+                && line.contains("derivation=v2")
+        }),
+        "the run log must carry the structured cause: {log}"
+    );
+    // Diagnostics never carry an address, a user name, a credential, a group
+    // name, a bookmark path or a command.
+    for secret in [
+        "10.0.0.",
+        "synthetic-pw",
+        "synthetic-proxy-secret",
+        "proxyuser",
+        "生产环境",
+        "/var/log",
+        "git status",
+    ] {
+        for line in log
+            .lines()
+            .filter(|line| line.contains("configuration_sync:"))
+        {
+            assert!(!line.contains(secret), "{secret} leaked into: {line}");
+        }
+    }
+    restore_journal_actor();
+    expect_committed("B after repair", &mut b5, 1, "local").await;
+    close(&mut b5).await;
+
+    // --- everything recorded on any device survived everywhere ---
+    let mut history = Vec::new();
+    let mut host_sets = Vec::new();
+    for path in [&path_a, &path_b, &path_phone] {
+        unlock(path).await;
+        history.push(raw_history());
+        host_sets.push(hosts_by_address());
+    }
+    for (label, text) in ["A", "B", "C"].iter().zip(&history) {
+        for command in commands {
+            assert!(text.contains(command), "{label} lost {command}");
+        }
+    }
+    for (label, hosts) in ["A", "B", "C"].iter().zip(&host_sets) {
+        assert_eq!(hosts.len(), 6, "{label}: {hosts:?}");
+        for address in addresses {
+            assert_eq!(hosts[address].len(), 1, "{label}: {hosts:?}");
+        }
+    }
+
+    if let Some(dav) = dav {
+        let requests = dav.requests.lock().unwrap().clone();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(method, _)| method == "MKCOL")
+                .count(),
+            3,
+            "one MKCOL per device"
+        );
+    }
+}
+
+#[tokio::test]
+async fn realistic_dataset_converges_and_failures_name_their_cause() {
+    let _guard = serial_guard().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = std::sync::Arc::new(new_dav());
+    tokio::spawn(serve(listener, state.clone()));
+    realistic_dataset_round_trips(
+        &format!("http://localhost:{port}/dav/jia"),
+        &format!("http://127.0.0.1:{port}/dav/jia/"),
+        &format!("http://127.0.0.1:{port}/dav/jia"),
+        Some(state),
+    )
+    .await;
+}
+
+/// Real-server reproduction (the bundled Python WebDAV server,
+/// `validation/android-sync-2026-12-11/webdav_server.py --port 18080`), opt-in:
+/// `HSPTERM_REPRO_ROOTS="http://127.0.0.1:18080/dav/jia|http://127.0.0.1:18080/dav/jia/|http://127.0.0.1:18080/dav/jia/"`.
+#[tokio::test]
+#[ignore = "needs a WebDAV server; set HSPTERM_REPRO_ROOTS to run"]
+async fn external_webdav_realistic_dataset_round_trips() {
+    let _guard = serial_guard().await;
+    let roots: Vec<String> = std::env::var("HSPTERM_REPRO_ROOTS")
+        .expect("HSPTERM_REPRO_ROOTS")
+        .split('|')
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(roots.len(), 3, "three roots: A|B|C");
+    realistic_dataset_round_trips(&roots[0], &roots[1], &roots[2], None).await;
+}
+
+/// The Android-shaped environment: the vault lives in the application's
+/// private directory while the process temporary directory does not exist
+/// (Android's `std::env::temp_dir()` falls back to `/data/local/tmp`, which
+/// the application cannot write). The whole sync chain — prepare, publish,
+/// apply, commit — must not depend on it. Opt-in:
+/// `TMPDIR=/data/local/tmp SQLITE_TMPDIR=/data/local/tmp HSPTERM_VAULT_DIR=<writable dir> cargo test ... -- --ignored`.
+#[tokio::test]
+#[ignore = "needs HSPTERM_VAULT_DIR and an unusable TMPDIR to run"]
+async fn android_shaped_unusable_temporary_directory_round_trips() {
+    let _guard = serial_guard().await;
+    let vault_dir = std::env::var("HSPTERM_VAULT_DIR").expect("HSPTERM_VAULT_DIR");
+    let temp = std::env::temp_dir();
+    let writable = tempfile::Builder::new()
+        .prefix("hspterm-android-shape-probe")
+        .tempfile_in(&temp)
+        .is_ok();
+    assert!(
+        !writable,
+        "run with an unusable TMPDIR ({} is writable)",
+        temp.display()
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = std::sync::Arc::new(new_dav());
+    tokio::spawn(serve(listener, state.clone()));
+    let dir = std::path::PathBuf::from(vault_dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path_a = dir.join("creator-a.vault");
+    let path_phone = dir.join("phone.vault");
+    for path in [&path_a, &path_phone] {
+        let _ = std::fs::remove_file(path);
+    }
+    let root = format!("http://127.0.0.1:{port}/dav/jia/");
+    unlock(&path_a).await;
+    let prod = save_host(
+        new_host(
+            "prod",
+            "10.0.0.11",
+            "root",
+            hspterm_storage_sync::AuthMethod::Password,
+        ),
+        "synthetic-pw-prod",
+    );
+    realistic_creator_configuration(&prod);
+    remember(&prod.id, &["ls -la"]);
+    save_bookmark(Some(&prod.id), "/var/log");
+    save_root(&root, None, false);
+    let mut a = open_device().await;
+    expect_committed("A", &mut a, 2, "local").await;
+    close(&mut a).await;
+    // The phone-shaped vault: fresh, an orphaned draft, adopting the cloud.
+    unlock(&path_phone).await;
+    orphaned_draft();
+    save_root(&root, None, false);
+    let mut c = open_at(&path_phone).await;
+    expect_committed("C adopt (android-shaped)", &mut c, 3, "local").await;
+    assert!(hosts_by_address().contains_key("10.0.0.14"));
+    // ... and a full publish/apply round of its own.
+    edit_host_note(&prod.id, "edited on the phone");
+    remember(&prod.id, &["df -h"]);
+    expect_committed("C publish (android-shaped)", &mut c, 2, "local").await;
+    assert_eq!(host_note(&prod.id), "edited on the phone");
+    close(&mut c).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

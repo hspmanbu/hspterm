@@ -478,6 +478,41 @@ pub(in crate::backup) fn derived_collection(root: &str, password: &[u8]) -> Resu
         .collect();
     Ok(derived)
 }
+/// Which spec produced the stored collection identifier: the frozen v2
+/// (path-only) derivation, the older v1 (full normalized root) derivation, a
+/// Drive object, or a manual/random identifier from before derivation existed.
+/// Failure diagnostics only: the label explains why two spellings of one root
+/// select the same or different datasets.
+pub fn derivation(target: &Target, password: &[u8]) -> &'static str {
+    if target.drive.is_some() {
+        return "drive";
+    }
+    let Some(root) = target.endpoint.strip_suffix(webdav::DERIVED_OBJECT_PATH) else {
+        return "manual";
+    };
+    if derived_collection(root, password).is_ok_and(|c| c == target.collection) {
+        return "v2";
+    }
+    // The pre-v2 spec (frozen as well): label + the FULL normalized root +
+    // password, so another host or port selected another dataset.
+    let mut hash = Sha256::new();
+    hash.update(b"HSPTerm collection v1\0");
+    if let Ok(normalized) = webdav::checked_root(root) {
+        hash.update(normalized.as_bytes());
+        hash.update([0]);
+        hash.update(password);
+        let v1: String = hash
+            .finalize()
+            .iter()
+            .take(16)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if v1 == target.collection {
+            return "v1";
+        }
+    }
+    "manual"
+}
 pub fn save(vault: &mut Vault, proposal: Proposal) -> Result<View> {
     save_inner(vault, proposal, None)
 }
@@ -739,12 +774,15 @@ impl ActiveTarget {
     /// with a newly captured target checkpoint, even for the same collection.
     pub fn ensure_proposal(&self, proposal: &LocalProposal) -> Result<()> {
         if self.scope != proposal.scope || !self.checkpoint.same_binding(&proposal.settings) {
+            // The sync target was saved again after the proposal was frozen.
+            diag::set(|notes| notes.reason = Some("ensure.target_binding"));
             return Err(SyncError::Changed);
         }
         Ok(())
     }
     pub fn ensure_current(&self, vault: &Vault) -> Result<()> {
         if self.scope != vault.instance_id() || !checkpoint(vault)?.same_binding(&self.checkpoint) {
+            diag::set(|notes| notes.reason = Some("ensure.target_binding"));
             return Err(SyncError::Changed);
         }
         Ok(())

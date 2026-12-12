@@ -177,6 +177,16 @@ impl Exchange {
             }
         }
     }
+    /// Verified remote reads of this exchange so far (diagnostic only). The
+    /// third read reports a remote race.
+    pub fn reads(&self) -> u8 {
+        self.reads
+    }
+    /// Host entries the last read folded into another cloud identity with the
+    /// same endpoint (diagnostic only).
+    pub fn folds(&self) -> usize {
+        self.folds.len()
+    }
     /// Recompute the merge and its review step from the frozen local proposal,
     /// the applied baseline and the last verified remote read, applying any
     /// explicit whole-direction choice. An unresolved both-modified unit keeps

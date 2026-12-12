@@ -44,6 +44,11 @@ pub(crate) struct Status {
     operation: Option<String>,
     phase: &'static str,
     error: Option<&'static str>,
+    /// Structured reason of the last failure. Unlike `error` (one status
+    /// code for many causes) it names the step, the check, the error's own
+    /// variant and the exchange context, so an exported log locates the
+    /// cause without the user's vault. Fixed words and counts only.
+    detail: Option<Detail>,
     review: Option<Review>,
     snapshots: Vec<cloud::SnapshotInfo>,
     commits: u64,
@@ -51,6 +56,130 @@ pub(crate) struct Status {
     remote_published: bool,
     write_unknown: bool,
     authorization_unknown: bool,
+}
+/// Structured, non-secret reason of a failed operation. Nothing here is a
+/// host name, address, user name, credential, command, URL, ETag, header
+/// value or record body: steps and checks are fixed words, errors are
+/// reported by their variant name, diverged units by category and a short
+/// digest of the opaque id, and the transport by method/status/ETag state.
+#[derive(Clone, Debug, Default, Serialize)]
+pub(crate) struct Detail {
+    /// The driver step that failed (`prepare.capture`, `confirm.publish`, ...).
+    stage: Option<&'static str>,
+    /// The check inside the step that rejected the exchange.
+    reason: Option<&'static str>,
+    /// Variant name of the error the step returned.
+    error: Option<&'static str>,
+    /// Variant name of an error wrapped by it (a backup/restore failure
+    /// surfaces as one sync error; its own variant tells the causes apart).
+    inner: Option<&'static str>,
+    diverged: Vec<cloud::diag::DivergedUnit>,
+    diverged_total: usize,
+    diverged_by_kind: Vec<(&'static str, usize)>,
+    ledger: Option<bool>,
+    ledger_items: Option<usize>,
+    journal_pending: Option<usize>,
+    first_contact: Option<bool>,
+    derivation: Option<&'static str>,
+    folds: Option<usize>,
+    reads: Option<u8>,
+    restamped: Option<usize>,
+    http: Option<webdav::RequestDiag>,
+}
+fn word(parts: &mut Vec<String>, key: &str, value: impl std::fmt::Display) {
+    parts.push(format!("{key}={value}"));
+}
+fn optional(parts: &mut Vec<String>, key: &str, value: Option<impl std::fmt::Display>) {
+    if let Some(value) = value {
+        word(parts, key, value);
+    }
+}
+fn unit_state(state: cloud::diag::UnitState) -> &'static str {
+    match state {
+        cloud::diag::UnitState::LocalOnly => "local_only",
+        cloud::diag::UnitState::LedgerOnly => "ledger_only",
+        cloud::diag::UnitState::Different => "different",
+    }
+}
+fn etag_state(state: webdav::EtagState) -> &'static str {
+    match state {
+        webdav::EtagState::NotApplicable => "n/a",
+        webdav::EtagState::Strong => "strong",
+        webdav::EtagState::Missing => "missing",
+        webdav::EtagState::Weak => "weak",
+        webdav::EtagState::Malformed => "malformed",
+        webdav::EtagState::Multiple => "multiple",
+    }
+}
+impl Detail {
+    /// The same detail as one bounded run-log line.
+    fn line(&self) -> String {
+        let mut parts = Vec::new();
+        optional(&mut parts, "stage", self.stage);
+        optional(&mut parts, "reason", self.reason);
+        optional(&mut parts, "error", self.error);
+        optional(&mut parts, "inner", self.inner);
+        if self.diverged_total > 0 || !self.diverged_by_kind.is_empty() {
+            let kinds: Vec<String> = self
+                .diverged_by_kind
+                .iter()
+                .map(|(kind, count)| format!("{kind}:{count}"))
+                .collect();
+            word(
+                &mut parts,
+                "diverged",
+                format!("{}[{}]", self.diverged_total, kinds.join(",")),
+            );
+            let units: Vec<String> = self
+                .diverged
+                .iter()
+                .map(|unit| format!("{}:{}:{}", unit.kind, unit.unit, unit_state(unit.state)))
+                .collect();
+            if !units.is_empty() {
+                word(&mut parts, "units", units.join(","));
+            }
+        }
+        if let Some(present) = self.ledger {
+            word(
+                &mut parts,
+                "ledger",
+                if present {
+                    format!("present:{}", self.ledger_items.unwrap_or(0))
+                } else {
+                    "none".to_owned()
+                },
+            );
+        } else {
+            optional(&mut parts, "ledger_items", self.ledger_items);
+        }
+        optional(&mut parts, "journal_pending", self.journal_pending);
+        optional(
+            &mut parts,
+            "first_contact",
+            self.first_contact
+                .map(|first| if first { "yes" } else { "no" }),
+        );
+        optional(&mut parts, "derivation", self.derivation);
+        optional(&mut parts, "folds", self.folds);
+        optional(&mut parts, "reads", self.reads);
+        optional(&mut parts, "restamped", self.restamped);
+        if let Some(http) = &self.http {
+            word(
+                &mut parts,
+                "http",
+                format!(
+                    "{}:status={},etag={},failure={}",
+                    http.method,
+                    http.status
+                        .map(|status| status.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    etag_state(http.etag),
+                    http.failure.unwrap_or("-")
+                ),
+            );
+        }
+        parts.join(" ")
+    }
 }
 struct Owner {
     status: Mutex<Status>,
@@ -68,7 +197,64 @@ struct Operation {
     attempting_put: AtomicBool,
     remote_published: AtomicBool,
     authorization_unknown: AtomicBool,
+    /// The driver step currently running; the failure detail names it.
+    stage: Mutex<&'static str>,
+    /// Error variant of the failure that ended this operation.
+    error: Mutex<Option<&'static str>>,
+    /// Context gathered while the operation ran (see [`Detail`]).
+    progress: Mutex<Progress>,
+    /// Reason the last failing blocking step left on its worker thread.
+    notes: Mutex<Option<cloud::diag::Notes>>,
     _permit: OwnedSemaphorePermit,
+}
+/// Context of the running operation, filled in as the steps complete.
+#[derive(Clone, Default)]
+struct Progress {
+    baseline: Option<cloud::BaselineInfo>,
+    derivation: Option<&'static str>,
+    folds: Option<usize>,
+    reads: Option<u8>,
+    restamped: Option<usize>,
+    http: Option<webdav::RequestDiag>,
+}
+impl Operation {
+    fn at(&self, stage: &'static str) {
+        *self.stage.lock() = stage;
+    }
+    fn progress(&self, edit: impl FnOnce(&mut Progress)) {
+        edit(&mut self.progress.lock());
+    }
+    fn detail(&self) -> Detail {
+        let notes = self.notes.lock().clone().unwrap_or_default();
+        let progress = self.progress.lock().clone();
+        Detail {
+            stage: Some(*self.stage.lock()),
+            reason: notes.reason,
+            error: *self.error.lock(),
+            inner: notes.inner,
+            diverged: notes.diverged,
+            diverged_total: notes.diverged_total,
+            diverged_by_kind: notes.diverged_by_kind,
+            ledger: progress.baseline.map(|info| info.ledger).or(notes.ledger),
+            ledger_items: progress
+                .baseline
+                .map(|info| info.ledger_items)
+                .or(notes.ledger_items),
+            journal_pending: progress
+                .baseline
+                .and_then(|info| info.journal_pending)
+                .or(notes.journal_pending),
+            first_contact: progress
+                .baseline
+                .map(|info| info.first_contact)
+                .or(notes.first_contact),
+            derivation: progress.derivation,
+            folds: progress.folds,
+            reads: progress.reads,
+            restamped: progress.restamped,
+            http: progress.http,
+        }
+    }
 }
 struct Workflow {
     baseline: Baseline,
@@ -113,6 +299,14 @@ impl Transport {
         match self {
             Self::WebDav(client) => client.publish(upload, cancel).await,
             Self::Drive { files, id, .. } => files.publish(id, upload, cancel).await,
+        }
+    }
+    /// Outcome of the last request this transport sent (WebDAV only; the
+    /// Drive transport reports its errors through the typed error alone).
+    fn diagnostic(&self) -> Option<webdav::RequestDiag> {
+        match self {
+            Self::WebDav(client) => client.diagnostic(),
+            Self::Drive { .. } => None,
         }
     }
 }
@@ -189,17 +383,97 @@ impl Drop for AbortGuard {
         }
     }
 }
+/// Run one vault step on a blocking worker. The step records WHY it rejected
+/// the exchange in a thread-local note (`cloud::diag`); it is drained here, on
+/// the same worker thread right after the step, and kept for the failure
+/// detail. A step that succeeds leaves nothing behind.
 async fn blocking<T: Send + 'static>(
+    op: &Arc<Operation>,
     lease: &Arc<OwnedSemaphorePermit>,
     f: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    let op = op.clone();
     let lease = lease.clone();
     tokio::task::spawn_blocking(move || {
         let _lease = lease;
-        f()
+        let result = f();
+        let notes = cloud::diag::take();
+        if result.is_err() {
+            *op.notes.lock() = Some(notes);
+        }
+        result
     })
     .await
     .map_err(|_| anyhow::anyhow!("同步后台工作未正常结束"))?
+}
+/// Variant name of the sync error, without any payload.
+fn sync_variant(error: &cloud::SyncError) -> &'static str {
+    match error {
+        cloud::SyncError::Invalid => "SyncError::Invalid",
+        cloud::SyncError::Capacity => "SyncError::Capacity",
+        cloud::SyncError::Changed => "SyncError::Changed",
+        cloud::SyncError::RemoteMoved => "SyncError::RemoteMoved",
+        cloud::SyncError::Clock => "SyncError::Clock",
+        cloud::SyncError::References => "SyncError::References",
+        cloud::SyncError::TargetChange => "SyncError::TargetChange",
+        cloud::SyncError::KeyChange => "SyncError::KeyChange",
+        cloud::SyncError::LegacyCollection => "SyncError::LegacyCollection",
+        cloud::SyncError::CredentialTarget => "SyncError::CredentialTarget",
+        cloud::SyncError::Authorization => "SyncError::Authorization",
+        cloud::SyncError::Storage(_) => "SyncError::Storage",
+    }
+}
+fn transport_variant(error: &webdav::TransportError) -> &'static str {
+    match error {
+        webdav::TransportError::Configuration => "TransportError::Configuration",
+        webdav::TransportError::Cancelled => "TransportError::Cancelled",
+        webdav::TransportError::Network => "TransportError::Network",
+        webdav::TransportError::Denied => "TransportError::Denied",
+        webdav::TransportError::Response => "TransportError::Response",
+        webdav::TransportError::Directory => "TransportError::Directory",
+        webdav::TransportError::Capacity => "TransportError::Capacity",
+        webdav::TransportError::WriteUnknown => "TransportError::WriteUnknown",
+    }
+}
+fn authorization_variant(error: &drive_oauth::AuthorizationError) -> &'static str {
+    use drive_oauth::AuthorizationError as E;
+    match error {
+        E::Busy => "AuthorizationError::Busy",
+        E::Configuration => "AuthorizationError::Configuration",
+        E::Cancelled => "AuthorizationError::Cancelled",
+        E::Denied => "AuthorizationError::Denied",
+        E::Response => "AuthorizationError::Response",
+        E::Network => "AuthorizationError::Network",
+        E::Listener => "AuthorizationError::Listener",
+        E::RevokeUnknown => "AuthorizationError::RevokeUnknown",
+    }
+}
+/// The error's own name for the failure detail: a variant name, or the static
+/// message literal of an `ensure!`/`bail!` in this module. A foreign error
+/// (I/O, database) contributes nothing beyond `io::Error`: its text can hold
+/// a path, an address or a response body.
+fn variant_name(error: &anyhow::Error) -> Option<&'static str> {
+    if error.is::<FirstReadMismatch>() {
+        return Some("FirstReadMismatch");
+    }
+    if error.is::<LegacyCollectionDataset>() {
+        return Some("LegacyCollectionDataset");
+    }
+    if let Some(e) = error.downcast_ref::<cloud::SyncError>() {
+        return Some(sync_variant(e));
+    }
+    if let Some(e) = error.downcast_ref::<webdav::TransportError>() {
+        return Some(transport_variant(e));
+    }
+    if let Some(e) = error.downcast_ref::<drive_oauth::AuthorizationError>() {
+        return Some(authorization_variant(e));
+    }
+    if error.is::<std::io::Error>() {
+        return Some("io::Error");
+    }
+    // `ensure!(.., "literal")`/`bail!("literal")` errors carry their message
+    // as a `&'static str`: a compile-time literal of this crate.
+    error.downcast_ref::<&'static str>().copied()
 }
 fn failure(error: &anyhow::Error, op: &Operation) -> &'static str {
     if op.cancel.is_cancelled() {
@@ -256,6 +530,7 @@ fn finish(owner: &Owner, op: &Operation, code: &'static str) {
         "failed"
     };
     state.error = Some(code);
+    state.detail = (code != "cancelled").then(|| op.detail());
     state.review = None;
     state.remote_published = op.remote_published.load(Ordering::Acquire);
     state.write_unknown = op.attempting_put.load(Ordering::Acquire) || code == "write_unknown";
@@ -263,6 +538,49 @@ fn finish(owner: &Owner, op: &Operation, code: &'static str) {
     state.sequence = state.sequence.wrapping_add(1);
     owner.changes.send_replace(state.sequence);
     op.cancel.cancel();
+}
+/// End the operation for `error`: the status code, the structured detail, the
+/// status panel and the run log all state the same cause. Used for every
+/// failure path, confirm included (it used to log nothing but the public
+/// blanket message, which hid the real code and step).
+fn fail(owner: &Owner, op: &Operation, error: &anyhow::Error) -> &'static str {
+    let code = failure(error, op);
+    *op.error.lock() = variant_name(error);
+    finish(owner, op, code);
+    if code != "cancelled" {
+        let line = owner
+            .status
+            .lock()
+            .detail
+            .as_ref()
+            .map(Detail::line)
+            .unwrap_or_default();
+        crate::run_log::sync_failure(code, typed_kind(error).unwrap_or("operation"), &line);
+    }
+    code
+}
+/// A recovered unstamped divergence is a real repair of this device's sync
+/// state: the run log records what was re-stamped.
+fn recovered(op: &Operation, units: &[String]) {
+    if units.is_empty() {
+        return;
+    }
+    let mut kinds: Vec<(&'static str, usize)> = Vec::new();
+    let mut references = Vec::new();
+    for id in units {
+        let kind = cloud::diag::unit_kind(id);
+        match kinds.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, count)) => *count += 1,
+            None => kinds.push((kind, 1)),
+        }
+        references.push(format!("{kind}:{}", cloud::diag::unit_ref(id)));
+    }
+    op.progress(|progress| progress.restamped = Some(units.len()));
+    let kinds: Vec<String> = kinds
+        .into_iter()
+        .map(|(kind, count)| format!("{kind}:{count}"))
+        .collect();
+    crate::run_log::sync_recovery(units.len(), &kinds.join(","), &references.join(","));
 }
 pub(crate) fn open() -> Result<String> {
     crate::api::with_vault(|v| {
@@ -284,6 +602,7 @@ pub(crate) fn open() -> Result<String> {
                 operation: None,
                 phase: "idle",
                 error: None,
+                detail: None,
                 review: None,
                 snapshots: vec![],
                 commits: 0,
@@ -433,12 +752,17 @@ pub(crate) fn reserve(id: &str) -> Result<String> {
         attempting_put: AtomicBool::new(false),
         remote_published: AtomicBool::new(false),
         authorization_unknown: AtomicBool::new(false),
+        stage: Mutex::new("reserved"),
+        error: Mutex::new(None),
+        progress: Mutex::new(Progress::default()),
+        notes: Mutex::new(None),
         _permit: permit,
     });
     *current = Some(op.clone());
     state.operation = Some(operation.clone());
     state.phase = "reserved";
     state.error = None;
+    state.detail = None;
     state.review = None;
     state.remote_published = false;
     state.write_unknown = false;
@@ -557,19 +881,45 @@ pub(crate) fn typed_kind(error: &anyhow::Error) -> Option<&'static str> {
     None
 }
 
+/// Stage names of the four checks around one verified read, for the failure
+/// detail: the same function serves the prepare read and the re-read after a
+/// lost conditional publication.
+type Stages = [&'static str; 4];
+const PREPARE_READ: Stages = [
+    "prepare.ensure_source",
+    "prepare.read",
+    "prepare.accept",
+    "prepare.recheck_source",
+];
+const CONFIRM_REREAD: Stages = [
+    "confirm.reread.ensure_source",
+    "confirm.reread.read",
+    "confirm.reread.accept",
+    "confirm.reread.recheck_source",
+];
 async fn read_step(
     root: &Arc<Owner>,
     op: &Arc<Operation>,
     lease: &Arc<OwnedSemaphorePermit>,
+    stages: &'static Stages,
     flow: Workflow,
 ) -> Result<Workflow> {
     let (r, o) = (root.clone(), op.clone());
-    let flow = blocking(lease, move || {
+    let flow = blocking(op, lease, move || {
         ensure_source(&r, &o, &flow)?;
         Ok(flow)
     })
     .await?;
-    let response = flow.transport.read(&op.cancel).await?;
+    op.at(stages[1]);
+    let read = flow.transport.read(&op.cancel).await;
+    let response = match read {
+        Ok(response) => response,
+        Err(error) => {
+            let http = flow.transport.diagnostic();
+            op.progress(|progress| progress.http = http);
+            return Err(anyhow::Error::new(error));
+        }
+    };
     // First contact with an existing remote object whose decryption under the
     // expected collection fails: the plaintext header separates a genuinely
     // different password from a dataset still addressed by a LEGACY
@@ -589,15 +939,17 @@ async fn read_step(
     let first_contact =
         flow.baseline.etag().is_none() && matches!(response, cloud::RemoteRead::Present { .. });
     let (r, o) = (root.clone(), op.clone());
-    let flow = blocking(lease, move || {
+    let flow = blocking(op, lease, move || {
         let mut flow = flow;
         r.check(&o)?;
+        o.at(stages[2]);
         let adopt_legacy = match legacy_collection {
             Some(collection) => {
                 crate::api::with_vault(|v| Ok(cloud::archives::known_collection(v, &collection)))?
             }
             None => false,
         };
+        o.at(stages[2]);
         let step = match flow.exchange.accept_read(
             response,
             flow.target.password(),
@@ -629,10 +981,15 @@ async fn read_step(
             step
         };
         flow.step = Some(step);
+        o.at(stages[3]);
         ensure_source(&r, &o, &flow)?;
         Ok(flow)
     })
     .await?;
+    op.progress(|progress| {
+        progress.reads = Some(flow.exchange.reads());
+        progress.folds = Some(flow.exchange.folds());
+    });
     root.emit(|s| s.snapshots = flow.exchange.snapshots());
     Ok(flow)
 }
@@ -654,6 +1011,7 @@ fn publish_review(root: &Owner, op: &Operation, mut flow: Workflow) -> Result<()
     root.emit(|state| {
         state.phase = if references { "references" } else { "review" };
         state.error = None;
+        state.detail = None;
         state.review = Some(review);
     });
     Ok(())
@@ -664,7 +1022,8 @@ async fn prepare_target(
     lease: &Arc<OwnedSemaphorePermit>,
 ) -> Result<(settings::ActiveTarget, Transport)> {
     let (r, o) = (root.clone(), op.clone());
-    let target = blocking(lease, move || {
+    op.at("prepare.target");
+    let target = blocking(op, lease, move || {
         crate::api::with_vault(|v| {
             r.check(&o)?;
             ensure!(
@@ -676,8 +1035,11 @@ async fn prepare_target(
         })
     })
     .await?;
+    op.progress(|progress| {
+        progress.derivation = Some(settings::derivation(target.target(), target.password()));
+    });
     if target.target().drive.is_none() {
-        return blocking(lease, move || {
+        return blocking(op, lease, move || {
             let transport = Transport::WebDav(target.webdav()?);
             Ok((target, transport))
         })
@@ -688,7 +1050,7 @@ async fn prepare_target(
     let credential = crate::drive_authorization::credential_lease()?;
     let (r, o) = (root.clone(), op.clone());
     let kept = credential.clone();
-    let mut target = blocking(lease, move || {
+    let mut target = blocking(op, lease, move || {
         let _credential = kept;
         crate::api::with_vault(|v| {
             r.check(&o)?;
@@ -713,7 +1075,7 @@ async fn prepare_target(
     drop(client);
     let (r, o) = (root.clone(), op.clone());
     let kept = credential.clone();
-    let (target, access) = blocking(lease, move || {
+    let (target, access) = blocking(op, lease, move || {
         let _credential = kept;
         crate::api::with_vault(|v| {
             r.check(&o)?;
@@ -740,7 +1102,7 @@ async fn prepare_target(
         })
     })
     .await?;
-    blocking(lease, move || {
+    blocking(op, lease, move || {
         let binding = target
             .target()
             .drive
@@ -783,27 +1145,42 @@ async fn prepare_impl(id: String, operation: String, snapshot: Option<String>) -
     };
     root.emit(|s| s.phase = "reading");
     let result = async {
+        op.at("prepare.snapshot");
         if let Some(id) = &snapshot {
             ensure!(
                 id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
                 "历史快照标识无效"
             );
             if !root.status.lock().snapshots.iter().any(|s| s.id == *id) {
+                // Outside a blocking step: the reason is attached directly.
+                *op.notes.lock() = Some(cloud::diag::Notes {
+                    reason: Some("snapshot.not_listed"),
+                    ..Default::default()
+                });
                 return Err(cloud::SyncError::Changed.into());
             }
         }
 
         let (target, transport) = prepare_target(&root, &op, &lease).await?;
         let (r, o) = (root.clone(), op.clone());
-        let flow = blocking(&lease, move || {
-            let (baseline, proposal, remembered) = crate::api::with_vault(|v| {
+        op.at("prepare.baseline");
+        let ((flow, info), restamped) = blocking(&op, &lease, move || {
+            let (baseline, proposal, remembered, restamped, info) = crate::api::with_vault(|v| {
                 r.check(&o)?;
                 target.ensure_current(v)?;
+                o.at("prepare.baseline");
                 let baseline = Baseline::load(
                     v,
                     &target.target().collection,
                     cloud::journal::now_millis()?,
                 )?;
+                o.at("prepare.recover");
+                // A device left with an unjournaled divergence (an older
+                // apply, a restored backup) can never pass the next capture.
+                // Record it as the pending local mutation it is, so this
+                // exchange publishes it instead of failing forever.
+                let restamped = baseline.restamp_unjournaled(v, cloud::journal::now_millis()?)?;
+                o.at("prepare.capture");
                 let proposal = baseline.capture_local(v, cloud::journal::now_millis()?)?;
                 target.ensure_proposal(&proposal)?;
                 let remembered = cloud::journal::remembered_direction(
@@ -811,10 +1188,11 @@ async fn prepare_impl(id: String, operation: String, snapshot: Option<String>) -
                     &target.target().collection,
                     proposal.source_revision(),
                 )?;
-                Ok((baseline, proposal, remembered))
+                let info = baseline.diagnostics();
+                Ok((baseline, proposal, remembered, restamped, info))
             })?;
             let exchange = Exchange::new(&proposal, baseline.document());
-            Ok(Workflow {
+            let flow = Workflow {
                 target,
                 baseline,
                 proposal,
@@ -824,20 +1202,30 @@ async fn prepare_impl(id: String, operation: String, snapshot: Option<String>) -
                 review: None,
                 restore: false,
                 remembered,
-            })
+            };
+            Ok(((flow, info), restamped))
         })
         .await?;
+        op.progress(|progress| progress.baseline = Some(info));
+        recovered(&op, &restamped);
         // The ONLY directory write in the protocol: one explicit MKCOL of the
         // object's parent collection before this device's FIRST verified
         // exchange with a WebDAV target (no stored baseline ETag yet). A
         // stored ETag means a previous round already confirmed the collection.
         if let (Transport::WebDav(client), None) = (&flow.transport, flow.baseline.etag()) {
-            client.ensure_collection(&op.cancel).await?;
+            op.at("prepare.ensure_collection");
+            let ensured = client.ensure_collection(&op.cancel).await;
+            if ensured.is_err() {
+                let http = flow.transport.diagnostic();
+                op.progress(|progress| progress.http = http);
+            }
+            ensured?;
         }
-        let mut flow = read_step(&root, &op, &lease, flow).await?;
+        let mut flow = read_step(&root, &op, &lease, &PREPARE_READ, flow).await?;
         if let Some(snapshot) = snapshot {
             let (r, o) = (root.clone(), op.clone());
-            flow = blocking(&lease, move || {
+            op.at("prepare.restore_snapshot");
+            flow = blocking(&op, &lease, move || {
                 ensure_source(&r, &o, &flow)?;
                 flow.step = Some(flow.exchange.restore_snapshot(
                     &snapshot,
@@ -855,13 +1243,9 @@ async fn prepare_impl(id: String, operation: String, snapshot: Option<String>) -
     .await;
     abort.completed = true;
     if let Err(error) = &result {
-        let code = failure(error, &op);
-        finish(&root, &op, code);
-        // The run log keeps the typed cause; the status panel and the public
-        // summary below carry the actionable per-cause text.
-        if let Some(kind) = typed_kind(error) {
-            crate::run_log::sync_failure(code, kind);
-        }
+        // The status code, the structured detail, the status panel, the run
+        // log and (below) the public summary all carry the same cause.
+        fail(&root, &op, error);
     }
     // Keep the typed cause in the returned public summary as well; the old
     // blanket message hid password/collection mismatches, MKCOL failures and
@@ -905,13 +1289,16 @@ async fn commit(
     acknowledged: Acknowledged,
 ) -> Result<()> {
     let agents = crate::agents::gate().write_owned().await;
-    blocking(lease, move || {
+    let task = op.clone();
+    blocking(&op, lease, move || {
+        let op = task;
         let _agents = agents;
         crate::transfers::restore_configuration(|| {
             crate::api::with_vault(|v| {
                 root.check(&op)?;
                 let source_scope = root.status.lock().vault_scope.clone();
                 let snapshots = acknowledged.snapshots();
+                op.at("apply.prepare");
                 let plan = flow.baseline.prepare_acknowledged(
                     v,
                     &flow.proposal,
@@ -922,6 +1309,7 @@ async fn commit(
                 let display_sources = crate::api::display_sources();
                 let changed = plan.changed_units().to_vec();
                 let changed_hosts = plan.changed_hosts().to_vec();
+                op.at("apply.inspect_candidate");
                 let (settings, updates, preferences) = plan.inspect_candidate(|candidate| {
                     let settings =
                         hspterm_storage_sync::transfer_settings::TransferSettings::load(candidate)?;
@@ -967,6 +1355,7 @@ async fn commit(
                         && current.as_ref().is_some_and(|p| p.id == op.id),
                     "同步已取消，未应用本机配置"
                 );
+                op.at("apply.commit");
                 crate::api::invalidate_synchronized_agents(&changed_hosts)?;
                 plan.commit(v)?;
                 crate::api::configuration_synchronized(
@@ -978,6 +1367,7 @@ async fn commit(
                 state.phase = "committed";
                 state.snapshots = snapshots;
                 state.error = None;
+                state.detail = None;
                 state.review = None;
                 state.commits = state.commits.saturating_add(1);
                 state.remote_published = op.remote_published.load(Ordering::Acquire);
@@ -1022,11 +1412,13 @@ pub(crate) async fn confirm(id: String, operation: String, review: String) -> Re
     });
     let result = async {
         let (r, o) = (root.clone(), op.clone());
-        flow = blocking(&lease, move || {
+        op.at("confirm.ensure_source");
+        flow = blocking(&op, &lease, move || {
             ensure_source(&r, &o, &flow)?;
             Ok(flow)
         })
         .await?;
+        op.at("confirm.candidate");
         let step = flow.step.take().context("同步候选缺失")?;
         let acknowledged = match step {
             ExchangeStep::References(_) => {
@@ -1042,9 +1434,19 @@ pub(crate) async fn confirm(id: String, operation: String, review: String) -> Re
                 if !upload.summary().diverged.is_empty() {
                     anyhow::bail!("两端同时修改的单位未选择整体方向，不能发布")
                 }
+                op.at("confirm.publish");
                 op.attempting_put.store(true, Ordering::Release);
-                match flow.transport.publish(upload, &op.cancel).await? {
-                    webdav::PutResponse::PreconditionFailed => {
+                // The transport keeps the outcome of its last request; it is
+                // read before the error leaves this scope, so a failed
+                // publication reports its method, status and ETag state.
+                let published = flow.transport.publish(upload, &op.cancel).await;
+                match published {
+                    Err(error) => {
+                        let http = flow.transport.diagnostic();
+                        op.progress(|progress| progress.http = http);
+                        return Err(anyhow::Error::new(error));
+                    }
+                    Ok(webdav::PutResponse::PreconditionFailed) => {
                         op.attempting_put.store(false, Ordering::Release);
                         if flow.restore {
                             // Another writer moved the cloud object between the
@@ -1055,11 +1457,11 @@ pub(crate) async fn confirm(id: String, operation: String, review: String) -> Re
                             // source_changed.
                             return Err(cloud::SyncError::RemoteMoved.into());
                         }
-                        let flow = read_step(&root, &op, &lease, flow).await?;
+                        let flow = read_step(&root, &op, &lease, &CONFIRM_REREAD, flow).await?;
                         publish_review(&root, &op, flow)?;
                         return status(&id);
                     }
-                    webdav::PutResponse::Confirmed(ack) => {
+                    Ok(webdav::PutResponse::Confirmed(ack)) => {
                         op.attempting_put.store(false, Ordering::Release);
                         op.remote_published.store(true, Ordering::Release);
                         ack
@@ -1074,7 +1476,7 @@ pub(crate) async fn confirm(id: String, operation: String, review: String) -> Re
     .await;
     abort.completed = true;
     if let Err(error) = &result {
-        finish(&root, &op, failure(error, &op));
+        fail(&root, &op, error);
     }
     result.map_err(|_| anyhow::anyhow!("同步未完成；保留本机修改，请查看同步状态"))
 }
@@ -1089,7 +1491,9 @@ pub(crate) async fn reference_choices(
     let root = owner(&id)?;
     let op = root.operation(&operation)?;
     let lease = acquire(&root, &op)?;
-    blocking(&lease, move || {
+    let task = op.clone();
+    blocking(&op, &lease, move || {
+        let op = task;
         {
             let state = root.status.lock();
             ensure!(
@@ -1138,7 +1542,7 @@ pub(crate) async fn resolve_references(
             .context("原引用候选已释放")?
     };
     let (r, o) = (root.clone(), op.clone());
-    let result = blocking(&lease, move || {
+    let result = blocking(&op, &lease, move || {
         let mut flow = flow;
         ensure_source(&r, &o, &flow)?;
         let choices: Vec<cloud::ReferenceSelection> =
@@ -1171,7 +1575,7 @@ pub(crate) async fn resolve_references(
             root.emit(|s| s.error = Some("references"));
         }
         Err(error) => {
-            finish(&root, &op, failure(&error, &op));
+            fail(&root, &op, &error);
         }
     }
     status(&id)
@@ -1206,7 +1610,7 @@ pub(crate) async fn resolve_direction(
             .context("原同步候选已释放")?
     };
     let (r, o) = (root.clone(), op.clone());
-    let result = blocking(&lease, move || {
+    let result = blocking(&op, &lease, move || {
         let mut flow = flow;
         ensure_source(&r, &o, &flow)?;
         let direction = match direction.as_str() {
@@ -1239,7 +1643,7 @@ pub(crate) async fn resolve_direction(
     match result {
         Ok(flow) => publish_review(&root, &op, flow)?,
         Err(error) => {
-            finish(&root, &op, failure(&error, &op));
+            fail(&root, &op, &error);
         }
     }
     status(&id)
