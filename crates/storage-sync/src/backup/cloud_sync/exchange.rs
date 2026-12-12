@@ -20,6 +20,10 @@ pub struct Exchange {
     pub(super) remote: Option<Document>,
     pub(super) remote_prior: Option<Document>,
     local_choice: Option<Document>,
+    /// Host entries the last read folded into another cloud identity (same
+    /// endpoint): local ID -> surviving cloud ID. The apply needs them to keep
+    /// the folded entries' history and bookmarks mapped after their removal.
+    pub(super) folds: BTreeMap<String, String>,
     pub(super) etag: Option<EntityTag>,
     reads: u8,
     readdress: bool,
@@ -54,6 +58,7 @@ pub struct PendingUpload {
     ciphertext: Vec<u8>,
     condition: PublicationCondition,
     summary: MergeSummary,
+    folds: BTreeMap<String, String>,
 }
 /// Acknowledgment capability, not a serializable payload or diagnostic record.
 /// The driver must create it ONLY after a successful conditional PUT with a
@@ -63,6 +68,7 @@ pub struct Acknowledged {
     pub(super) document: Document,
     pub(super) etag: EntityTag,
     summary: MergeSummary,
+    pub(super) folds: BTreeMap<String, String>,
 }
 impl Acknowledged {
     pub fn snapshots(&self) -> Vec<SnapshotInfo> {
@@ -82,6 +88,7 @@ impl Exchange {
             remote: None,
             remote_prior: None,
             local_choice: None,
+            folds: BTreeMap::new(),
             etag: None,
             reads: 0,
             readdress: false,
@@ -126,6 +133,7 @@ impl Exchange {
                     ciphertext,
                     condition: PublicationCondition::CreateOnly,
                     summary: MergeSummary::default(),
+                    folds: BTreeMap::new(),
                 }))
             }
             RemoteRead::Present { etag, ciphertext } => {
@@ -160,7 +168,7 @@ impl Exchange {
                     self.local = self.local.adopted(&remote, &self.actor, now)?;
                     self.base = remote.clone();
                 }
-                (self.remote_prior, self.local_choice) =
+                (self.remote_prior, self.local_choice, self.folds) =
                     self.local.align_hosts(&mut self.base, &mut remote)?;
                 self.remote = Some(remote.clone());
                 self.etag = Some(etag);
@@ -208,6 +216,7 @@ impl Exchange {
                 document: merged,
                 etag: etag.clone(),
                 summary,
+                folds: self.folds.clone(),
             }));
         }
         let ciphertext = merged.encrypt(password, now)?;
@@ -217,6 +226,7 @@ impl Exchange {
             ciphertext,
             condition: PublicationCondition::Match(etag.clone()),
             summary,
+            folds: self.folds.clone(),
         }))
     }
     /// Resolve an ambiguous merge by selecting one complete configuration.
@@ -265,23 +275,40 @@ impl Exchange {
                 value: None,
             });
         }
-        if let (Some(a), Some(b)) = (
+        // Command history is never deleted by a direction choice: it keeps its clear-epoch
+        // CRDT on both sides. A side without history contributes nothing, but it must not
+        // turn the unit into a tombstone — the document validator rejects one, and the
+        // device that has no history of its own still has to receive the cloud's.
+        let history = match (
             self.local
                 .items
                 .iter()
                 .find(|i| i.id == super::super::HISTORY),
             remote.items.iter().find(|i| i.id == super::super::HISTORY),
         ) {
-            let history = crate::command_history::merge_sync_payload(
-                projection::history(a)?,
-                projection::history(b)?,
-            )
-            .map_err(|_| SyncError::Invalid)?;
-            if let Some(item) = items.get_mut(super::super::HISTORY) {
-                item.value = Some(Bundle {
-                    records: BTreeMap::from([(super::super::HISTORY.into(), history.to_vec())]),
-                });
+            (Some(a), Some(b)) => Some(
+                crate::command_history::merge_sync_payload(
+                    projection::history(a)?,
+                    projection::history(b)?,
+                )
+                .map_err(|_| SyncError::Invalid)?,
+            ),
+            (Some(only), None) | (None, Some(only)) => {
+                Some(Zeroizing::new(projection::history(only)?.to_vec()))
             }
+            (None, None) => None,
+        };
+        if let Some(history) = history {
+            let item = items
+                .entry(super::super::HISTORY.into())
+                .or_insert_with(|| Item {
+                    id: super::super::HISTORY.into(),
+                    stamp: stamp.clone(),
+                    value: None,
+                });
+            item.value = Some(Bundle {
+                records: BTreeMap::from([(super::super::HISTORY.into(), history.to_vec())]),
+            });
         }
         for item in items.values_mut() {
             item.stamp = stamp.clone();
@@ -306,6 +333,7 @@ impl PendingUpload {
         ciphertext: Vec<u8>,
         etag: EntityTag,
         summary: MergeSummary,
+        folds: BTreeMap<String, String>,
     ) -> Self {
         Self {
             operation,
@@ -313,6 +341,7 @@ impl PendingUpload {
             ciphertext,
             condition: PublicationCondition::Match(etag),
             summary,
+            folds,
         }
     }
     pub(super) fn initial(document: Document, ciphertext: Vec<u8>) -> Self {
@@ -322,6 +351,7 @@ impl PendingUpload {
             ciphertext,
             condition: PublicationCondition::CreateOnly,
             summary: MergeSummary::default(),
+            folds: BTreeMap::new(),
         }
     }
     pub fn collection(&self) -> &str {
@@ -345,6 +375,7 @@ impl PendingUpload {
             document: self.document,
             etag,
             summary: self.summary,
+            folds: self.folds,
         }
     }
 }
@@ -357,5 +388,6 @@ pub(super) fn http_fixture_upload(condition: PublicationCondition) -> PendingUpl
         ciphertext: vec![0x81, 0x93, 0x67],
         condition,
         summary: MergeSummary::default(),
+        folds: BTreeMap::new(),
     }
 }

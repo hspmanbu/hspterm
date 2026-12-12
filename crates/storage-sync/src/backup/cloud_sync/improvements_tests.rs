@@ -246,12 +246,16 @@ fn over_budget_revision_history_prunes_oldest_revisions_instead_of_failing() {
     let fat = "u".repeat(1_500_000);
     let mut hosts = Vec::new();
     for index in 0..3 {
+        // Distinct endpoints: three entries for ONE address, port and user
+        // are one cloud identity, and the exchange would fold two of them
+        // before publishing, which shrinks the live catalog and changes the
+        // byte budget this test is about.
         hosts.push(
             Repository::new(&mut v)
                 .save(
                     HostRecord::new(
                         format!("Budget fixture {index}"),
-                        "budget-fixture.invalid".into(),
+                        format!("budget-fixture-{index}.invalid"),
                         "fixture".into(),
                         AuthMethod::Password,
                     ),
@@ -382,7 +386,7 @@ fn stale_identity_aliases_are_pruned_while_history_bound_aliases_survive() {
         let mut remote = projection::Projection::capture(cloud).unwrap();
         let local =
             projection::Projection::from_snapshot(&Snapshot::capture(vault).unwrap()).unwrap();
-        let (_, aliases) = remote.localize(vault, &local).unwrap();
+        let (_, aliases) = remote.localize(vault, &local, &BTreeMap::new()).unwrap();
         serde_json::from_slice::<std::collections::BTreeMap<String, String>>(aliases.as_slice())
             .unwrap()
     };
@@ -517,15 +521,20 @@ fn sync_owned_bookkeeping_churn_is_not_a_source_change() {
     let mut v = vault(dir.path(), "bookkeeping.vault");
     let h = host(&mut v, "Bookkeeping fixture");
     journal::enable(&mut v).unwrap();
-    let baseline = Baseline::load(&v, COLLECTION, NOW).unwrap();
-    let proposal = baseline.capture_local(&v, NOW + 1).unwrap();
+    // `enable`, the journal rebase and the host saves below all stamp against
+    // the REAL clock, and a journal whose clock runs more than 24h ahead of
+    // it fails closed (Clock -> Storage(Format) inside the save trigger). So
+    // this test must run on the real clock, not on the fixed fixture NOW.
+    let now = journal::now_millis().unwrap();
+    let baseline = Baseline::load(&v, COLLECTION, now).unwrap();
+    let proposal = baseline.capture_local(&v, now + 1).unwrap();
     // The journal row is rewritten with a fresh clock and pending set for the
     // SAME actor, exactly like sync-owned bookkeeping churn landing between
     // the capture and the source re-check. No configuration record changed,
     // so the frozen source comparison must still accept the proposal.
-    let restamped = journal::rebase_record(&v, None, NOW + 5).unwrap();
+    let restamped = journal::rebase_record(&v, None, now + 5).unwrap();
     v.put(journal::RECORD, &restamped).unwrap();
-    baseline.ensure_current(&v, &proposal, NOW + 6).unwrap();
+    baseline.ensure_current(&v, &proposal, now + 6).unwrap();
     // A real local edit still breaks the frozen source revision: relaxing the
     // journal comparison only removed self-excitation, not edit detection.
     let saved = Repository::new(&mut v).host(&h.id).unwrap().unwrap();
@@ -533,7 +542,7 @@ fn sync_owned_bookkeeping_churn_is_not_a_source_change() {
     edited.name = "Real user edit".into();
     Repository::new(&mut v).save(edited, None).unwrap();
     assert!(matches!(
-        baseline.ensure_current(&v, &proposal, NOW + 7),
+        baseline.ensure_current(&v, &proposal, now + 7),
         Err(SyncError::Changed)
     ));
 }
@@ -774,4 +783,305 @@ fn rotated_snapshot_rollback_reports_the_remote_race_not_a_source_change() {
         Err(other) => panic!("expected RemoteMoved, got {other:?}"),
         Ok(_) => panic!("an absent snapshot must not restore"),
     }
+}
+
+fn own_host(v: &mut Vault, name: &str, address: &str, secret: &str) -> HostRecord {
+    Repository::new(v)
+        .save(
+            HostRecord::new(
+                name.into(),
+                address.into(),
+                "fixture".into(),
+                AuthMethod::Password,
+            ),
+            Some(Credential {
+                secret: secret.into(),
+                passphrase: None,
+            }),
+        )
+        .unwrap()
+}
+fn remember(v: &mut Vault, host: &str, texts: &[&str]) {
+    HistoryRepository::new(v)
+        .record_qualified_batch(host, texts)
+        .unwrap();
+}
+const PW: &[u8] = b"synthetic-sync";
+const HISTORY: &str = "config-command-history-v1";
+/// One full exchange on `v` against the shared cloud: read, choose `direction` for
+/// both-modified units, apply, and remember the publication. Returns whether the
+/// round published a new document.
+fn exchange_round(
+    v: &mut Vault,
+    cloud: &mut Option<(EntityTag, Vec<u8>)>,
+    now: u64,
+    direction: Divergence,
+) -> bool {
+    let baseline = match Baseline::load(v, COLLECTION, now) {
+        Ok(baseline) => baseline,
+        Err(error) => panic!("baseline load failed: {error:?}"),
+    };
+    let proposal = match baseline.capture_local(v, now + 1) {
+        Ok(proposal) => proposal,
+        Err(error) => panic!("capture failed: {error:?}"),
+    };
+    let mut exchange = Exchange::new(&proposal, baseline.document());
+    let read = match cloud {
+        None => RemoteRead::Missing,
+        Some((etag, ciphertext)) => RemoteRead::Present {
+            etag: etag.clone(),
+            ciphertext: ciphertext.clone(),
+        },
+    };
+    let mut step = exchange.accept_read(read, PW, now + 2, false).unwrap();
+    if !step.summary().diverged.is_empty() {
+        step = exchange.resolve_divergence(direction, PW, now + 3).unwrap();
+    }
+    match step {
+        ExchangeStep::Upload(upload) => {
+            let ciphertext = upload.ciphertext().to_vec();
+            let etag = EntityTag::parse(&format!("\"revision-{now}\"")).unwrap();
+            let acknowledged = upload.acknowledge(etag.clone());
+            baseline
+                .prepare_acknowledged(v, &proposal, &acknowledged, now + 4)
+                .unwrap()
+                .commit(v)
+                .unwrap();
+            *cloud = Some((etag, ciphertext));
+            true
+        }
+        ExchangeStep::AlreadyCurrent(acknowledged) => {
+            baseline
+                .prepare_acknowledged(v, &proposal, &acknowledged, now + 4)
+                .unwrap()
+                .commit(v)
+                .unwrap();
+            false
+        }
+        ExchangeStep::References(_) => panic!("the fixture must not need reference repair"),
+    }
+}
+fn pending_units(v: &Vault) -> Vec<String> {
+    let journal: serde_json::Value =
+        serde_json::from_slice(&v.get(journal::RECORD).unwrap().unwrap()).unwrap();
+    journal["pending"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect()
+}
+fn identity_aliases(v: &Vault) -> BTreeMap<String, String> {
+    serde_json::from_slice(&v.get(super::reconciliation::IDENTITIES).unwrap().unwrap()).unwrap()
+}
+fn acknowledged_history(v: &Vault) -> String {
+    let ledger: Ledger = serde_json::from_slice(&v.get(LEDGER).unwrap().unwrap()).unwrap();
+    let document = ledger.document.into_document();
+    let raw = document
+        .items
+        .iter()
+        .find(|i| i.id == HISTORY)
+        .and_then(|i| i.value.as_ref())
+        .and_then(|bundle| bundle.records.get(HISTORY))
+        .unwrap();
+    String::from_utf8_lossy(raw).into_owned()
+}
+
+/// Two host entries for one server (same address, port and user) are one cloud
+/// identity: every reader folds the later entry into the first. The fold removes
+/// the entry, but its command-history section stays in the device's own records.
+/// Without a persisted alias for that fold the next capture could not reproduce the
+/// acknowledged history unit and every later exchange on this device failed with
+/// `Changed` ("source_changed"), starting with the periodic check after the sync
+/// that looked successful.
+#[test]
+fn same_endpoint_entries_fold_without_a_permanent_source_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = vault(dir.path(), "fold-creator.vault");
+    let first = own_host(&mut a, "same server A", "10.0.0.11", "synthetic-a");
+    let second = own_host(&mut a, "same server B", "10.0.0.11", "synthetic-b");
+    let other = own_host(&mut a, "other server", "10.0.0.12", "synthetic-o");
+    remember(&mut a, &first.id, &["ls -la", "df -h"]);
+    remember(&mut a, &second.id, &["uptime", "free -m"]);
+    remember(&mut a, &other.id, &["systemctl status nginx"]);
+    journal::enable(&mut a).unwrap();
+    let mut cloud = None;
+    assert!(exchange_round(
+        &mut a,
+        &mut cloud,
+        NOW,
+        Divergence::PreferLocal
+    ));
+    assert_eq!(Repository::new(&mut a).list().unwrap().len(), 3);
+    // Re-reading its own publication folds the duplicate entry and republishes.
+    assert!(exchange_round(
+        &mut a,
+        &mut cloud,
+        NOW + 10_000,
+        Divergence::PreferLocal
+    ));
+    let hosts = Repository::new(&mut a).list().unwrap();
+    let same_endpoint: Vec<_> = hosts.iter().filter(|h| h.address == "10.0.0.11").collect();
+    assert_eq!(same_endpoint.len(), 1, "one entry keeps the endpoint");
+    let survivor = same_endpoint[0].id.clone();
+    let folded = [&first.id, &second.id]
+        .into_iter()
+        .find(|id| **id != survivor)
+        .unwrap();
+    assert_eq!(
+        identity_aliases(&a).get(folded).map(String::as_str),
+        Some(survivor.as_str()),
+        "the fold must be remembered as a host identity alias"
+    );
+    // The device stays synchronizable and nothing is left to publish.
+    assert!(!exchange_round(
+        &mut a,
+        &mut cloud,
+        NOW + 20_000,
+        Divergence::PreferLocal
+    ));
+    assert!(pending_units(&a).is_empty());
+    // The folded entry's commands remain part of the acknowledged history.
+    let history = acknowledged_history(&a);
+    for command in ["ls -la", "df -h", "uptime", "free -m"] {
+        assert!(history.contains(command), "history keeps {command}");
+    }
+    assert_eq!(
+        Repository::new(&mut a).list().unwrap().len(),
+        2,
+        "the other hosts are untouched"
+    );
+}
+
+/// A whole-direction choice never deletes command history. A device without any
+/// history of its own that kept its local configuration used to turn the cloud's
+/// history unit into a tombstone, which the document validator rejects: the choice
+/// failed with `Invalid` and surfaced as a password/data mismatch.
+#[test]
+fn local_direction_on_a_device_without_history_keeps_the_cloud_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = vault(dir.path(), "history-peer.vault");
+    let peer = own_host(&mut a, "peer", "10.0.0.21", "synthetic-peer");
+    remember(&mut a, &peer.id, &["ls -la"]);
+    journal::enable(&mut a).unwrap();
+    let mut cloud = None;
+    exchange_round(&mut a, &mut cloud, NOW, Divergence::PreferLocal);
+    let mut b = vault(dir.path(), "no-history.vault");
+    let own = own_host(&mut b, "own", "10.0.0.22", "synthetic-own");
+    journal::enable(&mut b).unwrap();
+    exchange_round(&mut b, &mut cloud, NOW + 10_000, Divergence::PreferLocal);
+    // The local configuration won and the cloud's history arrived with it.
+    assert!(Repository::new(&mut b).host(&own.id).unwrap().is_some());
+    assert!(Repository::new(&mut b).host(&peer.id).unwrap().is_none());
+    assert!(acknowledged_history(&b).contains("ls -la"));
+    let raw = HistoryRepository::new(&mut b).export_payload().unwrap();
+    assert!(std::str::from_utf8(&raw).unwrap().contains("ls -la"));
+    // ... and the device stays consistent with what it published.
+    assert!(!exchange_round(
+        &mut b,
+        &mut cloud,
+        NOW + 20_000,
+        Divergence::PreferLocal
+    ));
+    assert!(pending_units(&b).is_empty());
+}
+
+/// The acknowledged ledger must equal what the next local capture produces. The
+/// apply always materializes a unit in this device's own representation (identity
+/// aliases, canonical record serialization). If that differs from the bytes the
+/// publisher stored, the unit stays pending in the journal: the next exchange
+/// publishes the materialized form and the dataset settles. Before, such a unit
+/// read as an unjournaled local edit at the next capture and every later exchange
+/// on this device failed with `Changed` ("source_changed").
+#[test]
+fn materialized_representation_drift_is_published_instead_of_failing_forever() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = vault(dir.path(), "publisher.vault");
+    let shared = own_host(&mut a, "shared", "10.0.0.31", "synthetic-shared");
+    remember(&mut a, &shared.id, &["ls -la"]);
+    journal::enable(&mut a).unwrap();
+    let mut cloud = None;
+    exchange_round(&mut a, &mut cloud, NOW, Divergence::PreferLocal);
+    let (etag, ciphertext) = cloud.clone().unwrap();
+
+    // A publisher that stored a valid but non-canonical serialization of the host.
+    let mut published = decrypt(&ciphertext);
+    {
+        let item = published
+            .items
+            .iter_mut()
+            .find(|i| i.id == shared.id)
+            .unwrap();
+        let bundle = item.value.as_mut().unwrap();
+        let raw = bundle.records.get(&shared.id).unwrap().clone();
+        let mut spaced = Vec::new();
+        for (index, byte) in raw.iter().enumerate() {
+            if index > 0 && *byte == b'"' && raw[index - 1] == b',' {
+                spaced.push(b' ');
+            }
+            spaced.push(*byte);
+        }
+        assert_ne!(spaced, *raw);
+        bundle.records.insert(shared.id.clone(), spaced);
+    }
+    let ciphertext = published.encrypt(PW, NOW + 10).unwrap();
+
+    let mut b = vault(dir.path(), "adopting-desktop.vault");
+    journal::enable(&mut b).unwrap();
+    let baseline = Baseline::load(&b, COLLECTION, NOW + 20_000).unwrap();
+    let proposal = baseline.capture_local(&b, NOW + 20_001).unwrap();
+    let mut exchange = Exchange::new(&proposal, baseline.document());
+    let acknowledged = match exchange
+        .accept_read(
+            RemoteRead::Present {
+                etag: etag.clone(),
+                ciphertext,
+            },
+            PW,
+            NOW + 20_002,
+            false,
+        )
+        .unwrap()
+    {
+        ExchangeStep::AlreadyCurrent(acknowledged) => acknowledged,
+        _ => panic!("a fresh device adopts the cloud without a direction"),
+    };
+    baseline
+        .prepare_acknowledged(&b, &proposal, &acknowledged, NOW + 20_003)
+        .unwrap()
+        .commit(&mut b)
+        .unwrap();
+    assert_eq!(
+        pending_units(&b),
+        vec![shared.id.clone()],
+        "the materialized form is a pending local representation"
+    );
+    // The device stays synchronizable, publishes its form, and then settles.
+    assert!(exchange_round(
+        &mut b,
+        &mut cloud,
+        NOW + 30_000,
+        Divergence::PreferLocal
+    ));
+    assert!(pending_units(&b).is_empty());
+    assert!(!exchange_round(
+        &mut b,
+        &mut cloud,
+        NOW + 40_000,
+        Divergence::PreferLocal
+    ));
+    exchange_round(&mut a, &mut cloud, NOW + 50_000, Divergence::PreferLocal);
+    assert!(!exchange_round(
+        &mut a,
+        &mut cloud,
+        NOW + 60_000,
+        Divergence::PreferLocal
+    ));
+    assert_eq!(Repository::new(&mut a).list().unwrap().len(), 1);
+    // Nothing was lost on the way: the command history arrived on both devices.
+    assert!(acknowledged_history(&a).contains("ls -la"));
+    assert!(acknowledged_history(&b).contains("ls -la"));
+}
+fn decrypt(ciphertext: &[u8]) -> Document {
+    Document::decrypt(ciphertext, PW, COLLECTION, NOW + 5).unwrap()
 }

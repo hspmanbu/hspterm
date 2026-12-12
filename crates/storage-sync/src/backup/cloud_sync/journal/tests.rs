@@ -189,20 +189,28 @@ fn cloud_ack_observes_remote_clock_retires_pending_atomically_and_does_not_trigg
     assert!(stamp.unix_ms >= now + 1000);
     assert!(stamp > merged.items.iter().map(|i| &i.stamp).max().unwrap().clone());
 }
+/// An edit that is reverted before the apply leaves the configuration
+/// byte-identical to the frozen proposal. The two saves restamped the journal
+/// row twice, but that row is sync-owned bookkeeping compared by ACTOR, not by
+/// bytes: a restamp alone is not a source change. The proposal therefore stays
+/// valid, and its apply retires the pending stamps in the same transaction as
+/// the ledger. A restamp that reflects a REAL edit is still retired, by the
+/// frozen source revision.
 #[test]
-fn edits_then_revert_to_same_bytes_still_retire_a_proposal_through_the_journal_cas() {
+fn edits_then_revert_to_same_bytes_keep_the_proposal_and_a_real_edit_retires_it() {
     let root = tempfile::tempdir().unwrap();
     let mut v = vault(root.path());
     let h = host(&mut v);
     enable(&mut v).unwrap();
     let now = now_millis().unwrap();
-    let baseline = Baseline::load(&v, "0123456789abcdef0123456789abcdef", now).unwrap();
+    let collection = "0123456789abcdef0123456789abcdef";
+    let baseline = Baseline::load(&v, collection, now).unwrap();
     let proposal = baseline.capture_local(&v, now).unwrap();
     let original = v.get(&h.id).unwrap().unwrap();
     let mut changed = h.clone();
     changed.note = "intervening mutation".into();
     Repository::new(&mut v).save(changed, None).unwrap();
-    Repository::new(&mut v).save(h, None).unwrap();
+    Repository::new(&mut v).save(h.clone(), None).unwrap();
     assert!(
         v.get(&serde_json::from_slice::<HostRecord>(&original).unwrap().id)
             .unwrap()
@@ -210,6 +218,31 @@ fn edits_then_revert_to_same_bytes_still_retire_a_proposal_through_the_journal_c
             .as_slice()
             == original.as_slice()
     );
+    assert!(
+        raw(&v).as_slice() != proposal.journal.as_ref().unwrap().as_slice(),
+        "the two saves restamped the journal row"
+    );
+    assert!(!read(&v).pending.is_empty());
+    baseline
+        .prepare_apply(
+            &v,
+            &proposal,
+            proposal.document(),
+            None,
+            now_millis().unwrap(),
+        )
+        .unwrap()
+        .commit(&mut v)
+        .unwrap();
+    assert!(read(&v).pending.is_empty());
+    // The edit is NOT reverted: the frozen source revision no longer matches.
+    let now = now_millis().unwrap();
+    let baseline = Baseline::load(&v, collection, now).unwrap();
+    let proposal = baseline.capture_local(&v, now).unwrap();
+    let mut edited = Repository::new(&mut v).host(&h.id).unwrap().unwrap();
+    edited.note = "intervening mutation".into();
+    Repository::new(&mut v).save(edited, None).unwrap();
+    assert!(!read(&v).pending.is_empty());
     assert!(matches!(
         baseline.prepare_apply(
             &v,

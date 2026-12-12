@@ -808,11 +808,12 @@ impl Baseline {
         if acknowledged.operation != proposal.operation {
             return Err(SyncError::Changed);
         }
-        self.prepare_apply(
+        self.prepare_apply_folded(
             vault,
             proposal,
             &acknowledged.document,
             Some(acknowledged.etag.clone()),
+            &acknowledged.folds,
             now,
         )
     }
@@ -896,12 +897,27 @@ impl Baseline {
     /// The caller only prepares this after the provider has acknowledged a
     /// conditional publication, or after deciding that downloaded content needs
     /// no publication. Never acknowledge a rejected/unknown PUT as committed.
+    /// Test seam for a publication that folded no host entry.
+    #[cfg(test)]
     fn prepare_apply(
         &self,
         vault: &Vault,
         proposal: &LocalProposal,
         merged: &Document,
         etag: Option<EntityTag>,
+        now: u64,
+    ) -> Result<ApplyPlan> {
+        self.prepare_apply_folded(vault, proposal, merged, etag, &BTreeMap::new(), now)
+    }
+    /// `folds` are the host entries the exchange merged into another cloud
+    /// identity with the same endpoint; see [`projection::Projection::localize`].
+    fn prepare_apply_folded(
+        &self,
+        vault: &Vault,
+        proposal: &LocalProposal,
+        merged: &Document,
+        etag: Option<EntityTag>,
+        folds: &BTreeMap<String, String>,
         now: u64,
     ) -> Result<ApplyPlan> {
         if vault.instance_id() != self.scope
@@ -941,7 +957,7 @@ impl Baseline {
         }
         let local = projection::Projection::from_snapshot(&current)?;
         let mut remote = merged.projection();
-        let identities = remote.localize(vault, &local)?;
+        let identities = remote.localize(vault, &local, folds)?;
         let incoming = remote.snapshot()?;
         // Only changed units get the restore path's independent credential IDs;
         // unchanged hosts retain their exact local records and active identity.
@@ -963,6 +979,14 @@ impl Baseline {
             &selected,
         )
         .map_err(backup_error)?;
+        // The ledger must equal what the next local capture produces. A unit the apply
+        // materializes differently from the acknowledged bytes stays pending in the
+        // journal, so the next exchange publishes that form instead of reporting an
+        // unjournaled source change on every attempt.
+        let drifted = match &journal {
+            Some(_) => reconciliation::materialized_drift(&prepared, &identities.1, merged)?,
+            None => Vec::new(),
+        };
         let next = json(&LedgerRef {
             version: 1,
             actor: &self.actor,
@@ -980,7 +1004,7 @@ impl Baseline {
                 next,
                 journal
                     .map(|j| {
-                        j.acknowledged(merged)
+                        j.acknowledged(merged, &drifted, now)
                             .map(|raw| (journal_raw, Arc::new(raw)))
                     })
                     .transpose()?,

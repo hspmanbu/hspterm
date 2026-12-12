@@ -18,11 +18,22 @@ struct Dav {
     /// When armed, a PUT is stored but its response is never written: the
     /// cloud write happened, the client only knows the outcome is unknown.
     blackhole: std::sync::atomic::AtomicBool,
+    /// Every request's method and target, to assert the exact object path.
+    requests: std::sync::Mutex<Vec<(String, String)>>,
+}
+fn new_dav() -> Dav {
+    Dav {
+        store: std::sync::Mutex::new(None),
+        collection: std::sync::Mutex::new(false),
+        hostile: std::sync::atomic::AtomicBool::new(false),
+        blackhole: std::sync::atomic::AtomicBool::new(false),
+        requests: std::sync::Mutex::new(Vec::new()),
+    }
 }
 
 async fn read_request(
     stream: &mut TcpStream,
-) -> Result<(String, Vec<(String, String)>, Vec<u8>), Error> {
+) -> Result<(String, String, Vec<(String, String)>, Vec<u8>), Error> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -59,7 +70,8 @@ async fn read_request(
     }
     body.truncate(content_length);
     let method = request.split(' ').next().unwrap_or_default().to_string();
-    Ok((method, headers, body))
+    let target = request.split(' ').nth(1).unwrap_or_default().to_string();
+    Ok((method, target, headers, body))
 }
 
 async fn serve(listener: TcpListener, state: std::sync::Arc<Dav>) {
@@ -76,7 +88,12 @@ async fn serve(listener: TcpListener, state: std::sync::Arc<Dav>) {
 }
 
 async fn handle(stream: &mut TcpStream, state: std::sync::Arc<Dav>) -> Result<(), Error> {
-    let (method, headers, body) = read_request(stream).await?;
+    let (method, target, headers, body) = read_request(stream).await?;
+    state
+        .requests
+        .lock()
+        .unwrap()
+        .push((method.clone(), target));
     let header = |name: &str| {
         headers
             .iter()
@@ -377,12 +394,7 @@ async fn two_devices_converge_through_the_real_driver() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let root = format!("http://127.0.0.1:{port}/dav/");
-    let state = std::sync::Arc::new(Dav {
-        store: std::sync::Mutex::new(None),
-        collection: std::sync::Mutex::new(false),
-        hostile: std::sync::atomic::AtomicBool::new(false),
-        blackhole: std::sync::atomic::AtomicBool::new(false),
-    });
+    let state = std::sync::Arc::new(new_dav());
     tokio::spawn(serve(listener, state.clone()));
     let path_a = dir.path().join("device-a.vault");
     let path_b = dir.path().join("device-b.vault");
@@ -477,12 +489,7 @@ async fn fresh_device_without_local_content_adopts_the_cloud_without_a_direction
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let root = format!("http://127.0.0.1:{port}/dav/");
-    let state = std::sync::Arc::new(Dav {
-        store: std::sync::Mutex::new(None),
-        collection: std::sync::Mutex::new(false),
-        hostile: std::sync::atomic::AtomicBool::new(false),
-        blackhole: std::sync::atomic::AtomicBool::new(false),
-    });
+    let state = std::sync::Arc::new(new_dav());
     tokio::spawn(serve(listener, state.clone()));
     let path_a = dir.path().join("desktop.vault");
     let path_b = dir.path().join("phone.vault");
@@ -552,12 +559,7 @@ async fn fresh_device_with_local_hosts_still_asks_for_a_direction() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let root = format!("http://127.0.0.1:{port}/dav/");
-    let state = std::sync::Arc::new(Dav {
-        store: std::sync::Mutex::new(None),
-        collection: std::sync::Mutex::new(false),
-        hostile: std::sync::atomic::AtomicBool::new(false),
-        blackhole: std::sync::atomic::AtomicBool::new(false),
-    });
+    let state = std::sync::Arc::new(new_dav());
     tokio::spawn(serve(listener, state.clone()));
     let path_a = dir.path().join("desktop.vault");
     let path_b = dir.path().join("laptop.vault");
@@ -617,12 +619,7 @@ async fn remembered_direction_replays_after_an_unconfirmed_publication() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let root = format!("http://127.0.0.1:{port}/dav/");
-    let state = std::sync::Arc::new(Dav {
-        store: std::sync::Mutex::new(None),
-        collection: std::sync::Mutex::new(false),
-        hostile: std::sync::atomic::AtomicBool::new(false),
-        blackhole: std::sync::atomic::AtomicBool::new(false),
-    });
+    let state = std::sync::Arc::new(new_dav());
     tokio::spawn(serve(listener, state.clone()));
     let path_a = dir.path().join("desktop.vault");
     let path_b = dir.path().join("phone.vault");
@@ -723,12 +720,7 @@ async fn remembered_direction_does_not_outlive_a_changed_local_source() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let root = format!("http://127.0.0.1:{port}/dav/");
-    let state = std::sync::Arc::new(Dav {
-        store: std::sync::Mutex::new(None),
-        collection: std::sync::Mutex::new(false),
-        hostile: std::sync::atomic::AtomicBool::new(false),
-        blackhole: std::sync::atomic::AtomicBool::new(false),
-    });
+    let state = std::sync::Arc::new(new_dav());
     tokio::spawn(serve(listener, state.clone()));
     let path_a = dir.path().join("desktop.vault");
     let path_b = dir.path().join("phone.vault");
@@ -854,12 +846,7 @@ async fn concurrent_publisher_reports_remote_changed_and_retry_converges() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let root = format!("http://127.0.0.1:{port}/dav/");
-    let dav = std::sync::Arc::new(Dav {
-        store: std::sync::Mutex::new(None),
-        collection: std::sync::Mutex::new(false),
-        hostile: std::sync::atomic::AtomicBool::new(false),
-        blackhole: std::sync::atomic::AtomicBool::new(false),
-    });
+    let dav = std::sync::Arc::new(new_dav());
     tokio::spawn(serve(listener, dav.clone()));
     let path_a = dir.path().join("busy-peer.vault");
     let path_b = dir.path().join("racing-local.vault");
@@ -932,4 +919,411 @@ async fn concurrent_publisher_reports_remote_changed_and_retry_converges() {
     crate::configuration_sync::close(b.owner.clone())
         .await
         .unwrap();
+}
+
+// ===== One dataset behind several spellings of the WebDAV root =====
+const SYNC_PASSWORD: &str = "probe-sync-password";
+
+/// Save the target exactly as the settings form does: the object URL derived
+/// from the typed root (`deriveWebDavObject` keeps a typed trailing slash) and
+/// the v2 collection derived from the root's path only. `legacy_collection`
+/// stores a pre-v2 dataset id the way an older version saved it. Returns the
+/// stored collection.
+fn save_root(root: &str, legacy_collection: Option<&str>, confirm: bool) -> String {
+    crate::api::with_vault(|v| {
+        let view = hspterm_storage_sync::cloud_sync::settings::load(v)?;
+        let view: serde_json::Value = serde_json::to_value(&view)?;
+        let base = if root.ends_with('/') {
+            root.to_string()
+        } else {
+            format!("{root}/")
+        };
+        let proposal = json!({
+            "vault_scope": view["vault_scope"],
+            "revision": view["revision"],
+            "target": {
+                "enabled": true,
+                "endpoint": format!("{base}hspterm/config.hspterm"),
+                "collection": legacy_collection.unwrap_or("0123456789abcdef0123456789abcdef"),
+                "authenticate": false,
+                "timeout_seconds": 30,
+                "proxy": null
+            },
+            "derive_collection": if legacy_collection.is_some() { None } else { Some(root) },
+            "secrets": {
+                "sync_password": SYNC_PASSWORD,
+                "webdav": {"action": "remove"},
+                "proxy": {"action": "remove"}
+            },
+            "confirm_target_change": confirm
+        });
+        let proposal: hspterm_storage_sync::cloud_sync::settings::Proposal =
+            serde_json::from_str(&proposal.to_string())
+                .map_err(|_| anyhow::anyhow!("bad proposal"))?;
+        let saved = hspterm_storage_sync::cloud_sync::settings::save(v, proposal)?;
+        Ok(saved
+            .target
+            .map(|target| target.collection)
+            .unwrap_or_default())
+    })
+    .unwrap()
+}
+/// The pre-v2 dataset id: label + the FULL normalized root + password, so two
+/// spellings of one root (domain vs intranet address) selected two datasets.
+fn legacy_collection(root: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let normalized = if root.ends_with('/') {
+        root.to_string()
+    } else {
+        format!("{root}/")
+    };
+    let mut hash = Sha256::new();
+    hash.update(b"HSPTerm collection v1\0");
+    hash.update(normalized.as_bytes());
+    hash.update([0]);
+    hash.update(SYNC_PASSWORD.as_bytes());
+    hash.finalize()
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+fn fixture<T>(result: Result<T, impl std::fmt::Debug>) -> T {
+    result.unwrap_or_else(|error| panic!("fixture failed: {error:?}"))
+}
+fn with_vault<T>(f: impl FnOnce(&mut hspterm_storage_sync::Vault) -> T) -> T {
+    crate::api::with_vault(|vault| Ok(f(vault))).unwrap()
+}
+fn new_host(
+    name: &str,
+    address: &str,
+    user: &str,
+    auth: hspterm_storage_sync::AuthMethod,
+) -> hspterm_storage_sync::HostRecord {
+    let mut host =
+        hspterm_storage_sync::HostRecord::new(name.into(), address.into(), user.into(), auth);
+    host.note = format!("note {name}");
+    host
+}
+fn save_host(
+    host: hspterm_storage_sync::HostRecord,
+    secret: &str,
+) -> hspterm_storage_sync::HostRecord {
+    with_vault(|vault| {
+        use hspterm_storage_sync::{Credential, Repository};
+        fixture(Repository::new(vault).save(
+            host,
+            Some(Credential {
+                secret: secret.into(),
+                passphrase: None,
+            }),
+        ))
+    })
+}
+fn remember(host: &str, texts: &[&str]) {
+    with_vault(|vault| {
+        fixture(
+            hspterm_storage_sync::command_history::HistoryRepository::new(vault)
+                .record_qualified_batch(host, texts),
+        )
+    });
+}
+fn host_names() -> std::collections::BTreeMap<String, String> {
+    with_vault(|vault| {
+        use hspterm_storage_sync::Repository;
+        fixture(Repository::new(vault).list())
+            .into_iter()
+            .map(|host| (host.name, host.address))
+            .collect()
+    })
+}
+fn raw_history() -> String {
+    with_vault(|vault| {
+        String::from_utf8_lossy(&vault.get("config-command-history-v1").unwrap().unwrap())
+            .into_owned()
+    })
+}
+fn identity_aliases() -> String {
+    with_vault(|vault| {
+        String::from_utf8_lossy(
+            &vault
+                .get("local-cloud-sync-host-identities-v1")
+                .unwrap()
+                .unwrap(),
+        )
+        .into_owned()
+    })
+}
+
+/// One full round through the real driver must end committed without an error.
+async fn expect_committed(label: &str, device: &mut Device, rounds: usize, direction: &str) {
+    for round in 1..=rounds {
+        let state = sync_round_toward(device, direction)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{label} round {round} failed: {error} | status={}",
+                    status(&device.owner)
+                )
+            });
+        assert_eq!(
+            state["phase"], "committed",
+            "{label} round {round} did not commit: {state}"
+        );
+        assert!(
+            state["error"].is_null(),
+            "{label} round {round} reported an error: {state}"
+        );
+    }
+}
+async fn close(device: &mut Device) {
+    crate::configuration_sync::close(device.owner.clone())
+        .await
+        .unwrap();
+    device.operation = None;
+}
+async fn open_at(path: &std::path::Path) -> Device {
+    unlock(path).await;
+    open_device().await
+}
+
+/// Desktop A created the dataset (root spelled without a trailing slash) and
+/// holds TWO entries for one server, both with command history. Desktop B is
+/// the second desktop: its root is another spelling of the same collection and
+/// its target was first saved by a pre-v2 version. The third vault is a fresh
+/// device joining the dataset.
+///
+/// Root spellings are equivalent everywhere: the derived object URL never
+/// grows a double slash, one MKCOL per device confirms the collection, the
+/// same dataset is selected, and no device ever ends in `source_changed`.
+async fn three_devices_one_dataset(
+    root_a: &str,
+    root_b: &str,
+    root_c: &str,
+    b_direction: &str,
+    dav: Option<std::sync::Arc<Dav>>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path_a = dir.path().join("device-a.vault");
+    let path_b = dir.path().join("device-b.vault");
+    let path_c = dir.path().join("device-c.vault");
+    let commands = [
+        "ls -la",
+        "df -h",
+        "uptime",
+        "free -m",
+        "systemctl status nginx",
+        "cat /etc/hosts",
+    ];
+
+    // Desktop A: two entries for one server, both used, plus a second server.
+    unlock(&path_a).await;
+    let first = save_host(
+        new_host(
+            "prod-direct",
+            "10.0.0.11",
+            "root",
+            hspterm_storage_sync::AuthMethod::Password,
+        ),
+        "synthetic-pw-1a",
+    );
+    let second = save_host(
+        new_host(
+            "prod-alias",
+            "10.0.0.11",
+            "root",
+            hspterm_storage_sync::AuthMethod::Password,
+        ),
+        "synthetic-pw-1b",
+    );
+    let other = save_host(
+        new_host(
+            "db-2",
+            "10.0.0.12",
+            "dba",
+            hspterm_storage_sync::AuthMethod::Password,
+        ),
+        "synthetic-pw-2",
+    );
+    remember(&first.id, &commands[..2]);
+    remember(&second.id, &commands[2..4]);
+    remember(&other.id, &commands[4..5]);
+    let collection_a = save_root(root_a, None, false);
+    let mut a = open_device().await;
+    expect_committed("A", &mut a, 2, "local").await;
+    // A's second round read its own publication and folded the duplicate entry.
+    // The fold is remembered, so the next capture reproduces the acknowledged
+    // history unit (it used to diverge and fail every later round).
+    let first_exists = with_vault(|vault| {
+        fixture(hspterm_storage_sync::Repository::new(vault).host(&first.id)).is_some()
+    });
+    let (folded, survivor) = if first_exists {
+        (&second, &first)
+    } else {
+        (&first, &second)
+    };
+    assert!(
+        identity_aliases().contains(&format!("\"{}\":\"{}\"", folded.id, survivor.id)),
+        "the fold must be remembered as a host identity alias"
+    );
+    let survivor_name = host_names()
+        .into_iter()
+        .find(|(_, address)| address == "10.0.0.11")
+        .map(|(name, _)| name)
+        .unwrap();
+    close(&mut a).await;
+
+    // Desktop B: own content, and a target first saved with a pre-v2 dataset id.
+    unlock(&path_b).await;
+    let extra = save_host(
+        new_host(
+            "only-b",
+            "10.0.9.9",
+            "b",
+            hspterm_storage_sync::AuthMethod::Password,
+        ),
+        "synthetic-pw-b",
+    );
+    remember(&extra.id, &commands[5..]);
+    save_root(root_b, Some(&legacy_collection(root_b)), false);
+    let collection_b = save_root(root_b, None, true);
+    assert_eq!(
+        collection_b, collection_a,
+        "the root's spelling (host, trailing slash) never selects another dataset"
+    );
+    let mut b = open_at(&path_b).await;
+    expect_committed("B", &mut b, 2, b_direction).await;
+    close(&mut b).await;
+
+    // A fresh device joins: adoption, no direction dialog, no failure.
+    unlock(&path_c).await;
+    assert_eq!(save_root(root_c, None, false), collection_a);
+    let mut c = open_at(&path_c).await;
+    expect_committed("C", &mut c, 3, b_direction).await;
+    close(&mut c).await;
+
+    // Every device syncs again after the others published. Before the fix,
+    // A's next round failed in `prepare` with `source_changed` on every attempt.
+    let mut a = open_at(&path_a).await;
+    expect_committed("A again", &mut a, 3, "local").await;
+    close(&mut a).await;
+    let mut b = open_at(&path_b).await;
+    expect_committed("B again", &mut b, 3, b_direction).await;
+    close(&mut b).await;
+    let mut c = open_at(&path_c).await;
+    expect_committed("C again", &mut c, 2, b_direction).await;
+    close(&mut c).await;
+
+    // All three converged on one entry for the duplicated server, and no
+    // command recorded on any device was lost.
+    unlock(&path_a).await;
+    let hosts_a = host_names();
+    let history_a = raw_history();
+    unlock(&path_b).await;
+    let hosts_b = host_names();
+    let history_b = raw_history();
+    unlock(&path_c).await;
+    let hosts_c = host_names();
+    let history_c = raw_history();
+    // A whole-direction choice is honored for the complete configuration:
+    // "cloud overwrites local" replaces B's own entry, "local overwrites
+    // cloud" replaces the cloud's (its previous version stays in the history
+    // snapshots the dialog announces).
+    let expected: std::collections::BTreeMap<String, String> = if b_direction == "remote" {
+        [
+            (survivor_name.clone(), "10.0.0.11".to_owned()),
+            ("db-2".to_owned(), "10.0.0.12".to_owned()),
+        ]
+        .into_iter()
+        .collect()
+    } else {
+        [("only-b".to_owned(), "10.0.9.9".to_owned())]
+            .into_iter()
+            .collect()
+    };
+    assert_eq!(hosts_a, expected, "desktop A");
+    assert_eq!(hosts_b, expected, "desktop B");
+    assert_eq!(hosts_c, expected, "the new device");
+    for history in [&history_a, &history_b, &history_c] {
+        for command in commands {
+            assert!(history.contains(command), "history keeps {command}");
+        }
+    }
+
+    // The object path is the same for every spelling of the root.
+    if let Some(dav) = dav {
+        let requests = dav.requests.lock().unwrap().clone();
+        assert!(!requests.is_empty());
+        for (method, target) in &requests {
+            assert!(!target.contains("//"), "{method} {target}: doubled slash");
+            match method.as_str() {
+                "GET" | "PUT" => assert_eq!(target, "/dav/jia/hspterm/config.hspterm"),
+                "MKCOL" => assert_eq!(target, "/dav/jia/hspterm"),
+                other => panic!("unexpected {other} {target}"),
+            }
+        }
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(method, _)| method == "MKCOL")
+                .count(),
+            3,
+            "one MKCOL per device, not one per round"
+        );
+    }
+}
+/// A = `http://localhost:PORT/dav/jia` (no trailing slash), B = the SAME host
+/// and path WITH a trailing slash, the new device joins through B's spelling.
+#[tokio::test]
+async fn trailing_slash_of_the_root_never_splits_the_dataset_or_breaks_a_device() {
+    let _guard = serial_guard().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = std::sync::Arc::new(new_dav());
+    tokio::spawn(serve(listener, state.clone()));
+    three_devices_one_dataset(
+        &format!("http://localhost:{port}/dav/jia"),
+        &format!("http://localhost:{port}/dav/jia/"),
+        &format!("http://localhost:{port}/dav/jia/"),
+        "remote",
+        Some(state),
+    )
+    .await;
+}
+
+/// A = domain-style root without a trailing slash; B = the same collection
+/// through the intranet address WITH a trailing slash (the user's second
+/// desktop); the new device uses the intranet spelling too.
+#[tokio::test]
+async fn intranet_root_with_trailing_slash_converges_with_the_domain_root() {
+    let _guard = serial_guard().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = std::sync::Arc::new(new_dav());
+    tokio::spawn(serve(listener, state.clone()));
+    three_devices_one_dataset(
+        &format!("http://localhost:{port}/dav/jia"),
+        &format!("http://127.0.0.1:{port}/dav/jia/"),
+        &format!("http://127.0.0.1:{port}/dav/jia/"),
+        "local",
+        Some(state),
+    )
+    .await;
+}
+
+/// Real-server reproduction, opt-in:
+/// `HSPTERM_REPRO_ROOTS="http://127.0.0.1:18080/dav/jia|http://127.0.0.1:18080/dav/jia/|http://127.0.0.1:18080/dav/jia/"`.
+/// `validation/android-sync-2026-12-11/webdav_server.py --port 18080` serves it
+/// and logs every request line for inspection.
+#[tokio::test]
+#[ignore = "needs a WebDAV server; set HSPTERM_REPRO_ROOTS to run"]
+async fn external_webdav_three_devices_one_dataset() {
+    let _guard = serial_guard().await;
+    let roots: Vec<String> = std::env::var("HSPTERM_REPRO_ROOTS")
+        .expect("HSPTERM_REPRO_ROOTS")
+        .split('|')
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(roots.len(), 3, "three roots: A|B|C");
+    three_devices_one_dataset(&roots[0], &roots[1], &roots[2], "remote", None).await;
 }

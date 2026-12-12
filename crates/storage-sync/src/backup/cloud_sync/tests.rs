@@ -258,8 +258,28 @@ fn two_devices_merge_disjoint_hosts_then_apply_without_a_credential_or_order_res
     let pa = ba.capture_local(&a, NOW).unwrap();
     let pb = bb.capture_local(&b, NOW + 1).unwrap();
     let empty = Document::empty(COLLECTION).unwrap();
-    let (merged, _) = pa.document().merge(&empty, pb.document(), NOW + 2).unwrap();
-    let (reverse, _) = pb.document().merge(&empty, pa.document(), NOW + 2).unwrap();
+    // Each device added its own host, so each side's order preference changed
+    // against the empty shared baseline. That one unit is "modified on both
+    // sides": it is reported for an explicit direction, and until then each
+    // device keeps its OWN order, so the unresolved merges are not identical.
+    // No other unit diverges (the hosts are disjoint, the defaults are equal).
+    let (_, summary) = pa.document().merge(&empty, pb.document(), NOW + 2).unwrap();
+    let (_, reverse_summary) = pb.document().merge(&empty, pa.document(), NOW + 2).unwrap();
+    assert_eq!(summary.diverged.as_slice(), ["catalog-order"]);
+    assert_eq!(reverse_summary.diverged.as_slice(), ["catalog-order"]);
+    assert_eq!(summary.conflicts, 1);
+    assert_eq!(reverse_summary.conflicts, 1);
+    // Once the direction is chosen, both devices compute the byte-identical
+    // merged configuration: device A's order wins, whichever side merges.
+    let (merged, merged_summary) = pa
+        .document()
+        .merge_candidate(&empty, pb.document(), NOW + 2, Divergence::PreferLocal)
+        .unwrap();
+    let (reverse, _) = pb
+        .document()
+        .merge_candidate(&empty, pa.document(), NOW + 2, Divergence::PreferRemote)
+        .unwrap();
+    assert!(merged_summary.diverged.is_empty());
     assert!(encoded(&merged).as_slice() == encoded(&reverse).as_slice());
     apply(&mut a, &ba, &pa, &merged);
     apply(&mut b, &bb, &pb, &merged);
@@ -323,8 +343,19 @@ fn lww_deletions_survive_an_offline_device_and_equal_timestamp_equivocation_is_r
     assert!(encoded(&again).as_slice() == encoded(&merged).as_slice());
     // A device that MODIFIED the host while another device deleted it has no
     // automatic winner: the unit is reported for an explicit direction choice.
+    // The modification is a real content change: a unit whose value still
+    // equals the baseline is "unchanged on this side" whatever its stamp says,
+    // so the other side's deletion would simply be pulled.
     let mut modified = initial.clone();
     let item = modified.items.iter_mut().find(|i| i.id == h.id).unwrap();
+    let mut offline_edit: HostRecord =
+        serde_json::from_slice(item.value.as_ref().unwrap().records[&h.id].as_slice()).unwrap();
+    offline_edit.name = "Edited while offline".into();
+    item.value
+        .as_mut()
+        .unwrap()
+        .records
+        .insert(h.id.clone(), serde_json::to_vec(&offline_edit).unwrap());
     item.stamp = Stamp::next(Some(&item.stamp), ACTOR_B, NOW + 5).unwrap();
     let (divergent, diverged_summary) = modified.merge(&initial, &deleted, NOW + 20).unwrap();
     assert_eq!(diverged_summary.conflicts, 1);
@@ -689,9 +720,13 @@ fn conditional_exchange_uses_frozen_local_changes_and_never_acknowledges_conflic
     let _third = exchange
         .accept_read(RemoteRead::Missing, b"synthetic-sync-key", NOW + 2, false)
         .unwrap();
+    // A fourth read is a REMOTE race (the cloud kept moving between this
+    // operation's verified reads and its conditional PUTs), never `Changed`:
+    // the local source did not change, so nothing may blame it or block the
+    // next interval/manual sync.
     assert!(matches!(
         exchange.accept_read(RemoteRead::Missing, b"synthetic-sync-key", NOW + 3, false),
-        Err(SyncError::Changed)
+        Err(SyncError::RemoteMoved)
     ));
 }
 

@@ -293,6 +293,11 @@ impl PreparedRestore {
     pub fn next_scope(&self) -> &str {
         &self.next_scope
     }
+    /// The exact records this plan is about to materialize, for the sync apply's
+    /// post-commit consistency check. No other caller may inspect candidate plaintext.
+    pub(super) fn records(&self) -> &Records {
+        &self.candidate
+    }
     /// Compile dependent in-memory display policies before the real database
     /// transaction. No candidate Vault or secret payload is sent over FFI.
     pub fn inspect_candidate<T>(&self, f: impl FnOnce(&mut Vault) -> Result<T>) -> Result<T> {

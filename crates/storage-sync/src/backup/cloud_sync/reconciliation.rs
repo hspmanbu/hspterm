@@ -5,6 +5,9 @@ use crate::HostRecord;
 use crate::bookmarks::Bookmark;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// `(document, removed-local-ids, folded local id -> kept cloud id)`.
+type AlignHostsOutcome = (Option<Document>, Option<Document>, BTreeMap<String, String>);
+
 fn host(item: &Item) -> Option<HostRecord> {
     if !crate::repository::valid_id(&item.id, "host") {
         return None;
@@ -128,12 +131,33 @@ pub(super) fn merge_bookmarks(
     Ok((Some(bookmark_bundle(result)?), conflict))
 }
 
+/// The cloud ID that keeps representing an endpoint: the first cloud host with that
+/// endpoint in ID order, or the jump a same-endpoint host collapses into.
+fn canonical_hosts(
+    remote_hosts: &BTreeMap<String, HostRecord>,
+) -> BTreeMap<(String, u16, String), String> {
+    let mut canonical = BTreeMap::new();
+    for h in remote_hosts.values() {
+        let key = endpoint(h);
+        // A jump with the same endpoint can collapse into this group.
+        // Use its cloud ID to avoid turning the route into a self-jump.
+        let id = h
+            .jump_host_id
+            .as_ref()
+            .and_then(|id| remote_hosts.get(id))
+            .filter(|jump| endpoint(jump) == key)
+            .map_or(&h.id, |jump| &jump.id);
+        canonical.entry(key).or_insert_with(|| id.clone());
+    }
+    canonical
+}
+
 impl Document {
     pub(super) fn align_hosts(
         &mut self,
         base: &mut Document,
         remote: &mut Document,
-    ) -> Result<(Option<Document>, Option<Document>)> {
+    ) -> Result<AlignHostsOutcome> {
         let remote_hosts: BTreeMap<_, _> = remote
             .items
             .iter()
@@ -146,21 +170,9 @@ impl Document {
             .filter_map(host)
             .map(|h| (h.id.clone(), h))
             .collect();
-        let mut canonical = BTreeMap::new();
+        let canonical = canonical_hosts(&remote_hosts);
         let mut aliases = BTreeMap::new();
         // The cloud ID remains stable when a new device already has the same endpoint.
-        for h in remote_hosts.values() {
-            let key = endpoint(h);
-            // A jump with the same endpoint can collapse into this group.
-            // Use its cloud ID to avoid turning the route into a self-jump.
-            let id = h
-                .jump_host_id
-                .as_ref()
-                .and_then(|id| remote_hosts.get(id))
-                .filter(|jump| endpoint(jump) == key)
-                .map_or(&h.id, |jump| &jump.id);
-            canonical.entry(key).or_insert_with(|| id.clone());
-        }
         for h in remote_hosts.values() {
             if let Some(id) = canonical.get(&endpoint(h))
                 && *id != h.id
@@ -179,7 +191,7 @@ impl Document {
             }
         }
         if aliases.is_empty() {
-            return Ok((None, None));
+            return Ok((None, None, aliases));
         }
         let prior = remote.clone();
         remote.rebind_hosts(&aliases)?;
@@ -195,7 +207,11 @@ impl Document {
                 *item = incoming.clone();
             }
         }
-        Ok(((prior.items != remote.items).then_some(prior), local_choice))
+        Ok((
+            (prior.items != remote.items).then_some(prior),
+            local_choice,
+            aliases,
+        ))
     }
     fn rebind_hosts(&mut self, aliases: &BTreeMap<String, String>) -> Result<()> {
         let mut rewritten = BTreeMap::<String, Item>::new();
@@ -337,10 +353,18 @@ impl projection::Projection {
         let raw = vault.get_bounded(IDENTITIES, 2 * 1024 * 1024)?;
         self.rebind(&identity_map(raw.as_deref().map(Vec::as_slice))?)
     }
+    /// `folds`: the entries the exchange merged into another cloud identity
+    /// with the same endpoint (local ID -> surviving cloud ID). The apply
+    /// removes such an entry; its command-history section and bookmarks stay
+    /// in this device's own records, so the fold is remembered as an identity
+    /// alias. Without it the next capture could not reproduce the acknowledged
+    /// history unit and read it as an unjournaled edit — `Changed` on every
+    /// later exchange of this device.
     pub(super) fn localize(
         &mut self,
         vault: &Vault,
         local: &projection::Projection,
+        folds: &BTreeMap<String, String>,
     ) -> Result<(Option<Bytes>, Bytes)> {
         let raw = vault.get_bounded(IDENTITIES, 2 * 1024 * 1024)?;
         let mut aliases = identity_map(raw.as_deref().map(Vec::as_slice))?;
@@ -388,6 +412,18 @@ impl projection::Projection {
                 }
             }
         }
+        for (folded, target) in folds {
+            // An adopted duplicate keeps its local ID (paired above); only an
+            // entry the apply really removes stays as history under the cloud ID.
+            if !locals.contains_key(folded)
+                || used.contains(folded)
+                || remotes.contains_key(folded)
+                || !remotes.contains_key(target)
+            {
+                continue;
+            }
+            aliases.insert(folded.clone(), target.clone());
+        }
         // Stale entries can never be consulted again: host IDs are never
         // recycled, only live hosts generate journal mutations, and a host
         // whose command-history section is gone no longer needs its cloud
@@ -410,4 +446,36 @@ impl projection::Projection {
             Arc::new(Zeroizing::new(encode(&aliases)?)),
         ))
     }
+}
+/// Units of an acknowledged document whose form in the configuration this device is
+/// about to materialize differs from the acknowledged bytes: identity folds, a
+/// credential ID allocated on restore, a record re-serialized by the apply that the
+/// publishing device stored verbatim (for example a record written by an older
+/// version). `Document::capture` compares the next local capture with the acknowledged
+/// unit byte-for-byte, so such a unit would read as a local edit that no journal entry
+/// explains and fail every later exchange with `Changed`. The same rule as the capture
+/// decides equality (a completed catalog order is not a change).
+pub(super) fn materialized_drift(
+    candidate: &super::PreparedRestore,
+    identities: &[u8],
+    acknowledged: &Document,
+) -> Result<Vec<String>> {
+    let snapshot = Snapshot {
+        records: candidate.records().clone(),
+        data_version: None,
+    };
+    let mut materialized = projection::Projection::from_snapshot(&snapshot)?;
+    materialized.rebind(&identity_map(Some(identities))?)?;
+    let effective = projection::Projection::from_snapshot(&acknowledged.projection().snapshot()?)?;
+    Ok(acknowledged
+        .items
+        .iter()
+        .filter(|item| item.value.is_some())
+        .filter(|item| {
+            let value = materialized.units.get(&item.id);
+            !(item.value.as_ref() == value
+                || item.id == "catalog-order" && effective.units.get(&item.id) == value)
+        })
+        .map(|item| item.id.clone())
+        .collect())
 }

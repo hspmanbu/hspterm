@@ -92,13 +92,31 @@ impl Journal {
     pub(super) fn stamp(&self, id: &str) -> Result<Stamp> {
         self.pending.get(id).cloned().ok_or(SyncError::Changed)
     }
-    pub(super) fn acknowledged(mut self, document: &Document) -> Result<Zeroizing<Vec<u8>>> {
+    /// Retires every published mutation. `drifted` names acknowledged units whose
+    /// materialized local form differs from the acknowledged bytes: they stay pending
+    /// with a fresh stamp, so the next capture treats them as what they are — a local
+    /// representation the cloud has not seen — and the next exchange publishes it
+    /// instead of failing with `Changed` forever.
+    pub(super) fn acknowledged(
+        mut self,
+        document: &Document,
+        drifted: &[String],
+        now: u64,
+    ) -> Result<Zeroizing<Vec<u8>>> {
         if let Some(latest) = document.items.iter().map(|i| &i.stamp).max()
             && self.clock.as_ref().is_none_or(|old| old < latest)
         {
             self.clock = Some(latest.clone());
         }
         self.pending.clear();
+        for id in drifted {
+            if !projection::allowed_id(id) {
+                return Err(SyncError::Invalid);
+            }
+            let stamp = Stamp::next(self.clock.as_ref(), &self.actor, now)?;
+            self.clock = Some(stamp.clone());
+            self.pending.insert(id.clone(), stamp);
+        }
         self.encode()
     }
 }

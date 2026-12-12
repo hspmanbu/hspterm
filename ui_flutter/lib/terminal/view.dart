@@ -30,6 +30,22 @@ import 'links.dart';
 import 'touch_keybar.dart' show touchShiftModifier;
 import 'typography.dart';
 
+/// Whether [link] has something the workbench can open or locate.
+bool _canOpenLink(TerminalLink link) =>
+    link.canForward ||
+    link.uri != null ||
+    link.remoteFileUri != null ||
+    link.remotePath != null;
+
+/// Label of the menu entry handing [link] to the workbench.
+String _openLinkLabel(TerminalLink link) => link.remoteFileUri != null
+    ? '在关联 SFTP 中定位文件链接'
+    : link.remotePath != null
+    ? '在关联 SFTP 中定位路径…'
+    : link.canForward
+    ? '确认后临时转发'
+    : '确认后打开链接';
+
 class TerminalView extends StatefulWidget {
   const TerminalView({
     super.key,
@@ -105,7 +121,7 @@ class TerminalViewState extends State<TerminalView>
   int? _dragMouseModifiers;
   // Android touch gesture state (stage 2); desktop never enters these paths.
   Timer? _touchLongPress;
-  int? _touchPointer, _pinchPointer, _touchMousePointer;
+  int? _touchPointer, _pinchPointer;
   Point<int>? _touchCell;
   Offset _touchOrigin = Offset.zero,
       _touchLast = Offset.zero,
@@ -113,14 +129,24 @@ class TerminalViewState extends State<TerminalView>
   bool _touchSelecting = false, _touchScrolling = false;
   double _touchScrollCarry = 0, _pinchBaseSize = 0;
   double? _pinchDistance;
-  // Free selection (long press): the pressed cell stays the anchor and is
-  // marked with a start handle while the selection lives.
-  Point<int>? _touchAnchor;
+  // Free selection (long press): the pressed cell is the anchor. The
+  // selection it produces before the finger moves is the base pair below;
+  // the finger lifting on exactly that base is a blank-area long press (the
+  // paste menu), anything wider is a selection (the copy menu). Comparing
+  // the pair instead of the cell keeps a wide (CJK) glyph, whose base spans
+  // two cells, on the paste side.
+  Point<int>? _touchBaseStart, _touchBaseEnd;
+  // Handle drag of a finished selection: the dragged end follows the finger
+  // while the other end (_touchHandleFixed) stays. True while the start
+  // handle is the dragged one, false for the end handle, null when no
+  // handle is held; the offset maps the finger back to the handle's cell.
+  bool? _touchHandleStart;
+  Point<int>? _touchHandleFixed;
+  Offset? _touchHandleOffset;
   // True while a touch gesture is in progress or the selection menu just
   // closed: re-focusing the view must not raise the soft keyboard. Only a
   // plain tap raises it, like every Android text view.
   bool _touchKeyboardSuppressed = false;
-  bool _touchMouseMoved = false;
   Size _cell = const Size(9, 20);
   static const _empty = TextEditingValue(
     text: '\u200b',
@@ -293,7 +319,6 @@ class TerminalViewState extends State<TerminalView>
       _cache.clear();
       _cancelPendingTextKey();
       _touchReset();
-      _touchAnchor = null;
       _ime.reset();
       c.composing = false;
       _preedit.value = '';
@@ -635,11 +660,17 @@ class TerminalViewState extends State<TerminalView>
       }
       return KeyEventResult.handled;
     }
-    if (mods & 4 != 0 &&
-            mods & 1 != 0 &&
-            (key == LogicalKeyboardKey.keyC ||
-                key == LogicalKeyboardKey.keyV) ||
-        mods & 1 != 0 && key == LogicalKeyboardKey.insert) {
+    // Desktop copy/paste shortcuts. The touch shell has exactly two local
+    // entries — the long-press selection menu and the blank-area long-press
+    // paste menu — so with a hardware keyboard these combinations keep
+    // travelling to the remote as typed instead of copying behind the
+    // user's back (Ctrl+C stays the interrupt it is in a terminal).
+    if (!_touch &&
+        (mods & 4 != 0 &&
+                mods & 1 != 0 &&
+                (key == LogicalKeyboardKey.keyC ||
+                    key == LogicalKeyboardKey.keyV) ||
+            mods & 1 != 0 && key == LogicalKeyboardKey.insert)) {
       if (down) {
         if (key == LogicalKeyboardKey.keyC) {
           _run(copy());
@@ -649,7 +680,8 @@ class TerminalViewState extends State<TerminalView>
       }
       return KeyEventResult.handled;
     }
-    if (mods & 63 == 4 &&
+    if (!_touch &&
+        mods & 63 == 4 &&
         key == LogicalKeyboardKey.keyC &&
         c.selectedText().isNotEmpty) {
       if (down) _run(copy());
@@ -827,8 +859,12 @@ class TerminalViewState extends State<TerminalView>
   }
 
   /// Remote mouse forwarding only while the capture is credible: with the
-  /// plain-shell proof ready, leftover TUI mouse mode gets no events.
-  bool get _forwardRemoteMouse => _capture && !c.shellInputReady;
+  /// plain-shell proof ready, leftover TUI mouse mode gets no events. The
+  /// touch shell never forwards pointer events at all — a mouse-reporting
+  /// program and the tmux viewer get the same local gestures as a plain
+  /// shell (finger scroll through the local history, long-press selection,
+  /// tap for the keyboard); nothing is routed to the remote as a mouse.
+  bool get _forwardRemoteMouse => !_touch && _capture && !c.shellInputReady;
 
   /// Local caret navigation and the tmux inner application's mouse routing.
   void _clickToCursor(Point<int> cell, {bool mouseForwarded = false}) {
@@ -841,7 +877,16 @@ class TerminalViewState extends State<TerminalView>
       return;
     }
     if (c.tmuxReadonly != null) {
-      _run(c.clickTmuxCursor(frame, cell, mouseForwarded: mouseForwarded));
+      // A tmux pane click may resolve to the inner application's mouse: only
+      // an already forwarded press covers that, and on the touch shell no
+      // press ever is, so a tap there stays on the keyboard route.
+      _run(
+        c.clickTmuxCursor(
+          frame,
+          cell,
+          mouseForwarded: mouseForwarded || _touch,
+        ),
+      );
       return;
     }
     // Alternate-screen TUIs, hidden carets and mouse-reporting programs get
@@ -854,23 +899,21 @@ class TerminalViewState extends State<TerminalView>
   }
 
   /// Android touch gestures (stage 2): single-finger drag scrolls history,
-  /// long press starts a selection with the copy/paste menu, two fingers pinch
-  /// to zoom the font. Desktop never enters these paths.
+  /// long press starts a free selection whose handles can be dragged, a
+  /// finger lifting on a bare long press opens the paste menu, two fingers
+  /// pinch to zoom the font. Nothing here reaches the remote as a mouse
+  /// event, whatever the remote program negotiated (mouse reporting, tmux).
+  /// Desktop never enters these paths.
   bool get _touch => touchShell;
   bool _touchEvent(PointerEvent event) =>
       _touch && event.kind == PointerDeviceKind.touch;
 
-  /// One history line per cell height of finger travel, routed exactly like a
-  /// wheel notch (mouse-reporting programs get their button 4/5 events).
+  /// One history line per cell height of finger travel, routed exactly like
+  /// a wheel notch on the local scrollback. A mouse-reporting program gets
+  /// the same local scroll: the touch shell sends no button 4/5 events.
   void _scrollLines(Offset local, int lines) {
-    if (lines == 0) return;
-    if (_forwardRemoteMouse) {
-      for (var i = 0; i < lines.abs(); i++) {
-        _mouse(local, lines > 0 ? 3 : 4, 3);
-      }
-    } else if (c.id != null) {
-      _run(c.scroll(lines));
-    }
+    if (lines == 0 || c.id == null) return;
+    _run(c.scroll(lines));
   }
 
   void _touchDown(PointerDownEvent event) {
@@ -881,15 +924,6 @@ class TerminalViewState extends State<TerminalView>
     // it (see _showTouchKeyboard).
     _touchKeyboardSuppressed = true;
     _focus.requestFocus();
-    // Mouse-reporting programs and the tmux viewer keep the pointer routing
-    // they already have (press/motion/release forwarded as with a mouse).
-    if (_forwardRemoteMouse || c.tmuxReadonly != null) {
-      _touchMousePointer = event.pointer;
-      _touchMouseMoved = false;
-      _touchOrigin = event.localPosition;
-      _pointerDown(event);
-      return;
-    }
     if (_touchPointer != null) {
       // Second finger: the gesture becomes a pinch (font zoom, the touch
       // form of Ctrl+wheel) and any pending/started selection is dropped.
@@ -897,7 +931,6 @@ class TerminalViewState extends State<TerminalView>
       _touchLongPress = null;
       if (_touchSelecting) c.clearSelection();
       _anchor = null;
-      _touchAnchor = null;
       _touchSelecting = _touchScrolling = false;
       _touchScrollCarry = 0;
       _pinchPointer = event.pointer;
@@ -916,24 +949,33 @@ class TerminalViewState extends State<TerminalView>
     _touchLongPress = Timer(kLongPressTimeout, _touchLongPressFired);
   }
 
-  /// Long press enters free selection: the pressed cell is the anchor (marked
-  /// with a start handle) and nothing else is selected yet, so a drag selects
-  /// exactly what the finger covers — from the anchor towards the finger in
-  /// either direction — instead of whole words.
+  /// Long press enters free selection: the pressed cell is the anchor (its
+  /// start handle marks it) and nothing else is selected yet, so a drag
+  /// selects exactly what the finger covers — from the anchor towards the
+  /// finger in either direction — instead of whole words. A selection left
+  /// by an earlier gesture is replaced.
   void _touchLongPressFired() {
     _touchLongPress = null;
     final cell = _touchCell;
     if (cell == null || _touchPointer == null || !mounted) return;
     _touchSelecting = true;
-    _touchAnchor = cell;
     _anchor = cell;
     c.select(cell, cell);
+    _touchBaseStart = c.selectionStart;
+    _touchBaseEnd = c.selectionEnd;
     unawaited(HapticFeedback.selectionClick());
     // The menu opens when the finger lifts (Android text-selection order):
     // until then dragging extends the selection, and pushing a route while
     // the pointer is down would cancel the gesture.
     if (mounted) setState(() {});
   }
+
+  /// Whether the long-press gesture widened its selection past the cell it
+  /// started on. False means a bare long press: the paste menu, no selection.
+  bool get _touchExtended =>
+      _touchBaseStart != null &&
+      c.selectionStart != null &&
+      (c.selectionStart != _touchBaseStart || c.selectionEnd != _touchBaseEnd);
 
   /// Raises the soft keyboard for an already focused terminal. Android lets
   /// the user dismiss the IME (back key, keyboard button) while the text
@@ -945,15 +987,33 @@ class TerminalViewState extends State<TerminalView>
     _connection!.show();
   }
 
-  /// Copy/paste menu for the finished long-press selection.
-  void _showTouchMenu(Offset global, Point<int> cell) {
+  /// Context menu of the touch shell, opened where the finger lifted. [cell]
+  /// is the cell the gesture anchored (link and OSC133 command lookups).
+  /// With [selected] the gesture made a selection and 复制 leads; a bare
+  /// long press selected nothing and 粘贴 leads. The two entries never share
+  /// a menu, and no other copy or paste entry exists on the touch shell (no
+  /// right-click, no Ctrl+Shift+C/V), so the gesture decides alone.
+  void _showTouchMenu(
+    Offset global,
+    Point<int> cell, {
+    required bool selected,
+  }) {
     final source = c, id = c.id, generation = c.generation;
+    final frame = c.metadata;
     final link = TerminalLink.atGrid(
       c.rows,
       cell.y,
       cell.x,
       hyperlinks: c.hyperlinks,
     );
+    final selectedText = selected ? c.selectedText() : '';
+    final selectedReference = TerminalLink.parse(selectedText);
+    final locate = widget.onLocatePath, openLink = widget.onOpenLink;
+    final commandRow = frame == null
+        ? null
+        : frame.historyLines - frame.displayOffset + cell.y;
+    final connected = id != null && c.connected;
+    final canLocate = selected && selectedText.isNotEmpty && connected;
     unawaited(
       showMenu<String>(
         context: context,
@@ -964,15 +1024,45 @@ class TerminalViewState extends State<TerminalView>
           global.dy,
         ),
         items: [
-          const PopupMenuItem(value: 'copy', child: Text('复制')),
-          PopupMenuItem(
-            value: 'paste',
-            enabled: id != null && c.connected,
-            child: const Text('粘贴'),
-          ),
+          if (selected)
+            const PopupMenuItem(value: 'copy', child: Text('复制'))
+          else
+            PopupMenuItem(
+              value: 'paste',
+              enabled: connected,
+              child: const Text('粘贴'),
+            ),
+          if (c.commandOperationsAvailable && frame != null)
+            const PopupMenuItem(
+              value: 'commandCopy',
+              child: Text('复制所在命令的输出（OSC133）'),
+            ),
+          if (c.rows.isNotEmpty && (c.metadata?.columns ?? 0) > 0)
+            const PopupMenuItem(value: 'selectAll', child: Text('全选当前屏幕')),
           const PopupMenuItem(value: 'search', child: Text('搜索终端历史')),
-          if (link != null)
+          if (link != null) ...[
             const PopupMenuItem(value: 'copyLink', child: Text('复制链接文本')),
+            if (link.address.isNotEmpty)
+              const PopupMenuItem(
+                value: 'copyAddress',
+                child: Text('复制 IP / 地址'),
+              ),
+            if (openLink != null && _canOpenLink(link))
+              PopupMenuItem(
+                value: 'openLink',
+                child: Text(_openLinkLabel(link)),
+              ),
+          ],
+          if (selected &&
+              openLink != null &&
+              connected &&
+              selectedReference?.remotePath?.hasLocation == true)
+            const PopupMenuItem(
+              value: 'locateReference',
+              child: Text('定位选中路径（含行列提示）…'),
+            ),
+          if (canLocate && locate != null)
+            const PopupMenuItem(value: 'locate', child: Text('在关联 SFTP 中定位')),
         ],
       ).then((value) {
         if (!mounted ||
@@ -982,14 +1072,56 @@ class TerminalViewState extends State<TerminalView>
             generation != c.generation) {
           return;
         }
+        if (value == 'search') showSearch();
         if (value == 'copy') _run(copy());
         if (value == 'paste') _run(paste());
-        if (value == 'search') showSearch();
-        if (value == 'copyLink' && link != null) {
+        if (value == 'selectAll') _touchSelectAll(global, cell);
+        if (value == 'commandCopy' && frame != null && commandRow != null) {
+          _run(() async {
+            final text = await source.copyCommandAt(
+              commandRow,
+              cell.x,
+              frame.contentRevision,
+            );
+            if (text != null &&
+                mounted &&
+                identical(source, c) &&
+                generation == c.generation &&
+                id == c.id) {
+              await Clipboard.setData(ClipboardData(text: text));
+            }
+          }());
+        }
+        if (link != null && value == 'copyLink') {
           _run(Clipboard.setData(ClipboardData(text: link.text)));
+        }
+        if (link != null && value == 'copyAddress') {
+          _run(Clipboard.setData(ClipboardData(text: link.address)));
+        }
+        if (link != null && value == 'openLink' && openLink != null) {
+          _run(openLink(link));
+        }
+        if (value == 'locateReference' &&
+            selectedReference != null &&
+            openLink != null) {
+          _run(openLink(selectedReference));
+        }
+        if (value == 'locate' && locate != null && canLocate) {
+          _run(Future<void>.sync(() => locate(selectedText)));
         }
       }),
     );
+  }
+
+  /// 全选: the whole visible grid becomes the selection, and the menu
+  /// returns for it exactly as after a drag.
+  void _touchSelectAll(Offset global, Point<int> cell) {
+    if (!mounted || c.rows.isEmpty) return;
+    final columns = c.metadata?.columns ?? c.rows.first.length;
+    if (columns <= 0) return;
+    c.select(const Point(0, 0), Point(columns - 1, c.rows.length - 1));
+    setState(() {});
+    _showTouchMenu(global, cell, selected: true);
   }
 
   void _applyPinch(double size) {
@@ -1001,14 +1133,6 @@ class TerminalViewState extends State<TerminalView>
 
   /// Returns true when the event was consumed by the touch path.
   bool _touchMove(PointerMoveEvent event) {
-    if (_touchMousePointer == event.pointer) {
-      // A forwarded press that stays put is a tap (raises the keyboard on
-      // release); a drag scrolls the TUI and must not.
-      if ((event.localPosition - _touchOrigin).distance > kTouchSlop) {
-        _touchMouseMoved = true;
-      }
-      return false;
-    }
     final pinch = _pinchPointer;
     if (pinch != null &&
         (event.pointer == pinch || event.pointer == _touchPointer)) {
@@ -1028,9 +1152,11 @@ class TerminalViewState extends State<TerminalView>
     if (event.pointer != _touchPointer) return true;
     if (_touchSelecting) {
       // The anchor stays where the finger pressed; the selection reaches
-      // the finger in whichever direction it moved.
+      // the finger in whichever direction it moved. Both handles follow the
+      // selection ends.
       if (_anchor != null) c.select(_anchor!, _point(event.localPosition));
       _touchLast = event.localPosition;
+      if (mounted) setState(() {});
       return true;
     }
     if (!_touchScrolling &&
@@ -1053,12 +1179,6 @@ class TerminalViewState extends State<TerminalView>
 
   /// Returns true when the event was consumed by the touch path.
   bool _touchUp(PointerUpEvent event) {
-    if (_touchMousePointer == event.pointer) {
-      _touchMousePointer = null;
-      // TUI tap (no drag): the keyboard comes back like after any tap.
-      if (!_touchMouseMoved) _showTouchKeyboard();
-      return false;
-    }
     if (_pinchPointer != null) {
       // Either finger lifting ends the pinch; the other one is ignored until
       // it lifts as well.
@@ -1069,28 +1189,31 @@ class TerminalViewState extends State<TerminalView>
     _touchLongPress?.cancel();
     _touchLongPress = null;
     final selecting = _touchSelecting, scrolling = _touchScrolling;
+    final extended = _touchExtended;
     final cell = _touchCell;
     _touchReset();
     if (selecting) {
       _anchor = null;
-      _copySelectionIfWanted();
+      if (extended) {
+        _copySelectionIfWanted();
+      } else {
+        // A long press that never dragged is a blank-area press: nothing is
+        // selected and no handle stays behind.
+        setState(() => c.clearSelection());
+      }
       // The keyboard stays down while the menu is up and after a tap
       // dismissed it: that tap only closes the menu (the modal barrier
       // consumes it, so the terminal sees neither a click nor a caret move).
-      if (c.selectionStart != null && cell != null) {
-        _showTouchMenu(event.position, cell);
-      } else {
-        _touchAnchor = null;
+      if (cell != null && mounted) {
+        _showTouchMenu(event.position, cell, selected: extended);
       }
       return true;
     }
     if (scrolling) return true;
-    // A plain tap brings the keyboard back and leaves any finished selection.
+    // A plain tap brings the keyboard back and leaves no finished selection
+    // (Android taps clear the selection).
     if (c.selectionStart != null) {
-      setState(() {
-        _touchAnchor = null;
-        c.clearSelection();
-      });
+      setState(() => c.clearSelection());
     }
     _showTouchKeyboard();
     // A plain tap places the caret exactly like a primary mouse click.
@@ -1104,18 +1227,16 @@ class TerminalViewState extends State<TerminalView>
 
   /// Returns true when the event was consumed by the touch path.
   bool _touchCancel(PointerCancelEvent event) {
-    if (_touchMousePointer == event.pointer) {
-      _touchMousePointer = null;
-      return false;
-    }
     if (event.pointer == _touchPointer || event.pointer == _pinchPointer) {
-      final selecting = _touchSelecting;
+      final selecting = _touchSelecting, extended = _touchExtended;
       _touchReset();
       if (selecting) {
         // The system took the pointer away (route change, app pause): the
-        // selection made so far stays, the menu never opens.
+        // selection made so far stays for its handles, the menu never opens;
+        // a bare long press leaves nothing behind.
         _anchor = null;
-        if (mounted) setState(() => _touchAnchor = null);
+        if (!extended) c.clearSelection();
+        if (mounted) setState(() {});
       }
     }
     return true;
@@ -1127,8 +1248,137 @@ class TerminalViewState extends State<TerminalView>
     _touchPointer = _pinchPointer = null;
     _pinchDistance = null;
     _touchCell = null;
+    _touchBaseStart = _touchBaseEnd = null;
     _touchSelecting = _touchScrolling = false;
     _touchScrollCarry = 0;
+  }
+
+  /// Grid cell under a global position, or null before the first layout.
+  Point<int>? _touchCellAt(Offset global) {
+    final box = _paintKey.currentContext?.findRenderObject();
+    if (box is! RenderBox || !box.attached || !box.hasSize) return null;
+    return _point(box.globalToLocal(global));
+  }
+
+  /// A selection handle was pressed. The dragged end follows the finger
+  /// while the other end stays; this is no tap, so the keyboard stays as it
+  /// is and the menu (closed, or the pointer could not reach the handle)
+  /// reopens when the finger lifts. The selection follows the handle's
+  /// cell centre rather than the finger: the mark hangs under the row, and
+  /// a finger holding it sits below the text line it bounds.
+  void _touchHandleDown(bool start, PointerDownEvent event) {
+    _suppressPassiveMouse = false;
+    _suggestions.dismiss();
+    _touchKeyboardSuppressed = true;
+    final a = c.selectionStart, b = c.selectionEnd;
+    final box = _paintKey.currentContext?.findRenderObject();
+    if (a == null ||
+        b == null ||
+        box is! RenderBox ||
+        !box.attached ||
+        !box.hasSize) {
+      return;
+    }
+    _touchHandleStart = start;
+    _touchHandleFixed = start ? b : a;
+    final edge = start ? a : b;
+    _touchHandleOffset =
+        box.localToGlobal(
+          Offset(
+            edge.x * _cell.width + _cell.width / 2,
+            edge.y * _cell.height + _cell.height / 2,
+          ),
+        ) -
+        event.position;
+    _focus.requestFocus();
+    unawaited(HapticFeedback.selectionClick());
+  }
+
+  void _touchHandleMove(PointerMoveEvent event) {
+    final start = _touchHandleStart, fixed = _touchHandleFixed;
+    final offset = _touchHandleOffset;
+    if (start == null || fixed == null || offset == null || !mounted) return;
+    final cell = _touchCellAt(event.position + offset);
+    if (cell == null) return;
+    c.select(start ? cell : fixed, start ? fixed : cell);
+    setState(() {});
+  }
+
+  void _touchHandleUp(PointerUpEvent event) {
+    final start = _touchHandleStart;
+    _touchHandleStart = _touchHandleFixed = null;
+    _touchHandleOffset = null;
+    if (start == null || !mounted) return;
+    final a = c.selectionStart, b = c.selectionEnd;
+    if (a == null || b == null) return;
+    _copySelectionIfWanted();
+    // Like a platform text view: the adjusted selection gets its menu again.
+    _showTouchMenu(event.position, start ? a : b, selected: true);
+  }
+
+  void _touchHandleCancel(PointerCancelEvent event) {
+    _touchHandleStart = _touchHandleFixed = null;
+    _touchHandleOffset = null;
+  }
+
+  /// The selection's handles: one under its first cell and, once it spans
+  /// more than that, one under its last. Both drag their own end.
+  List<Widget> _touchHandles(BuildContext context, double viewport) {
+    final start = c.selectionStart, end = c.selectionEnd;
+    if (start == null || end == null) return const [];
+    final color = Theme.of(context).colorScheme.primary;
+    return [
+      _touchHandle(
+        const ValueKey('touch-selection-handle-start'),
+        cell: start,
+        leading: true,
+        color: color,
+        viewport: viewport,
+      ),
+      if (end != start)
+        _touchHandle(
+          const ValueKey('touch-selection-handle-end'),
+          cell: end,
+          leading: false,
+          color: color,
+          viewport: viewport,
+        ),
+    ];
+  }
+
+  /// The start handle hangs under the selection's left edge, the end handle
+  /// under its right edge; the 28x40 touch target is centred on the 14x22
+  /// mark and stays inside the viewport at both edges. Only the bottom
+  /// eight pixels of the selected row belong to the target, so the row's
+  /// text still takes its own long press.
+  Widget _touchHandle(
+    Key key, {
+    required Point<int> cell,
+    required bool leading,
+    required Color color,
+    required double viewport,
+  }) {
+    final x = (leading ? cell.x : cell.x + 1) * _cell.width;
+    return Positioned(
+      key: key,
+      left: (x - _TouchSelectionHandle.width / 2).clamp(
+        0.0,
+        max(0.0, viewport - _TouchSelectionHandle.width),
+      ),
+      top:
+          (cell.y + 1) * _cell.height -
+          _TouchSelectionHandle.stemOverlap -
+          _TouchSelectionHandle.padTop,
+      width: _TouchSelectionHandle.width,
+      height: _TouchSelectionHandle.height,
+      child: _TouchSelectionHandle(
+        color: color,
+        onDown: (event) => _touchHandleDown(leading, event),
+        onMove: _touchHandleMove,
+        onUp: _touchHandleUp,
+        onCancel: _touchHandleCancel,
+      ),
+    );
   }
 
   /// Touch keybar entry (Android): the same ordered key path as a hardware
@@ -1195,11 +1445,18 @@ class TerminalViewState extends State<TerminalView>
     _pressCell = _button == 0 ? _point(event.localPosition) : null;
     _pressPlain = _mods & 15 == 0;
     _pressMoved = false;
+    // Touch shell: the desktop pointer entries to copy and paste do not
+    // exist there. A right button neither pastes nor opens the context menu;
+    // the long-press menus are the only way (see _showTouchMenu).
     // Right-click paste stays local even while the remote reports mouse
     // events: TUI programs almost never bind button 3, and terminal users
     // expect right-click paste in CLI tools like codex. Shift+right-click
     // still opens the local menu path below.
-    if (_capture && _button == 2 && c.rightClickPaste && _mods & 1 == 0) {
+    if (!_touch &&
+        _capture &&
+        _button == 2 &&
+        c.rightClickPaste &&
+        _mods & 1 == 0) {
       _anchor = null;
       _run(paste());
       return;
@@ -1265,7 +1522,7 @@ class TerminalViewState extends State<TerminalView>
       _pressPlain = _mods & 15 == 0;
       c.clearSelection();
     }
-    if (_button == 2) {
+    if (_button == 2 && !_touch) {
       if (c.rightClickPaste && _mods & 1 == 0) {
         _anchor = null;
         _run(paste());
@@ -1310,22 +1567,10 @@ class TerminalViewState extends State<TerminalView>
                 value: 'copyAddress',
                 child: Text('复制 IP / 地址'),
               ),
-            if (openLink != null &&
-                (link.canForward ||
-                    link.uri != null ||
-                    link.remoteFileUri != null ||
-                    link.remotePath != null))
+            if (openLink != null && _canOpenLink(link))
               PopupMenuItem(
                 value: 'openLink',
-                child: Text(
-                  link.remoteFileUri != null
-                      ? '在关联 SFTP 中定位文件链接'
-                      : link.remotePath != null
-                      ? '在关联 SFTP 中定位路径…'
-                      : link.canForward
-                      ? '确认后临时转发'
-                      : '确认后打开链接',
-                ),
+                child: Text(_openLinkLabel(link)),
               ),
           ],
           if (openLink != null &&
@@ -1561,6 +1806,20 @@ class TerminalViewState extends State<TerminalView>
                     _anchor = null;
                     _button = 3;
                     if (selected) _copySelectionIfWanted();
+                    // Touch shell: a mouse or stylus drag-select has no
+                    // desktop follow-up (no right-click menu, no Ctrl+C), so
+                    // it ends in the same selection menu as the long press;
+                    // the handles follow whatever selection this path left.
+                    if (_touch && mounted) {
+                      setState(() {});
+                      if (selected) {
+                        _showTouchMenu(
+                          e.position,
+                          _point(e.localPosition),
+                          selected: true,
+                        );
+                      }
+                    }
                     // A plain click can position the caret without starting a drag.
                     if (plainPress && pressCell == _point(e.localPosition)) {
                       _clickToCursor(pressCell, mouseForwarded: forwarded);
@@ -1702,22 +1961,10 @@ class TerminalViewState extends State<TerminalView>
                   _run(_chooseSuggestion(true, index: index, ticket: ticket)),
               delete: (index, ticket) => _run(_deleteSuggestion(index, ticket)),
             ),
-            // Android free selection: the start handle marks the cell the
-            // long press anchored; the finger extends the selection from it.
-            if (_touch &&
-                _touchAnchor != null &&
-                c.selectionStart != null &&
-                c.selectionEnd != null)
-              Positioned(
-                key: const ValueKey('touch-selection-handle'),
-                left: _touchAnchor!.x * _cell.width - 7,
-                top: (_touchAnchor!.y + 1) * _cell.height - 2,
-                child: IgnorePointer(
-                  child: _TouchSelectionHandle(
-                    color: Theme.of(context).colorScheme.primary,
-                  ),
-                ),
-              ),
+            // Android free selection: a handle under each end of the
+            // selection drags that end; a single pressed cell has its start
+            // handle only (the finger extends the selection from it).
+            if (_touch) ..._touchHandles(context, constraints.maxWidth),
             if (_searchOpen)
               Positioned(
                 top: 0,
@@ -1950,30 +2197,54 @@ class TerminalViewState extends State<TerminalView>
   }
 }
 
-/// Start handle of an Android free selection: a stem under the anchored
-/// cell widening into a drop, like the platform text-selection handles.
+/// One end of an Android free selection: a stem under the selection
+/// boundary widening into a drop, like the platform text-selection handles.
+/// The [width]x[height] box is the touch target; the 14x22 mark hangs
+/// [padTop] below its top centre, its stem overlapping the selected row by
+/// [stemOverlap] pixels.
 class _TouchSelectionHandle extends StatelessWidget {
-  const _TouchSelectionHandle({required this.color});
+  const _TouchSelectionHandle({
+    required this.color,
+    required this.onDown,
+    required this.onMove,
+    required this.onUp,
+    required this.onCancel,
+  });
+  static const width = 28.0, height = 40.0, padTop = 6.0, stemOverlap = 2.0;
   final Color color;
+  final void Function(PointerDownEvent) onDown;
+  final void Function(PointerMoveEvent) onMove;
+  final void Function(PointerUpEvent) onUp;
+  final void Function(PointerCancelEvent) onCancel;
+
   @override
-  Widget build(BuildContext context) => SizedBox(
-    key: const ValueKey('touch-selection-handle-mark'),
-    width: 14,
-    height: 22,
-    child: Column(
-      children: [
-        Container(width: 3, height: 10, color: color),
-        Container(
-          width: 14,
-          height: 12,
-          decoration: BoxDecoration(
-            color: color,
-            borderRadius: const BorderRadius.vertical(
-              bottom: Radius.circular(7),
+  Widget build(BuildContext context) => Listener(
+    // The box is the target, not just the mark: a finger aimed at the small
+    // drop still grabs the handle.
+    behavior: HitTestBehavior.opaque,
+    onPointerDown: onDown,
+    onPointerMove: onMove,
+    onPointerUp: onUp,
+    onPointerCancel: onCancel,
+    child: Padding(
+      padding: const EdgeInsets.only(top: padTop),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(width: 3, height: 10, color: color),
+          Container(
+            key: const ValueKey('touch-selection-handle-mark'),
+            width: 14,
+            height: 12,
+            decoration: BoxDecoration(
+              color: color,
+              borderRadius: const BorderRadius.vertical(
+                bottom: Radius.circular(7),
+              ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     ),
   );
 }

@@ -161,6 +161,7 @@ impl Exchange {
             ciphertext,
             pending.etag.clone(),
             summary,
+            self.folds.clone(),
         )))
     }
 }

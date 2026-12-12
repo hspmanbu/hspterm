@@ -191,7 +191,7 @@ impl Exchange {
         };
         let mut ancestor = Document::empty(&remote.collection)?;
         let mut current = remote.clone();
-        let (_, choice) = selected.align_hosts(&mut ancestor, &mut current)?;
+        let (_, choice, folds) = selected.align_hosts(&mut ancestor, &mut current)?;
         // Reconcile identities without replacing the historical payload with
         // today's cloud settings; old duplicate IDs must not return on rollback.
         let selected = choice.unwrap_or(selected);
@@ -247,6 +247,7 @@ impl Exchange {
             ciphertext,
             etag,
             summary,
+            folds,
         )))
     }
 }

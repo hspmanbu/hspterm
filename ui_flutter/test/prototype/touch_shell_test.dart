@@ -76,6 +76,14 @@ void main() {
       expect(find.byKey(const ValueKey('sidebar-grip')), findsNothing);
       expect(find.byKey(const ValueKey('expand-sftp')), findsNothing);
       expect(tester.getSize(find.byType(SftpSidebar)).width, 480);
+      // No queue area under the file list: the list owns the whole pane and
+      // the queue is only the page behind the SFTP header button.
+      expect(find.byKey(const ValueKey('queue-grip')), findsNothing);
+      expect(find.text('传输队列'), findsNothing);
+      expect(
+        tester.getSize(find.byType(FilesPanel)).height,
+        tester.getSize(find.byType(SftpSidebar)).height,
+      );
       // No desktop window chrome on the touch shell.
       expect(find.byTooltip('关闭窗口'), findsNothing);
       expect(find.byTooltip('最小化窗口'), findsNothing);
@@ -99,10 +107,15 @@ void main() {
       await tester.pumpAndSettle();
       expect(m.queueMaximized, isTrue);
       expect(find.byType(TerminalWorkspace), findsNothing);
+      // The queue page fills the pane; the file list is not above it.
+      expect(find.byType(FilesPanel), findsNothing);
+      expect(find.text('传输队列'), findsOneWidget);
       await tester.tap(find.byTooltip('队列在侧栏内最大化'));
       await tester.pumpAndSettle();
       expect(m.queueMaximized, isFalse);
       expect(find.byType(FilesPanel), findsOneWidget);
+      expect(find.text('传输队列'), findsNothing);
+      expect(find.byKey(const ValueKey('queue-grip')), findsNothing);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       m.dispose();
@@ -212,6 +225,11 @@ void main() {
       expect(find.byType(TerminalWorkspace), findsOneWidget);
       expect(find.byType(FilesPanel), findsOneWidget);
       expect(tester.getSize(find.byType(SftpSidebar)).width, lessThan(500));
+      // The side-by-side layout has no queue strip either: the queue stays
+      // the page behind the SFTP header button.
+      expect(find.byKey(const ValueKey('queue-grip')), findsNothing);
+      expect(find.text('传输队列'), findsNothing);
+      expect(find.byKey(const ValueKey('sftp-queue')), findsOneWidget);
       expect(find.byTooltip('关闭窗口'), findsNothing);
       await tester.pumpWidget(const SizedBox());
       m.dispose();

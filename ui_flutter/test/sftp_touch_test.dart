@@ -1,13 +1,17 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hspterm/platform/touch_shell.dart';
 import 'package:hspterm/prototype/files.dart';
 import 'package:hspterm/prototype/model.dart';
+import 'package:hspterm/prototype/queue.dart';
 
 /// Android touch SFTP: the list scrolls with the finger, a long press starts
 /// multi-select with an action bar, a tap opens; a lost connection shows a
-/// banner whose button reconnects the same tab by hand.
+/// banner whose button reconnects the same tab by hand; the queue is a page
+/// behind the header button, never a strip under the list; the row being
+/// renamed stays visible, keyboard included.
 Future<void> onAndroid(Future<void> Function() body) async {
   touchShellOverride = true;
   try {
@@ -301,6 +305,179 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('sftp-selection-bar')), findsNothing);
     expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    m.dispose();
+  });
+
+  testWidgets(
+    'Android: no queue strip under the file list; the header button opens the queue page',
+    (tester) => onAndroid(() async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(480, 900);
+      tester.view.viewInsets = const FakeViewPadding();
+      addTearDown(tester.view.reset);
+      final m = WorkbenchModel()..demo();
+      // The demo tiles overflow their fixed height in the test font
+      // (pre-existing prototype issue); the queue page itself is what
+      // matters here.
+      m.transfers.clear();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AnimatedBuilder(
+              animation: m,
+              builder: (_, _) => SftpSidebar(model: m),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      // The file list owns the whole panel: no grip, no queue below it.
+      expect(find.byType(FilesPanel), findsOneWidget);
+      expect(find.byKey(const ValueKey('queue-grip')), findsNothing);
+      expect(find.byType(TransferQueue), findsNothing);
+      expect(find.text('传输队列'), findsNothing);
+      expect(tester.getSize(find.byType(FilesPanel)).height, 900);
+      // The header button is the entry to the queue.
+      expect(find.byKey(const ValueKey('sftp-queue')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('sftp-queue')));
+      await tester.pumpAndSettle();
+      expect(m.queueMaximized, isTrue);
+      expect(find.byType(TransferQueue), findsOneWidget);
+      expect(find.text('传输队列'), findsOneWidget);
+      expect(find.byType(FilesPanel), findsNothing);
+      expect(tester.getSize(find.byType(TransferQueue)).height, 900);
+      // The queue's own restore button returns to the list, again without a
+      // strip.
+      await tester.tap(find.byKey(const ValueKey('maximize-queue')));
+      await tester.pumpAndSettle();
+      expect(m.queueMaximized, isFalse);
+      expect(find.byType(FilesPanel), findsOneWidget);
+      expect(find.byType(TransferQueue), findsNothing);
+      expect(find.byKey(const ValueKey('queue-grip')), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: the renamed row is revealed, again once the keyboard is up',
+    (tester) => onAndroid(() async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(480, 900);
+      tester.view.viewInsets = const FakeViewPadding();
+      addTearDown(tester.view.reset);
+      final m = WorkbenchModel()..demo();
+      longListing(m.focus!);
+      await mount(tester, m);
+      final position = listPosition(tester);
+      Rect viewport() => tester.getRect(find.byType(ListView));
+      bool inside(Finder finder, Rect rect) {
+        final box = tester.getRect(finder);
+        return box.top >= rect.top - 0.5 && box.bottom <= rect.bottom + 0.5;
+      }
+
+      // Select a row near the top, then scroll it far out of the list's
+      // lazy cache window before asking for the rename.
+      final target = row('extra-19.txt');
+      await longPressAt(tester, rowPoint(tester, target));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('sftp-selection-bar')), findsOneWidget);
+      final drag = await tester.startGesture(
+        const Offset(200, 700),
+        kind: PointerDeviceKind.touch,
+      );
+      for (var i = 1; i <= 75; i++) {
+        await drag.moveBy(const Offset(0, -14));
+        await tester.pump();
+      }
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(position.pixels, greaterThan(1000));
+      expect(target, findsNothing, reason: 'the row left the cache window');
+
+      // The editor opens on a row that is not even built at that moment.
+      await tester.tap(find.byKey(const ValueKey('sftp-action-rename')));
+      await tester.pumpAndSettle();
+      final editor = find.byKey(const ValueKey('inline-rename-field'));
+      expect(editor, findsOneWidget);
+      expect(find.text('extra-19.txt'), findsWidgets);
+      // Centred in the list viewport (row centre 643 minus half of ~830).
+      expect(position.pixels, closeTo(228, 40), reason: 'scrolled back up');
+      expect(inside(editor, viewport()), isTrue);
+      // Centred in the list viewport, not merely peeking over an edge.
+      expect(
+        (tester.getRect(editor).center.dy - viewport().center.dy).abs(),
+        lessThan(120),
+      );
+
+      // The soft keyboard takes the lower 520px of the screen; the list
+      // shrinks with it and the row is brought back into what is left.
+      final before = viewport();
+      tester.view.viewInsets = const FakeViewPadding(bottom: 520);
+      await tester.pumpAndSettle();
+      final shrunk = viewport();
+      expect(shrunk.height, lessThan(before.height - 500));
+      expect(shrunk.bottom, lessThanOrEqualTo(900 - 520));
+      expect(editor, findsOneWidget);
+      expect(inside(editor, shrunk), isTrue, reason: 'not under the keyboard');
+      // Comfortably above the keyboard, not just its last pixels: the whole
+      // row sits near the middle of what the list has left.
+      expect(
+        shrunk.bottom - tester.getRect(editor).bottom,
+        greaterThan(60),
+        reason: 'clear of the keyboard edge',
+      );
+      // Editing still works there.
+      await tester.enterText(editor, 'renamed.txt');
+      await tester.pumpAndSettle();
+      expect(inside(editor, shrunk), isTrue);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets('desktop: the queue strip stays and rename does not scroll', (
+    tester,
+  ) async {
+    expect(touchShellOverride, isNull);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1000, 800);
+    tester.view.viewInsets = const FakeViewPadding();
+    addTearDown(tester.view.reset);
+    final m = WorkbenchModel()..demo();
+    longListing(m.focus!);
+    m.transfers.clear();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AnimatedBuilder(
+            animation: m,
+            builder: (_, _) => SftpSidebar(model: m),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    // Desktop keeps the resizable queue strip under the file list.
+    expect(find.byKey(const ValueKey('queue-grip')), findsOneWidget);
+    expect(find.byType(TransferQueue), findsOneWidget);
+    expect(find.byType(FilesPanel), findsOneWidget);
+    expect(find.byKey(const ValueKey('sftp-queue')), findsNothing);
+    // Desktop rename leaves the scroll position alone: the reveal belongs
+    // to the touch shell only.
+    final position = listPosition(tester);
+    position.jumpTo(300);
+    await tester.pumpAndSettle();
+    final pixels = position.pixels;
+    await tester.tapAt(rowPoint(tester, row('extra-12.txt')));
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.f2);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('inline-rename-field')), findsOneWidget);
+    expect(position.pixels, pixels);
     await tester.pumpWidget(const SizedBox());
     m.dispose();
   });

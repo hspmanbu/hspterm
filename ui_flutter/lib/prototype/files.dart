@@ -90,59 +90,87 @@ class SftpSidebar extends StatelessWidget {
   onSearchFiles;
   final Future<void> Function(BuildContext)? onEditorDrafts;
   @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, bounds) {
-      final height = model.queueHeight.clamp(
-        130.0,
-        (bounds.maxHeight * .57).clamp(130, 600),
-      );
+  Widget build(BuildContext context) {
+    // Touch shell: the queue is a page of its own behind the SFTP header
+    // button (sftp-queue → queueMaximized), never a strip under the file
+    // list — the list keeps the whole height and its own restore button in
+    // the queue returns to it.
+    if (touchShell) {
+      final files = model.focus == null
+          ? const Center(child: Text('选择 SSH 会话后打开 SFTP'))
+          : FilesPanel(
+              key: ValueKey(model.focus!.id),
+              model: model,
+              pane: model.focus!,
+              onOpenFile: onOpenFile,
+              onEditFile: onEditFile,
+              onEditFileWithEncoding: onEditFileWithEncoding,
+              onSearchFiles: onSearchFiles,
+              onTransferTo: onTransferTo,
+              onEditorDrafts: onEditorDrafts,
+            );
       return Material(
         color: Theme.of(context).colorScheme.surface,
-        child: Column(
-          children: [
-            if (!model.queueMaximized)
-              Expanded(
-                child: model.focus == null
-                    ? const Center(child: Text('选择 SSH 会话后打开 SFTP'))
-                    : FilesPanel(
-                        key: ValueKey(model.focus!.id),
-                        model: model,
-                        pane: model.focus!,
-                        onOpenFile: onOpenFile,
-                        onEditFile: onEditFile,
-                        onEditFileWithEncoding: onEditFileWithEncoding,
-                        onSearchFiles: onSearchFiles,
-                        onTransferTo: onTransferTo,
-                        onEditorDrafts: onEditorDrafts,
-                      ),
-              ),
-            if (!model.queueMaximized)
-              ColoredBox(
-                color: Theme.of(context).colorScheme.primary
-                    .withValues(alpha: .15),
-                child: ResizeGrip(
-                  key: const ValueKey('queue-grip'),
-                  horizontal: false,
-                  onDelta: (d) {
-                    model.queueHeight = (model.queueHeight - d).clamp(
-                      130,
-                      bounds.maxHeight * .75,
-                    );
-                    model.changed();
-                  },
-                ),
-              ),
-            SizedBox(
-              height: model.queueMaximized
-                  ? bounds.maxHeight
-                  : height.toDouble(),
-              child: queueBuilder?.call(context) ?? TransferQueue(model: model),
-            ),
-          ],
-        ),
+        child: model.queueMaximized
+            ? queueBuilder?.call(context) ?? TransferQueue(model: model)
+            : files,
       );
-    },
-  );
+    }
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        final height = model.queueHeight.clamp(
+          130.0,
+          (bounds.maxHeight * .57).clamp(130, 600),
+        );
+        return Material(
+          color: Theme.of(context).colorScheme.surface,
+          child: Column(
+            children: [
+              if (!model.queueMaximized)
+                Expanded(
+                  child: model.focus == null
+                      ? const Center(child: Text('选择 SSH 会话后打开 SFTP'))
+                      : FilesPanel(
+                          key: ValueKey(model.focus!.id),
+                          model: model,
+                          pane: model.focus!,
+                          onOpenFile: onOpenFile,
+                          onEditFile: onEditFile,
+                          onEditFileWithEncoding: onEditFileWithEncoding,
+                          onSearchFiles: onSearchFiles,
+                          onTransferTo: onTransferTo,
+                          onEditorDrafts: onEditorDrafts,
+                        ),
+                ),
+              if (!model.queueMaximized)
+                ColoredBox(
+                  color: Theme.of(context).colorScheme.primary
+                      .withValues(alpha: .15),
+                  child: ResizeGrip(
+                    key: const ValueKey('queue-grip'),
+                    horizontal: false,
+                    onDelta: (d) {
+                      model.queueHeight = (model.queueHeight - d).clamp(
+                        130,
+                        bounds.maxHeight * .75,
+                      );
+                      model.changed();
+                    },
+                  ),
+                ),
+              SizedBox(
+                height: model.queueMaximized
+                    ? bounds.maxHeight
+                    : height.toDouble(),
+                child:
+                    queueBuilder?.call(context) ?? TransferQueue(model: model),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
 }
 
 class FilesPanel extends StatefulWidget {
@@ -175,7 +203,7 @@ int _compareText(String a, String b) {
   return x != 0 ? x : a.compareTo(b);
 }
 
-class _FilesPanelState extends State<FilesPanel> {
+class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
   final _fileMenu = MenuController();
   final _fileMenuAnchor = GlobalKey();
   DemoFile? _menuFile;
@@ -184,6 +212,13 @@ class _FilesPanelState extends State<FilesPanel> {
   final selected = <String>{};
   final _focus = FocusNode();
   final _renameFocus = FocusNode();
+
+  /// Name cell of the row being renamed. The touch shell keeps it inside
+  /// the viewport for as long as the editor is open (see _revealRenameRow).
+  final _renameEditorKey = GlobalKey();
+
+  /// Keyboard inset seen by the last build; a change re-reveals the row.
+  double? _seenKeyboardInset;
   final _rename = TextEditingController(), _filter = TextEditingController();
   late final TextEditingController _path;
   final _horizontal = ScrollController();
@@ -454,6 +489,7 @@ class _FilesPanelState extends State<FilesPanel> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _path = TextEditingController(text: p.path);
     _shownPath = p.path;
     _shownGeneration = p.connectionGeneration;
@@ -462,6 +498,59 @@ class _FilesPanelState extends State<FilesPanel> {
     _renameFocus.addListener(_renameFocusChanged);
     _applyBrowserDefaults();
     _applyPendingLocation();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // The keyboard inset also arrives through MediaQuery alone (an embedding
+    // that only resizes, the widget tests): the same reveal as below.
+    final inset = MediaQuery.maybeViewInsetsOf(context)?.bottom ?? 0;
+    if (_seenKeyboardInset != null && _seenKeyboardInset != inset) {
+      _revealRenameRow();
+    }
+    _seenKeyboardInset = inset;
+  }
+
+  @override
+  void didChangeMetrics() {
+    // The soft keyboard (adjustResize) changes viewInsets.bottom and the
+    // shell shrinks this list with it: the row being renamed could end up
+    // under the keyboard, so it is brought back once that frame is laid out.
+    _revealRenameRow();
+  }
+
+  /// Touch shell: the row being renamed must stay inside the viewport. It
+  /// runs when the editor opened and again after every window metrics
+  /// change (the soft keyboard shrinking the list), after the frame that
+  /// laid the new size out. The name cell is centred vertically and its
+  /// start kept visible horizontally, so the editor is never clipped by
+  /// the column viewport or hidden under the keyboard. Desktop is unchanged.
+  void _revealRenameRow([int attempt = 0]) {
+    final id = editing;
+    if (!_touch || !mounted || id == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || editing != id) return;
+      final target = _renameEditorKey.currentContext;
+      if (target == null) {
+        // A lazily built row outside the list's cache window (its selection
+        // survived a scroll): bring it in by index, then align next frame.
+        final index = visible.indexWhere((f) => f.id == id);
+        final position = _vertical.hasClients ? _vertical.position : null;
+        if (index < 0 || position == null || attempt >= 3) return;
+        _vertical.jumpTo(
+          ((index + 1) * _rowHeight).clamp(0.0, position.maxScrollExtent),
+        );
+        _revealRenameRow(attempt + 1);
+        return;
+      }
+      Scrollable.ensureVisible(target, alignment: 0.5, duration: Duration.zero);
+      Scrollable.ensureVisible(
+        target,
+        alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+        duration: Duration.zero,
+      );
+    });
   }
 
   void _renameFocusChanged() {
@@ -628,6 +717,7 @@ class _FilesPanelState extends State<FilesPanel> {
       '${directory == '/' ? '' : directory}/$name';
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _hoverTimer?.cancel();
     _focus.dispose();
     _renameFocus.dispose();
@@ -1330,7 +1420,13 @@ class _FilesPanelState extends State<FilesPanel> {
       renameError = null;
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && editing == f.id) _renameFocus.requestFocus();
+      if (mounted && editing == f.id) {
+        // Touch shell: the row may be partly outside the viewport once the
+        // selection bar above the list goes away; keep it in view before
+        // the keyboard takes the lower part.
+        _revealRenameRow();
+        _renameFocus.requestFocus();
+      }
     });
   }
 
@@ -3248,11 +3344,18 @@ class _FilesPanelState extends State<FilesPanel> {
                                                         child: editing == f.id
                                                             ? Row(
                                                                 children: [
-                                                                  _nameEditorCell(
-                                                                    c,
-                                                                    f,
-                                                                    widths['name'] ??
-                                                                        _columnDefaultWidths['name']!,
+                                                                  // The key lets the touch shell
+                                                                  // scroll the editor into view
+                                                                  // (see _revealRenameRow).
+                                                                  KeyedSubtree(
+                                                                    key:
+                                                                        _renameEditorKey,
+                                                                    child: _nameEditorCell(
+                                                                      c,
+                                                                      f,
+                                                                      widths['name'] ??
+                                                                          _columnDefaultWidths['name']!,
+                                                                    ),
                                                                   ),
                                                                   for (final id
                                                                       in _columns)
