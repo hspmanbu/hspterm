@@ -33,6 +33,7 @@ pub mod sync_interval;
 pub mod terminal_preferences;
 pub mod tmux_locale_preferences;
 pub mod tmux_preferences;
+pub mod touch_keybar;
 pub mod transfer_settings;
 pub mod typography;
 pub use repository::bulk as host_bulk;

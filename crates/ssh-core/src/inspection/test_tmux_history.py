@@ -102,17 +102,43 @@ class HistoryTests(unittest.TestCase):
         action = calls[1]
         self.assertEqual(action[1:5], ['if-shell', '-F', '-t', '$2:'])
         self.assertIn('#{pane_id},%3', action[5])
-        self.assertIn('history-top', action[6])
+        # Entered at the live bottom and moved by the clamped distance only.
+        self.assertEqual(action[6], 'copy-mode -t %3 ; send-keys -t %3 -X -N 80 scroll-up')
         self.assertNotIn('9999', action[6])
         self.assertEqual(result['offset'], 80)
 
     def test_scroll_down_count_and_bottom_cancel(self):
         _, calls = self.invoke(dict(pane='%3', offset=30),
                                ['123|456|%3|80|0|24||100', '123|456|%3|80|30|24|copy-mode|100'])
-        self.assertIn('-N 50 scroll-down', calls[1][6])
+        self.assertEqual(calls[1][6], 'copy-mode -t %3 ; send-keys -t %3 -X -N 30 scroll-up')
         _, calls = self.invoke(dict(pane='%3', offset=0),
                                ['123|456|%3|80|30|24|copy-mode|100', '123|456|%3|80|0|24||100'])
         self.assertEqual(calls[1][6], 'send-keys -t %3 -X cancel')
+
+    def test_copy_mode_seeks_move_relative_and_never_visit_the_history_top(self):
+        # A pane that kept producing output since copy-mode was entered: the
+        # live history grew past the clone copy-mode scrolls. A hop over
+        # history-top showed the top on every touch delta and then left the
+        # view there; the move is relative to the position just proved.
+        for before, wanted, count, name in [(10, 15, 5, 'scroll-up'), (15, 4, 11, 'scroll-down'),
+                                            (10, 200, 190, 'scroll-up'), (10, 10, 0, None)]:
+            with self.subTest(before=before, wanted=wanted):
+                _, calls = self.invoke(
+                    dict(pane='%3', offset=wanted),
+                    ['123|456|%3|900|{}|24|copy-mode|1000'.format(before),
+                     '123|456|%3|900|{}|24|copy-mode|1000'.format(wanted)])
+                actions = [c for c in calls if c[1] == 'if-shell']
+                for action in actions:
+                    self.assertNotIn('history-top', action[6])
+                    self.assertNotIn('copy-mode', action[6])
+                if count == 0:
+                    self.assertEqual(actions, [], 'nothing to move, nothing asked')
+                else:
+                    self.assertEqual(len(actions), 1)
+                    self.assertEqual(
+                        actions[0][6],
+                        'send-keys -t %3 -X -N {} {}'.format(count, name),
+                    )
 
     def test_refuses_restarted_server_changed_pane_readonly_and_other_modes(self):
         for extra, line in [

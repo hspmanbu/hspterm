@@ -1971,6 +1971,20 @@ Future<int> saveConfigurationSyncInterval({required int minutes}) => RustLib
     .api
     .crateApiSaveConfigurationSyncInterval(minutes: minutes);
 
+/// Android touch shell: whether the auxiliary key strip hides with the soft
+/// keyboard (documented default) or stays at the bottom of the terminal.
+/// Device-local record, never synced; absence yields the default.
+Future<bool> loadTouchKeybarPreference() =>
+    RustLib.instance.api.crateApiLoadTouchKeybarPreference();
+
+/// Saves the keybar preference through the same record CAS as the other
+/// device preferences and returns the confirmed value.
+Future<bool> saveTouchKeybarPreference({
+  required bool hideWhenKeyboardClosed,
+}) => RustLib.instance.api.crateApiSaveTouchKeybarPreference(
+  hideWhenKeyboardClosed: hideWhenKeyboardClosed,
+);
+
 /// The proposal's write-only secrets are immediately wrapped in a zeroizing
 /// buffer; neither this proposal nor passwords are returned or diagnosed.
 Future<String> saveConfigurationSyncSettings({required String proposal}) =>

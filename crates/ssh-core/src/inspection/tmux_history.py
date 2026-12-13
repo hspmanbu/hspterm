@@ -96,11 +96,23 @@ def main():
         condition = '#{&&:#{==:#{pid},%s},#{&&:#{==:#{session_created},%s},#{&&:#{==:#{pane_id},%s},#{||:#{==:#{pane_mode},},#{==:#{pane_mode},copy-mode}}}}}' % (pid, created, pane)
         if wanted == 0:
             action = 'send-keys -t %s -X cancel' % pane if mode == 'copy-mode' else ''
+        elif mode == 'copy-mode':
+            # Relative to the position the snapshot just proved. Copy-mode
+            # works on a clone of the history taken at entry, so an absolute
+            # hop over history-top showed the top on every touch delta and
+            # left the view there whenever the pane kept producing output
+            # since entry (the scroll-down exceeded the clone).
+            delta = wanted - offset
+            if delta > 0:
+                action = 'send-keys -t %s -X -N %d scroll-up' % (pane, delta)
+            elif delta < 0:
+                action = 'send-keys -t %s -X -N %d scroll-down' % (pane, -delta)
+            else:
+                action = ''
         else:
-            # history-top is deterministic; -N is bounded by actual history.
-            action = 'copy-mode -t %s ; send-keys -t %s -X history-top' % (pane, pane)
-            if history > wanted:
-                action += ' ; send-keys -t %s -X -N %d scroll-down' % (pane, history - wanted)
+            # Entered where the pane stands (its live bottom): only the wanted
+            # distance above it moves; -N is bounded by actual history.
+            action = 'copy-mode -t %s ; send-keys -t %s -X -N %d scroll-up' % (pane, pane, wanted)
         if action:
             run('if-shell', '-F', '-t', target, condition, action, '')
         pane, mode, history, offset, height, shell = snapshot()

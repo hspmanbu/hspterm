@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../src/rust/api.dart' as rust;
@@ -11,9 +13,38 @@ const touchShiftModifier = 1, touchAltModifier = 2, touchCtrlModifier = 4;
 /// the terminal as little height as possible above the soft keyboard.
 const touchKeybarHeight = 33.0;
 
+/// Long-press auto-repeat of the arrow and Delete keys. The press sends one
+/// key at once; after [touchKeyRepeatDelay] the key repeats, and the interval
+/// shrinks with the time spent repeating from [touchKeyRepeatStart] down to
+/// [touchKeyRepeatFloor]. Lifting the finger or sliding off the key stops it.
+const touchKeyRepeatDelay = Duration(milliseconds: 400);
+const touchKeyRepeatStart = Duration(milliseconds: 120);
+const touchKeyRepeatFloor = Duration(milliseconds: 40);
+const _touchKeyRepeatRamp = Duration(seconds: 2);
+
+/// Interval before the next repeat after the key has been repeating for
+/// [repeating]: 120 ms at first, 40 ms once it has repeated for two seconds.
+Duration touchKeyRepeatInterval(Duration repeating) {
+  if (repeating <= Duration.zero) return touchKeyRepeatStart;
+  final step =
+      (touchKeyRepeatStart - touchKeyRepeatFloor).inMicroseconds *
+      repeating.inMicroseconds ~/
+      _touchKeyRepeatRamp.inMicroseconds;
+  final next = touchKeyRepeatStart.inMicroseconds - step;
+  return next < touchKeyRepeatFloor.inMicroseconds
+      ? touchKeyRepeatFloor
+      : Duration(microseconds: next);
+}
+
 /// One key of the Android soft-keyboard auxiliary strip.
 class TouchKey {
-  const TouchKey(this.id, this.label, {this.key, this.text});
+  const TouchKey(
+    this.id,
+    this.label, {
+    this.key,
+    this.text,
+    this.repeat = false,
+  });
   final String id, label;
 
   /// Logical key name of the existing hardware key path, null for the sticky
@@ -22,8 +53,13 @@ class TouchKey {
 
   /// Printable text for the symbol keys.
   final String? text;
+
+  /// Holding the key repeats it (arrow keys, Delete); modifiers never repeat.
+  final bool repeat;
 }
 
+/// Both rows carry the same number of keys, so every key is as wide as its
+/// neighbour above or below: the two rows align.
 const touchKeyRow1 = [
   TouchKey('esc', 'Esc', key: 'Escape'),
   TouchKey('tab', 'Tab', key: 'Tab'),
@@ -36,24 +72,32 @@ const touchKeyRow1 = [
   TouchKey('tilde', '~', key: '~', text: '~'),
 ];
 const touchKeyRow2 = [
-  TouchKey('left', '←', key: 'ArrowLeft'),
-  TouchKey('down', '↓', key: 'ArrowDown'),
-  TouchKey('up', '↑', key: 'ArrowUp'),
-  TouchKey('right', '→', key: 'ArrowRight'),
+  TouchKey('left', '←', key: 'ArrowLeft', repeat: true),
+  TouchKey('down', '↓', key: 'ArrowDown', repeat: true),
+  TouchKey('up', '↑', key: 'ArrowUp', repeat: true),
+  TouchKey('right', '→', key: 'ArrowRight', repeat: true),
   TouchKey('pgup', 'PgUp', key: 'PageUp'),
   TouchKey('pgdn', 'PgDn', key: 'PageDown'),
   TouchKey('home', 'Home', key: 'Home'),
   TouchKey('end', 'End', key: 'End'),
+  TouchKey('del', 'Del', key: 'Delete', repeat: true),
 ];
 
 /// Auxiliary key strip shown by the touch shell while the soft keyboard is
-/// open. Every key is handed to [onKey], which the workbench routes into the
-/// focused terminal's existing key path (controller.key); nothing is executed
-/// locally and no local shell is involved. Shift/Ctrl/Alt are one-shot sticky
-/// modifiers kept on the controller so the next soft-keyboard character
-/// (which arrives as IME text, not as a key event) carries them too; sticky
-/// Shift followed by the keyboard's Enter sends a line feed instead of a
-/// carriage return (see TerminalController.touchShiftEnterLf).
+/// open, or — by the user's preference — at the bottom of the terminal all
+/// the time. Every key is handed to [onKey], which the workbench routes into
+/// the focused terminal's existing key path (controller.key); nothing is
+/// executed locally and no local shell is involved. Shift/Ctrl/Alt are
+/// one-shot sticky modifiers kept on the controller so the next
+/// soft-keyboard character (which arrives as IME text, not as a key event)
+/// carries them too; sticky Shift followed by the keyboard's Enter sends a
+/// line feed instead of a carriage return (see
+/// TerminalController.touchShiftEnterLf).
+///
+/// A key fires the moment it is pressed. The arrow and Delete keys keep
+/// firing while held (see [touchKeyRepeatDelay]); lifting the finger or
+/// sliding it off the key stops the repeat, and a repeat key event carries
+/// kind 1 exactly like a hardware key's auto-repeat.
 class TouchKeybar extends StatelessWidget {
   const TouchKeybar({
     super.key,
@@ -69,6 +113,9 @@ class TouchKeybar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    // The wider row decides the column count; the other is padded with empty
+    // slots so the keys of both rows stay the same width.
+    final columns = row1.length > row2.length ? row1.length : row2.length;
     return Material(
       key: const ValueKey('touch-keybar'),
       color: scheme.surface,
@@ -79,12 +126,14 @@ class TouchKeybar extends StatelessWidget {
           _TouchKeyRow(
             rowKey: const ValueKey('touch-keybar-row-1'),
             keys: row1,
+            fill: columns - row1.length,
             controller: controller,
             onKey: onKey,
           ),
           _TouchKeyRow(
             rowKey: const ValueKey('touch-keybar-row-2'),
             keys: row2,
+            fill: columns - row2.length,
             controller: controller,
             onKey: onKey,
           ),
@@ -98,11 +147,15 @@ class _TouchKeyRow extends StatelessWidget {
   const _TouchKeyRow({
     required this.rowKey,
     required this.keys,
+    required this.fill,
     required this.controller,
     required this.onKey,
   });
   final Key rowKey;
   final List<TouchKey> keys;
+
+  /// Empty slots appended so both rows span the same number of columns.
+  final int fill;
   final TerminalController controller;
   final void Function(rust.KeyboardInput input) onKey;
 
@@ -121,12 +174,13 @@ class _TouchKeyRow extends StatelessWidget {
               onKey: onKey,
             ),
           ),
+        for (var i = 0; i < fill; i++) const Expanded(child: SizedBox.expand()),
       ],
     ),
   );
 }
 
-class _TouchKeyButton extends StatelessWidget {
+class _TouchKeyButton extends StatefulWidget {
   const _TouchKeyButton({
     super.key,
     required this.definition,
@@ -137,6 +191,17 @@ class _TouchKeyButton extends StatelessWidget {
   final TerminalController controller;
   final void Function(rust.KeyboardInput input) onKey;
 
+  @override
+  State<_TouchKeyButton> createState() => _TouchKeyButtonState();
+}
+
+class _TouchKeyButtonState extends State<_TouchKeyButton> {
+  /// The pointer holding the key, null once it lifted or slid off.
+  int? _pointer;
+  Timer? _timer;
+  Duration _repeating = Duration.zero;
+
+  TouchKey get definition => widget.definition;
   int get _modifier => switch (definition.id) {
     'shift' => touchShiftModifier,
     'ctrl' => touchCtrlModifier,
@@ -144,44 +209,109 @@ class _TouchKeyButton extends StatelessWidget {
     _ => 0,
   };
 
-  void _tap() {
+  /// One key through the terminal's key path. The first press carries kind 0
+  /// and the one-shot sticky modifiers; an auto-repeat carries kind 1, like
+  /// a hardware key held down, and no modifier (the press consumed them).
+  void _fire({required bool repeat}) {
+    final controller = widget.controller;
     final mods = controller.touchModifiers.value;
     final modifier = _modifier;
     if (definition.key == null) {
-      controller.touchModifierBits = mods & modifier != 0
-          ? mods & ~modifier
-          : mods | modifier;
+      if (!repeat) {
+        controller.touchModifierBits = mods & modifier != 0
+            ? mods & ~modifier
+            : mods | modifier;
+      }
       return;
     }
-    // One shot: the key consumes the sticky modifiers it was pressed with.
     if (mods != 0) controller.touchModifierBits = 0;
-    onKey(
+    widget.onKey(
       rust.KeyboardInput(
         key: definition.key!,
         text: definition.text,
         modifiers: mods,
-        kind: 0,
+        kind: repeat ? 1 : 0,
       ),
     );
+  }
+
+  void _down(PointerDownEvent event) {
+    // A second finger on a held key changes nothing.
+    if (_pointer != null) return;
+    _pointer = event.pointer;
+    setState(() {});
+    _fire(repeat: false);
+    if (!definition.repeat) return;
+    _repeating = Duration.zero;
+    _timer = Timer(touchKeyRepeatDelay, _repeat);
+  }
+
+  void _repeat() {
+    _timer = null;
+    if (_pointer == null) return;
+    _fire(repeat: true);
+    _repeating += touchKeyRepeatInterval(_repeating);
+    _timer = Timer(touchKeyRepeatInterval(_repeating), _repeat);
+  }
+
+  /// The finger left the key: the hold is over for good, like a platform
+  /// cancel — coming back does not resume the repeat.
+  void _move(PointerMoveEvent event) {
+    if (event.pointer != _pointer) return;
+    final box = context.findRenderObject();
+    if (box is RenderBox &&
+        (Offset.zero & box.size).contains(event.localPosition)) {
+      return;
+    }
+    _stop();
+  }
+
+  void _up(PointerEvent event) {
+    if (event.pointer == _pointer) _stop();
+  }
+
+  void _stop() {
+    _timer?.cancel();
+    _timer = null;
+    if (_pointer == null) return;
+    _pointer = null;
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final modifier = _modifier;
+    final held = _pointer != null;
     return ValueListenableBuilder<int>(
-      valueListenable: controller.touchModifiers,
+      valueListenable: widget.controller.touchModifiers,
       builder: (context, mods, _) {
         final sticky = modifier != 0 && mods & modifier != 0;
         return Semantics(
           button: true,
           toggled: modifier != 0 ? sticky : null,
-          child: InkWell(
-            onTap: _tap,
+          // Assistive technology activates the key like a tap: one key.
+          onTap: () => _fire(repeat: false),
+          child: Listener(
+            behavior: HitTestBehavior.opaque,
+            onPointerDown: _down,
+            onPointerMove: _move,
+            onPointerUp: _up,
+            onPointerCancel: _up,
             child: Container(
               height: touchKeybarHeight,
               decoration: BoxDecoration(
-                color: sticky ? scheme.primary.withValues(alpha: .28) : null,
+                color: sticky
+                    ? scheme.primary.withValues(alpha: .28)
+                    : held
+                    ? scheme.onSurface.withValues(alpha: .12)
+                    : null,
                 border: Border(right: BorderSide(color: scheme.outlineVariant)),
               ),
               child: Center(

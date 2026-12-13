@@ -88,6 +88,65 @@ Future<void> withClipboard(
 
 const _touch = PointerDeviceKind.touch, _mouse = PointerDeviceKind.mouse;
 
+rust.RenderCell _blank() => rust.RenderCell(
+  text: ' ',
+  foreground: 0xffffffff,
+  background: 0xff10151d,
+  flags: 0,
+);
+
+rust.RenderRow _textRow(int index, String line) => rust.RenderRow(
+  index: index,
+  cells: [
+    for (final value in line.split(''))
+      rust.RenderCell(
+        text: value,
+        foreground: 0xffffffff,
+        background: 0xff10151d,
+        flags: 0,
+      ),
+  ],
+);
+
+/// A primary-screen frame of [rows] rows showing [lines] from the top,
+/// blank rows below, with [history] lines retained above the viewport.
+rust.RenderFrame _gridFrame({
+  int revision = 1,
+  required int rows,
+  required int history,
+  List<String> lines = const ['hello-world'],
+}) => rust.RenderFrame(
+  revision: revision,
+  contentRevision: 1,
+  outputLines: 0,
+  sizeLocked: false,
+  searchRevision: null,
+  searchSpans: [],
+  columns: lines.first.length,
+  rows: rows,
+  full: true,
+  changedRows: [
+    for (var i = 0; i < rows; i++)
+      i < lines.length
+          ? _textRow(i, lines[i])
+          : rust.RenderRow(
+              index: i,
+              cells: List.generate(lines.first.length, (_) => _blank()),
+            ),
+  ],
+  cursorColumn: 0,
+  cursorRow: lines.length,
+  cursorVisible: true,
+  cursorShape: 2,
+  cursorBlink: false,
+  cursorColor: 0xffffffff,
+  background: 0xff10151d,
+  alternateScreen: false,
+  mouseReporting: false,
+  historyLines: history,
+  displayOffset: 0,
+);
+
 void main() {
   late TouchBackend b;
   late TerminalController c;
@@ -876,8 +935,9 @@ void main() {
         await tester.pumpAndSettle();
         expect(c.touchTmux.prefix, 'b');
 
-        // Ten lines of history: prefix + [ enters copy-mode, then one view
-        // line (Ctrl+Y) per line of finger travel (pointer positions are
+        // Ten lines of history: prefix + [ enters copy-mode where the pane
+        // stands, then one Ctrl+Up per line of finger travel — bound in the
+        // emacs and the vi copy-mode table alike (pointer positions are
         // quantized to physical pixels, so nine or ten lines arrive).
         b.keys.clear();
         await swipe(tester, 20);
@@ -885,13 +945,27 @@ void main() {
           ('b', 4),
           ('[', 0),
         ]);
-        final up = b.keys.skip(2).where((k) => k.key == 'y').length;
+        final up = b.keys.skip(2).where((k) => k.key == 'ArrowUp').length;
         expect(up, inInclusiveRange(9, 10));
         expect(b.keys, hasLength(2 + up));
         expect(b.keys.skip(2).every((k) => k.modifiers == 4), isTrue);
         expect(b.keys.any((k) => k.key == 'q'), isFalse);
         expect(c.touchTmux.pending, isTrue);
         expect(b.scrolls, isEmpty);
+
+        // The next swipe moves relative to where the last one stopped:
+        // copy-mode is neither re-entered nor reset to the history top, so
+        // the view never flashes upwards — only the new lines are sent.
+        b.keys.clear();
+        await swipe(tester, 20);
+        final more = b.keys.where((k) => k.key == 'ArrowUp').length;
+        expect(more, inInclusiveRange(9, 10));
+        expect(
+          b.keys.every((k) => k.key == 'ArrowUp' && k.modifiers == 4),
+          isTrue,
+          reason: 'no prefix, no copy-mode entry, no other key',
+        );
+        final total = up + more;
 
         // A long press selects what is on screen; it never enters copy-mode
         // and its menu still works.
@@ -906,13 +980,15 @@ void main() {
         // down may quantize to one line less, so the drag repeats until the
         // pane is live again and then sends nothing more.
         b.keys.clear();
-        for (var i = 0; i < 3 && c.touchTmux.pending; i++) {
+        for (var i = 0; i < 6 && c.touchTmux.pending; i++) {
           await swipe(tester, -20);
         }
-        final down = b.keys.where((k) => k.key == 'e').length;
-        expect(down, inInclusiveRange(up - 1, up));
+        final down = b.keys.where((k) => k.key == 'ArrowDown').length;
+        expect(down, inInclusiveRange(total - 1, total));
         expect(
-          b.keys.every((k) => k.key == 'e' && k.modifiers == 4 || k.key == 'q'),
+          b.keys.every(
+            (k) => k.key == 'ArrowDown' && k.modifiers == 4 || k.key == 'q',
+          ),
           isTrue,
         );
         expect(b.keys.where((k) => k.key == 'q'), hasLength(1));
@@ -1045,5 +1121,270 @@ void main() {
         await unmount(tester);
       }
     },
+  );
+
+  testWidgets(
+    'Android: an attached tmux pane that keeps the primary screen and no local history scrolls through its guarded request',
+    (tester) => onAndroid(() async {
+      // An inline TUI inside an attached tmux session: tmux draws on the
+      // primary screen, the local scrollback holds nothing, the history
+      // lives on the server.
+      final history = TmuxHistoryTouchBackend();
+      await mount(tester, backend: history);
+      try {
+        c.tmuxReadonly = false;
+        c.notifyListeners();
+        await repump(tester);
+        history.history.clear();
+        await swipe(tester, 20);
+        expect(history.history.last.$1, '%2');
+        expect(history.history.last.$2, inInclusiveRange(9, 10));
+        expect(b.scrolls, isEmpty, reason: 'not the empty local scrollback');
+        expect(b.keys, isEmpty);
+        expect(find.text('拖动滚动 tmux 历史'), findsNothing);
+        expect(c.touchTmux.pending, isTrue);
+        // A tap returns the pane to its live view before the keyboard opens.
+        history.history.clear();
+        await tester.tapAt(cellAt(3), kind: _touch);
+        await tester.pumpAndSettle();
+        expect(history.history.first, ('%2', 0));
+        expect(c.touchTmux.pending, isFalse);
+      } finally {
+        await unmount(tester);
+      }
+    }),
+  );
+
+  testWidgets(
+    'Android: the long-press menu turns tmux scrolling on for a program that keeps the primary screen',
+    (tester) => onAndroid(() async {
+      // `hermes --tui` style: an inline TUI in a tmux typed in a plain shell
+      // never takes the alternate screen, so a drag alone cannot tell it
+      // from any other program.
+      await mount(tester);
+      try {
+        await swipe(tester, 20);
+        expect(b.scrolls, isNotEmpty, reason: 'the drag stays local');
+        expect(find.text('拖动滚动 tmux 历史'), findsNothing);
+        expect(b.keys, isEmpty);
+        // The menu offers the route; the prefix question is the confirmation.
+        await blankPress(tester);
+        expect(find.text('tmux 拖动滚动（选择前缀）…'), findsOneWidget);
+        await tester.tap(find.text('tmux 拖动滚动（选择前缀）…'));
+        await tester.pumpAndSettle();
+        expect(find.text('拖动滚动 tmux 历史'), findsOneWidget);
+        await tester.tap(find.text('tmux · 前缀 Ctrl+A'));
+        await tester.pumpAndSettle();
+        expect(c.touchTmux.prefix, 'a');
+        // The primary screen keeps arriving: the confirmation holds.
+        c.applyFrame(fixture(line: 'hello-world', revision: 2));
+        await tester.pump();
+        expect(c.touchTmux.prefix, 'a');
+        // Now a drag enters copy-mode once where the pane stands and scrolls
+        // line by line; the local scroll has no part.
+        b.scrolls.clear();
+        b.keys.clear();
+        await swipe(tester, 20);
+        expect(b.scrolls, isEmpty);
+        expect(b.keys.take(2).map((k) => (k.key, k.modifiers)), [
+          ('a', 4),
+          ('[', 0),
+        ]);
+        expect(
+          b.keys.skip(2).where((k) => k.key == 'ArrowUp').length,
+          inInclusiveRange(9, 10),
+        );
+        expect(
+          b.keys.skip(2).every((k) => k.key == 'ArrowUp' && k.modifiers == 4),
+          isTrue,
+        );
+        expect(c.touchTmux.pending, isTrue);
+        // Declining again is the user's choice, from the same menu.
+        b.keys.clear();
+        await blankPress(tester);
+        await tester.tap(find.text('关闭 tmux 拖动滚动'));
+        await tester.pumpAndSettle();
+        expect(c.touchTmux.prefix, isNull);
+        expect(b.keys.map((k) => k.key), ['q']);
+        expect(c.touchTmux.pending, isFalse);
+        expect(find.text('tmux 拖动滚动（选择前缀）…'), findsNothing);
+        // A read-only viewer is never offered the keys.
+      } finally {
+        await unmount(tester);
+      }
+    }),
+  );
+
+  testWidgets(
+    'Android: a read-only tmux viewer is never offered the copy-mode keys',
+    (tester) => onAndroid(() async {
+      await mount(tester, alternate: true);
+      try {
+        c.tmuxReadonly = true;
+        c.notifyListeners();
+        await repump(tester);
+        await swipe(tester, 20);
+        expect(find.text('拖动滚动 tmux 历史'), findsNothing);
+        expect(b.keys, isEmpty);
+        await blankPress(tester);
+        expect(find.text('tmux 拖动滚动（选择前缀）…'), findsNothing);
+        expect(find.text('关闭 tmux 拖动滚动'), findsNothing);
+      } finally {
+        await unmount(tester);
+      }
+    }),
+  );
+
+  testWidgets(
+    'Android: the keyboard hiding under the selection menu never cancels the selection',
+    (tester) => onAndroid(() async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(800, 900);
+      // The soft keyboard is open: the shell gives the terminal the rest.
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      addTearDown(tester.view.reset);
+      await mount(tester);
+      try {
+        int shows() => keyboardShows(tester);
+        await tester.tapAt(cellAt(3), kind: _touch);
+        await tester.pumpAndSettle();
+        final raised = shows();
+        expect(tester.testTextInput.isVisible, isTrue);
+        await select(tester, [cellAt(1), cellAt(6)]);
+        expect(c.selectedText(), 'ello-w');
+        expect(find.text('复制'), findsOneWidget);
+        expect(find.text('粘贴'), findsNothing);
+        // The menu's route took the focus and closed the input connection:
+        // on the device the keyboard goes away for that.
+        expect(tester.testTextInput.isVisible, isFalse);
+        expect(keyboardShows(tester), raised);
+        // The keyboard's height returns to the terminal and the grown frame
+        // arrives: blank rows follow at the bottom, the text stays put.
+        tester.view.viewInsets = const FakeViewPadding();
+        await tester.pumpAndSettle();
+        final cell = view.currentState!.cellSize;
+        final lines =
+            (tester.getSize(find.byType(TerminalView)).height / cell.height)
+                .floor();
+        expect(lines, greaterThan(2), reason: 'the terminal grew');
+        c.applyFrame(_gridFrame(rows: lines, history: 0, revision: 2));
+        await tester.pump();
+        await tester.pumpAndSettle();
+        // The selection, its text and both handles survived; the copy takes
+        // the real text; no keyboard came back.
+        expect(c.selectionStart, const Point(1, 0));
+        expect(c.selectionEnd, const Point(6, 0));
+        expect(c.selectedText(), 'ello-w');
+        expect(handle('start'), findsOneWidget);
+        expect(handle('end'), findsOneWidget);
+        expect(keyboardShows(tester), raised);
+        final writes = await captureClipboard(
+          tester,
+          () => tester.tap(find.text('复制')),
+        );
+        expect(writes.single['text'], 'ello-w');
+        // The menu closed; the selection stays and its handles still adjust
+        // it, and the adjusted selection gets its menu again.
+        expect(c.selectedText(), 'ello-w');
+        expect(tester.testTextInput.isVisible, isFalse);
+        final drag = await tester.startGesture(
+          tester.getCenter(handle('end')),
+          kind: _touch,
+        );
+        await tester.pump();
+        await drag.moveBy(Offset(3 * cell.width, 0));
+        await tester.pump();
+        expect(c.selectedText(), 'ello-worl');
+        await drag.up();
+        await tester.pumpAndSettle();
+        expect(c.selectedText(), 'ello-worl');
+        expect(find.text('复制'), findsOneWidget);
+        expect(
+          keyboardShows(tester),
+          raised,
+          reason: 'a handle drag is no tap',
+        );
+        expect(b.keys, isEmpty);
+        expect(b.scrolls, isEmpty);
+      } finally {
+        await unmount(tester);
+      }
+    }),
+  );
+
+  testWidgets(
+    'Android: a selection follows its text when the grown viewport pulls history back into view',
+    (tester) => onAndroid(() async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(800, 900);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      addTearDown(tester.view.reset);
+      await mount(tester);
+      try {
+        // Three scrolled-off lines sit in the local scrollback above the
+        // screen; the selection is made on the live prompt line.
+        c.applyFrame(_gridFrame(rows: 2, history: 3, revision: 2));
+        await tester.pump();
+        await tester.tapAt(cellAt(3), kind: _touch);
+        await tester.pumpAndSettle();
+        await select(tester, [cellAt(1), cellAt(6)]);
+        expect(c.selectedText(), 'ello-w');
+        // The keyboard closes; the terminal keeps its cursor at the bottom
+        // and pulls the newest history lines into the grown viewport: every
+        // visible line moves down by three rows.
+        tester.view.viewInsets = const FakeViewPadding();
+        await tester.pumpAndSettle();
+        final cell = view.currentState!.cellSize;
+        final lines =
+            (tester.getSize(find.byType(TerminalView)).height / cell.height)
+                .floor();
+        c.applyFrame(
+          _gridFrame(
+            revision: 3,
+            rows: lines,
+            history: 0,
+            lines: const [
+              'history-aaa',
+              'history-bbb',
+              'history-ccc',
+              'hello-world',
+            ],
+          ),
+        );
+        await tester.pump();
+        await tester.pumpAndSettle();
+        expect(c.selectionStart, const Point(1, 3));
+        expect(c.selectionEnd, const Point(6, 3));
+        expect(c.selectedText(), 'ello-w');
+        final writes = await captureClipboard(
+          tester,
+          () => tester.tap(find.text('复制')),
+        );
+        expect(writes.single['text'], 'ello-w');
+        // Rewritten text still drops it: the proof is the text, not the size.
+        c.applyFrame(_gridFrame(rows: 2, history: 3, revision: 4));
+        await tester.pump();
+        await select(tester, [cellAt(1), cellAt(6)]);
+        await dismissMenu(tester);
+        c.applyFrame(
+          _gridFrame(
+            revision: 5,
+            rows: lines,
+            history: 0,
+            lines: const [
+              'history-1',
+              'history-2',
+              'history-3',
+              'other-text!!',
+            ],
+          ),
+        );
+        await tester.pump();
+        expect(c.selectionStart, isNull);
+        expect(c.selectedText(), isEmpty);
+      } finally {
+        await unmount(tester);
+      }
+    }),
   );
 }

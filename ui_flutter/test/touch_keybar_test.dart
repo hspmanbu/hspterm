@@ -64,6 +64,7 @@ void main() {
         'pgdn': 'PageDown',
         'home': 'Home',
         'end': 'End',
+        'del': 'Delete',
       };
       for (final entry in expected.entries) {
         await tester.tap(find.byKey(ValueKey('touch-key-${entry.key}')));
@@ -295,6 +296,253 @@ void main() {
       'pgdn',
       'home',
       'end',
+      'del',
     ]);
+  });
+
+  testWidgets(
+    'both rows align: same key count, every key as wide as the rest',
+    (tester) async {
+      await mount(tester);
+      try {
+        expect(touchKeyRow1, hasLength(touchKeyRow2.length));
+        final widths = <double>{
+          for (final key in [...touchKeyRow1, ...touchKeyRow2])
+            tester.getSize(find.byKey(ValueKey('touch-key-${key.id}'))).width,
+        };
+        expect(widths, hasLength(1), reason: 'one width for every key');
+        // Each key sits exactly under the key of the other row.
+        for (final key in touchKeyRow1) {
+          final upper = tester.getRect(
+            find.byKey(ValueKey('touch-key-${key.id}')),
+          );
+          final lower = tester.getRect(
+            find.byKey(
+              ValueKey(
+                'touch-key-${touchKeyRow2[touchKeyRow1.indexOf(key)].id}',
+              ),
+            ),
+          );
+          expect(upper.left, lower.left, reason: key.id);
+          expect(upper.width, lower.width, reason: key.id);
+          expect(upper.bottom, lower.top, reason: '${key.id}: rows stack');
+        }
+        // Row 2 carries the repeat-capable navigation and delete keys.
+        expect(touchKeyRow2.where((k) => k.repeat).map((k) => k.id), [
+          'left',
+          'down',
+          'up',
+          'right',
+          'del',
+        ]);
+        expect(touchKeyRow1.any((k) => k.repeat), isFalse);
+      } finally {
+        await unmount(tester);
+      }
+    },
+  );
+
+  testWidgets('a key fires the moment it is pressed', (tester) async {
+    await mount(tester);
+    try {
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.byKey(const ValueKey('touch-key-esc'))),
+      );
+      await tester.pump();
+      expect(b.keys.single.key, 'Escape', reason: 'before any repeat delay');
+      expect(b.keys.single.kind, 0);
+      await gesture.up();
+      await tester.pump();
+      expect(b.keys, hasLength(1), reason: 'release sends nothing');
+    } finally {
+      await unmount(tester);
+    }
+  });
+
+  testWidgets('arrow and Delete keys repeat while held, faster over time', (
+    tester,
+  ) async {
+    await mount(tester);
+    try {
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.byKey(const ValueKey('touch-key-right'))),
+      );
+      await tester.pump();
+      expect(b.keys.map((k) => k.key), ['ArrowRight']);
+      // Nothing before the repeat delay...
+      await tester.pump(touchKeyRepeatDelay - const Duration(milliseconds: 20));
+      expect(b.keys, hasLength(1));
+      // ...then the first repeat, carrying the repeat kind.
+      await tester.pump(const Duration(milliseconds: 40));
+      expect(b.keys, hasLength(2));
+      expect(b.keys.last.key, 'ArrowRight');
+      expect(b.keys.last.modifiers, 0);
+      expect(b.keys.last.kind, 1);
+      expect(b.keys.last.text, isNull);
+      // The interval shrinks with the time spent repeating: the second
+      // window of the same length fires more keys than the first.
+      int count() => b.keys.length;
+      final before = count();
+      await tester.pump(const Duration(milliseconds: 600));
+      final early = count() - before;
+      await tester.pump(const Duration(seconds: 2));
+      final beforeLate = count();
+      await tester.pump(const Duration(milliseconds: 600));
+      final late = count() - beforeLate;
+      expect(early, greaterThan(0));
+      expect(late, greaterThan(early));
+      expect(touchKeyRepeatInterval(Duration.zero), touchKeyRepeatStart);
+      expect(
+        touchKeyRepeatInterval(const Duration(seconds: 2)),
+        touchKeyRepeatFloor,
+      );
+      expect(
+        touchKeyRepeatInterval(const Duration(seconds: 9)),
+        touchKeyRepeatFloor,
+      );
+      expect(
+        touchKeyRepeatInterval(const Duration(seconds: 1)),
+        lessThan(touchKeyRepeatStart),
+      );
+      // Release stops it for good.
+      await gesture.up();
+      await tester.pump();
+      final held = count();
+      await tester.pump(const Duration(seconds: 3));
+      expect(count(), held);
+      expect(b.keys.every((k) => k.key == 'ArrowRight'), isTrue);
+      expect(b.keys.where((k) => k.kind == 0), hasLength(1));
+      expect(b.keys.skip(1).every((k) => k.kind == 1), isTrue);
+      expect(b.texts, isEmpty);
+      expect(b.mouseActions, isEmpty);
+      // Delete repeats the same way; a sticky modifier armed first is
+      // consumed by the press and carried by no repeat.
+      b.keys.clear();
+      await tester.tap(find.byKey(const ValueKey('touch-key-ctrl')));
+      await tester.pump();
+      final del = await tester.startGesture(
+        tester.getCenter(find.byKey(const ValueKey('touch-key-del'))),
+      );
+      await tester.pump();
+      await tester.pump(
+        touchKeyRepeatDelay + const Duration(milliseconds: 200),
+      );
+      await del.up();
+      await tester.pump();
+      expect(b.keys.first.key, 'Delete');
+      expect(b.keys.first.modifiers, touchCtrlModifier);
+      expect(b.keys.first.kind, 0);
+      expect(b.keys.length, greaterThan(2));
+      expect(
+        b.keys
+            .skip(1)
+            .every((k) => k.key == 'Delete' && k.kind == 1 && k.modifiers == 0),
+        isTrue,
+      );
+      expect(c.touchModifiers.value, 0);
+    } finally {
+      await unmount(tester);
+    }
+  });
+
+  testWidgets(
+    'sliding off a held key stops the repeat; coming back does not resume it',
+    (tester) async {
+      await mount(tester);
+      try {
+        final key = find.byKey(const ValueKey('touch-key-left'));
+        final gesture = await tester.startGesture(tester.getCenter(key));
+        await tester.pump();
+        expect(b.keys.map((k) => k.key), ['ArrowLeft']);
+        // The finger drifts off the key before the repeat delay.
+        await gesture.moveTo(tester.getCenter(key) + const Offset(400, 0));
+        await tester.pump();
+        await tester.pump(touchKeyRepeatDelay + const Duration(seconds: 2));
+        expect(b.keys, hasLength(1), reason: 'no repeat once off the key');
+        // Back over the key and released: still nothing more.
+        await gesture.moveTo(tester.getCenter(key));
+        await tester.pump(const Duration(seconds: 1));
+        await gesture.up();
+        await tester.pump(const Duration(seconds: 1));
+        expect(b.keys, hasLength(1));
+        // Moving inside the key does not interrupt the repeat.
+        b.keys.clear();
+        final again = await tester.startGesture(tester.getCenter(key));
+        await tester.pump();
+        await again.moveTo(tester.getCenter(key) + const Offset(2, 1));
+        await tester.pump(
+          touchKeyRepeatDelay + const Duration(milliseconds: 300),
+        );
+        expect(b.keys.length, greaterThan(2));
+        // A cancelled pointer (route change, app pause) stops it as well.
+        await again.cancel();
+        await tester.pump();
+        final held = b.keys.length;
+        await tester.pump(const Duration(seconds: 2));
+        expect(b.keys.length, held);
+      } finally {
+        await unmount(tester);
+      }
+    },
+  );
+
+  testWidgets('keys without repeat fire once however long they are held', (
+    tester,
+  ) async {
+    await mount(tester);
+    try {
+      for (final id in ['esc', 'tab', 'pgup', 'home', 'slash']) {
+        b.keys.clear();
+        final key = find.byKey(ValueKey('touch-key-$id'));
+        final gesture = await tester.startGesture(tester.getCenter(key));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 3));
+        expect(b.keys, hasLength(1), reason: id);
+        await gesture.up();
+        await tester.pump();
+        expect(b.keys, hasLength(1), reason: '$id: release sends nothing');
+      }
+      // Sticky modifiers toggle once on press, never repeat.
+      b.keys.clear();
+      final shift = find.byKey(const ValueKey('touch-key-shift'));
+      final gesture = await tester.startGesture(tester.getCenter(shift));
+      await tester.pump();
+      expect(c.touchModifiers.value, touchShiftModifier);
+      await tester.pump(const Duration(seconds: 2));
+      expect(c.touchModifiers.value, touchShiftModifier);
+      expect(b.keys, isEmpty);
+      await gesture.up();
+      await tester.pump();
+      expect(c.touchModifiers.value, touchShiftModifier);
+    } finally {
+      await unmount(tester);
+    }
+  });
+
+  testWidgets('a second finger on a held key changes nothing', (tester) async {
+    await mount(tester);
+    try {
+      final center = tester.getCenter(
+        find.byKey(const ValueKey('touch-key-up')),
+      );
+      final first = await tester.startGesture(center);
+      await tester.pump();
+      final second = await tester.startGesture(center + const Offset(2, 0));
+      await tester.pump();
+      expect(b.keys.map((k) => k.key), ['ArrowUp']);
+      await second.up();
+      await tester.pump(
+        touchKeyRepeatDelay + const Duration(milliseconds: 200),
+      );
+      expect(
+        b.keys.length,
+        greaterThan(2),
+        reason: 'the first finger still holds',
+      );
+      await first.up();
+      await tester.pump();
+    } finally {
+      await unmount(tester);
+    }
   });
 }

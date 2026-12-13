@@ -6,6 +6,7 @@ import 'package:hspterm/prototype/files.dart';
 import 'package:hspterm/prototype/model.dart';
 import 'package:hspterm/prototype/workspace.dart';
 import 'package:hspterm/platform/touch_shell.dart';
+import 'package:hspterm/workbench/touch_keybar_settings.dart';
 
 const _task = MethodChannel('hspterm/android_task');
 
@@ -371,6 +372,62 @@ void main() {
       expect(keybar, findsNothing);
       expect(find.byKey(const ValueKey('touch-nav')), findsOneWidget);
       expect(find.text('UI 原型 · 模拟数据'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'key strip: hidden with the keyboard by default, or kept right under the terminal',
+    (tester) => onAndroid(() async {
+      final m = demoWithoutTiles();
+      var preference = true;
+      await mount(
+        tester,
+        m,
+        keyboard: 0,
+        keybar: (_, keyboardOpen) =>
+            touchKeybarShows(
+              keyboardOpen: keyboardOpen,
+              hideWhenKeyboardClosed: preference,
+            )
+            ? const SizedBox(key: ValueKey('touch-keybar'), height: 66)
+            : const SizedBox.shrink(),
+      );
+      final keybar = find.byKey(const ValueKey('touch-keybar'));
+      // Default preference, keyboard closed: no strip.
+      expect(keybar, findsNothing);
+      // The user turned the hiding off: the strip stays with the keyboard
+      // closed, directly under the terminal pane and above the navigation
+      // and status line, which keep their places.
+      preference = false;
+      m.changed();
+      await tester.pumpAndSettle();
+      expect(keybar, findsOneWidget);
+      final nav = find.byKey(const ValueKey('touch-nav'));
+      expect(nav, findsOneWidget);
+      expect(
+        tester.getBottomLeft(keybar).dy,
+        tester.getTopLeft(nav).dy,
+        reason: 'the strip sits right above the bottom navigation',
+      );
+      expect(find.text('UI 原型 · 模拟数据'), findsOneWidget);
+      // The keyboard opens: navigation and status step aside, and the strip
+      // ends exactly at the top edge of the IME, as with the default.
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      await tester.pumpAndSettle();
+      expect(nav, findsNothing);
+      expect(find.text('UI 原型 · 模拟数据'), findsNothing);
+      expect(tester.getBottomLeft(keybar).dy, 900 - 300);
+      expect(keybar, findsOneWidget);
+      // Back to the default with the keyboard closed: gone again, at once.
+      tester.view.viewInsets = const FakeViewPadding();
+      preference = true;
+      m.changed();
+      await tester.pumpAndSettle();
+      expect(keybar, findsNothing);
+      expect(nav, findsOneWidget);
+      expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       m.dispose();
     }),

@@ -112,6 +112,17 @@ class TerminalViewState extends State<TerminalView>
   Timer? _blinkTimer;
   bool _active = true, _tickerVisible = true;
   Point<int>? _anchor;
+  // Desktop local selection drag: the anchor's content line (see
+  // TerminalController.contentLine), the pointer's last local position and
+  // the viewport top both were given against. A wheel notch or the
+  // drag-to-edge auto-scroll that moves the viewport under the held button
+  // keeps the anchor on its text while the focus follows the pointer.
+  int? _anchorLine;
+  Offset? _dragPointer;
+  int _dragFirst = 0;
+  Timer? _dragScroll;
+  int _dragScrollDirection = 0;
+  static const _dragScrollInterval = Duration(milliseconds: 50);
   Point<int>? _pressCell;
   bool _pressPlain = false, _pressMoved = false;
   TerminalController? _pressSource;
@@ -328,6 +339,11 @@ class TerminalViewState extends State<TerminalView>
       c.addListener(_changed);
       _cache.clear();
       _cancelPendingTextKey();
+      // A drag begun on the previous controller ends with it.
+      _anchor = null;
+      _anchorLine = null;
+      _dragPointer = null;
+      _stopDragScroll();
       oldWidget.controller.touchTmux.tracker = null;
       _tmuxHistory.dispose();
       _tmuxHistory = TmuxHistoryTracker(c);
@@ -408,6 +424,9 @@ class TerminalViewState extends State<TerminalView>
     // rebuilds these from the same cells when visibility returns. Desktop
     // focus loss is still visible and must never take this path.
     if (!c.visible) _cache.clear();
+    // A frame that moved the viewport under a held drag selection (wheel,
+    // edge auto-scroll, scrollbar) re-applies the focus at the pointer.
+    _syncDragSelection();
     if (c.error == null) _shownOperationError = null;
     if (c.connected && c.error != null && c.error != _shownOperationError) {
       final message = c.error!;
@@ -880,6 +899,93 @@ class TerminalViewState extends State<TerminalView>
   /// tap for the keyboard); nothing is routed to the remote as a mouse.
   bool get _forwardRemoteMouse => !_touch && _capture && !c.shellInputReady;
 
+  /// Anchor cell of the active local drag in the current viewport. The
+  /// anchor keeps its column and its content line; the row is negative or
+  /// past the last one once the viewport paged beyond it, which the painter
+  /// and the copy treat as "the selection reaches the edge".
+  Point<int> _anchorCell() {
+    final anchor = _anchor!, line = _anchorLine;
+    return line == null || _touch
+        ? anchor
+        : Point(anchor.x, c.viewportRow(line));
+  }
+
+  /// A viewport change under an active local drag — a wheel notch, the
+  /// drag-to-edge auto-scroll, a scrollbar drag or output that scrolls the
+  /// view — re-applies the selection: the anchor stays on its content line
+  /// and the focus returns to the pointer's row, so paging with the button
+  /// held extends the selection exactly as moving the pointer would. The
+  /// controller has already moved a finished selection the same way.
+  void _syncDragSelection() {
+    final pointer = _dragPointer, line = _anchorLine;
+    if (_anchor == null ||
+        line == null ||
+        pointer == null ||
+        _button != 0 ||
+        _remoteDrag ||
+        _touch) {
+      return;
+    }
+    final first = c.contentLine(0);
+    if (first == _dragFirst) return;
+    _dragFirst = first;
+    c.select(Point(_anchor!.x, c.viewportRow(line)), _point(pointer));
+    // Paging turned the press into a drag as soon as it selected something;
+    // a press whose anchor and pointer row still coincide stays a click.
+    if (c.selectionStart != c.selectionEnd) _pressMoved = true;
+  }
+
+  /// Drag-to-edge auto-scroll of a local desktop selection: with the button
+  /// held and the pointer in the outer half of the first or last row, or
+  /// beyond the grid, the history pages one line per tick toward that edge
+  /// and the selection follows through [_syncDragSelection]. Nothing starts
+  /// while that edge is already at the end of the history, and a mirrored
+  /// remote drag or the touch shell never gets here (the program owns its
+  /// own scrolling; touch drags scroll through [_scrollLines]).
+  void _edgeAutoScroll(Offset local) {
+    final frame = c.metadata;
+    var direction = 0;
+    if (frame != null && !_remoteDrag && !_touch) {
+      if (local.dy < _cell.height / 2) {
+        direction = 1;
+      } else if (local.dy > (frame.rows - 0.5) * _cell.height) {
+        direction = -1;
+      }
+      if (!_canScroll(frame, direction)) direction = 0;
+    }
+    if (direction == _dragScrollDirection) return;
+    _dragScroll?.cancel();
+    _dragScroll = null;
+    _dragScrollDirection = direction;
+    if (direction == 0) return;
+    _dragScroll = Timer.periodic(_dragScrollInterval, (_) {
+      final frame = c.metadata;
+      if (_anchor == null ||
+          _anchorLine == null ||
+          _button != 0 ||
+          _remoteDrag ||
+          frame == null ||
+          c.id == null) {
+        _stopDragScroll();
+        return;
+      }
+      if (!_canScroll(frame, _dragScrollDirection)) return;
+      _run(c.scroll(_dragScrollDirection));
+    });
+  }
+
+  /// True when the viewport can still move toward [direction] (1 = into the
+  /// history, -1 = toward the live screen).
+  static bool _canScroll(rust.RenderFrame frame, int direction) => direction > 0
+      ? frame.displayOffset < frame.historyLines
+      : direction < 0 && frame.displayOffset > 0;
+
+  void _stopDragScroll() {
+    _dragScroll?.cancel();
+    _dragScroll = null;
+    _dragScrollDirection = 0;
+  }
+
   /// Local caret navigation and the tmux inner application's mouse routing.
   void _clickToCursor(Point<int> cell, {bool mouseForwarded = false}) {
     final frame = c.metadata;
@@ -931,16 +1037,28 @@ class TerminalViewState extends State<TerminalView>
     _run(c.scroll(lines));
   }
 
-  /// Android: a full-screen program (tmux, any TUI) leaves the local
-  /// scrollback empty, so a drag there would move nothing. The lines go to
-  /// the history tmux keeps instead: the guarded view request of a session
-  /// the app attached, or copy-mode keys once the user confirmed this screen
-  /// is tmux (see TouchTmuxScroll). True when the lines were consumed there.
-  /// The local scroll serves every other screen, desktop included.
+  /// Android: a screen the local terminal cannot scroll — a full-screen
+  /// program (tmux, any TUI), or a writable pane of an attached tmux session
+  /// with no local history of its own (an inline TUI inside tmux) — leaves
+  /// nothing for a drag to move. The lines go to the history tmux keeps
+  /// instead: the guarded view request of a session the app attached, or
+  /// copy-mode keys once the user confirmed this screen is tmux (see
+  /// TouchTmuxScroll). A route the user confirmed holds whatever screen the
+  /// pane shows now. True when the lines were consumed there. The local
+  /// scroll serves every other screen, desktop included.
   bool _touchTmuxScroll(int lines) {
     final frame = c.metadata;
-    if (frame == null || !frame.alternateScreen) return false;
-    if (c.touchTmux.drag(lines)) return true;
+    if (frame == null) return false;
+    final tmux = c.touchTmux;
+    final attached = c.tmuxReadonly;
+    final confirmed = tmux.prefix != null || tmux.pending;
+    final unscrollable =
+        frame.alternateScreen || (attached == false && frame.historyLines == 0);
+    if (!confirmed && !unscrollable) return false;
+    if (tmux.drag(lines)) return true;
+    // An attached session on the primary screen keeps its local history
+    // when nothing was proven: only a full-screen program leaves nothing.
+    if (attached != null && !frame.alternateScreen) return false;
     // Keys are the remaining route; a dialog mid-gesture would cancel it,
     // so the question waits for the finger to lift.
     _touchTmuxOffer = true;
@@ -948,10 +1066,12 @@ class TerminalViewState extends State<TerminalView>
   }
 
   /// Asks once per full-screen episode whether this is tmux and which prefix
-  /// it uses. The answer holds until another program takes the screen.
-  Future<void> _offerTouchTmuxScroll() async {
+  /// it uses. The answer holds until another program takes the screen. From
+  /// the long-press menu ([asked]) the question is put again — also for a
+  /// program that keeps the primary screen — whatever was answered before.
+  Future<void> _offerTouchTmuxScroll({bool asked = false}) async {
     final tmux = c.touchTmux;
-    if (tmux.offered || tmux.prefix != null || !mounted) return;
+    if (!asked && (tmux.offered || tmux.prefix != null) || !mounted) return;
     tmux.offered = true;
     final source = c, id = c.id, generation = c.generation;
     final prefix = await showAppDialog<String>(
@@ -959,9 +1079,9 @@ class TerminalViewState extends State<TerminalView>
       builder: (dialog) => AlertDialog(
         title: const Text('拖动滚动 tmux 历史'),
         content: const Text(
-          '当前是全屏程序，终端本地没有可滚动的历史。'
+          '当前屏幕在终端本地没有可滚动的历史。'
           '如果这是 tmux 会话，拖动时会用 tmux 复制模式滚动：'
-          '向 tmux 发送「前缀 + [」进入复制模式，再用 Ctrl+Y / Ctrl+E 逐行滚动。'
+          '向 tmux 发送「前缀 + [」进入复制模式，再用 Ctrl+↑ / Ctrl+↓ 逐行滚动。'
           '拖回底部或下一次输入前自动退出复制模式。请选择该 tmux 的前缀键；'
           '不是 tmux 请选“不滚动”，这些按键对其他程序是普通输入。',
         ),
@@ -1112,12 +1232,20 @@ class TerminalViewState extends State<TerminalView>
               value: 'commandCopy',
               child: Text('复制所在命令的输出（OSC133）'),
             ),
-          // Confirmed earlier in this full-screen episode; turning it off
-          // also leaves the tmux copy-mode a drag may have opened.
+          // Confirmed earlier on this screen; turning it off also leaves the
+          // tmux copy-mode a drag may have opened. Switching it on asks for
+          // the prefix: the way to reach a tmux pane that keeps the primary
+          // screen (an inline TUI), which a drag alone cannot tell from a
+          // shell. A read-only viewer is never sent keys.
           if (c.touchTmux.prefix != null)
             const PopupMenuItem(
               value: 'tmuxScrollOff',
               child: Text('关闭 tmux 拖动滚动'),
+            )
+          else if (c.tmuxReadonly != true)
+            const PopupMenuItem(
+              value: 'tmuxScrollOn',
+              child: Text('tmux 拖动滚动（选择前缀）…'),
             ),
           if (c.rows.isNotEmpty && (c.metadata?.columns ?? 0) > 0)
             const PopupMenuItem(value: 'selectAll', child: Text('全选当前屏幕')),
@@ -1161,6 +1289,9 @@ class TerminalViewState extends State<TerminalView>
         if (value == 'tmuxScrollOff') {
           c.touchTmux.prefix = null;
           _run(c.touchTmux.leave());
+        }
+        if (value == 'tmuxScrollOn') {
+          unawaited(_offerTouchTmuxScroll(asked: true));
         }
         if (value == 'commandCopy' && frame != null && commandRow != null) {
           _run(() async {
@@ -1588,6 +1719,10 @@ class TerminalViewState extends State<TerminalView>
           _pressPlain &&
           _pressCell!.x < (c.metadata?.columns ?? 80) - 2) {
         _anchor = _pressCell;
+        // The mirrored selection is screen-based: the remote program owns
+        // its own scrolling, so no content pinning or edge auto-scroll.
+        _anchorLine = null;
+        _dragPointer = null;
       }
       return;
     }
@@ -1617,6 +1752,13 @@ class TerminalViewState extends State<TerminalView>
       // no-shift requirement is captured once, for the whole gesture.
       _pressCell = _anchor;
       _pressPlain = _mods & 15 == 0;
+      // The anchor is pinned to its content line, not to this screen row:
+      // paging while the button is held moves the text under the anchor
+      // (see _syncDragSelection), the drag itself keeps extending from the
+      // pressed character.
+      _anchorLine = c.contentLine(_anchor!.y);
+      _dragPointer = event.localPosition;
+      _dragFirst = c.contentLine(0);
       c.clearSelection();
     }
     if (_button == 2 && !_touch) {
@@ -1901,6 +2043,9 @@ class TerminalViewState extends State<TerminalView>
                     final selected =
                         _anchor != null && _button == 0 && _pressMoved;
                     _anchor = null;
+                    _anchorLine = null;
+                    _dragPointer = null;
+                    _stopDragScroll();
                     _button = 3;
                     if (selected) _copySelectionIfWanted();
                     // Touch shell: a mouse or stylus drag-select has no
@@ -1929,6 +2074,9 @@ class TerminalViewState extends State<TerminalView>
                     }
                     _remoteDrag = false;
                     _anchor = null;
+                    _anchorLine = null;
+                    _dragPointer = null;
+                    _stopDragScroll();
                     _pressCell = null;
                     _pressSource = null;
                     _pressId = _pressGeneration = null;
@@ -1939,6 +2087,9 @@ class TerminalViewState extends State<TerminalView>
                     if (_remoteDrag && !_pressCurrent) {
                       _remoteDrag = false;
                       _anchor = null;
+                      _anchorLine = null;
+                      _dragPointer = null;
+                      _stopDragScroll();
                       _pressCell = null;
                       return;
                     }
@@ -1954,7 +2105,12 @@ class TerminalViewState extends State<TerminalView>
                         c.select(_anchor!, _point(e.localPosition));
                       }
                     } else if (_anchor != null) {
-                      c.select(_anchor!, _point(e.localPosition));
+                      // Local drag: the anchor on its content line, the
+                      // focus under the pointer; holding the pointer at the
+                      // top or bottom edge pages the history.
+                      _dragPointer = e.localPosition;
+                      c.select(_anchorCell(), _point(e.localPosition));
+                      _edgeAutoScroll(e.localPosition);
                     } else if (_forwardRemoteMouse) {
                       _mouse(e.localPosition, 2, _button);
                     }
@@ -2285,6 +2441,7 @@ class TerminalViewState extends State<TerminalView>
     _connection?.close();
     _pendingTextTimer?.cancel();
     _touchLongPress?.cancel();
+    _dragScroll?.cancel();
     if (identical(c.touchTmux.tracker, _tmuxHistory)) {
       c.touchTmux.tracker = null;
     }

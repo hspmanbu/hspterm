@@ -18,9 +18,14 @@ import 'tmux_history.dart';
 ///   shell): only keys can reach it. They are sent only after the user
 ///   confirmed that this screen is tmux and named its prefix, because the
 ///   same keys are plain input to any other full-screen program. The pane is
-///   then scrolled with tmux's copy-mode view keys (Ctrl+Y up, Ctrl+E down,
-///   the same bindings in the emacs and the vi table) and left with `q`.
-///   The confirmation lasts for this alternate-screen episode only.
+///   then entered in copy-mode where it stands (`prefix + [`) and scrolled
+///   with tmux's copy-mode view keys Ctrl+Up / Ctrl+Down — one line each in
+///   the emacs and the vi table alike, unlike Ctrl+Y / Ctrl+E, which only
+///   the vi table binds — and left with `q`. Every move is relative to the
+///   position the last one reached: nothing ever jumps to the history top.
+///   The confirmation lasts for this alternate-screen episode only (or,
+///   when switched on from the long-press menu for a program that keeps the
+///   primary screen, until the user switches it off).
 ///
 /// Copy-mode is never entered by selection: a long press stays a local
 /// selection of what is on screen. While history is up, the next input from
@@ -70,16 +75,23 @@ class TouchTmuxScroll {
   bool drag(int lines) {
     if (!_c.connected) return true;
     final attached = _c.tmuxReadonly;
-    if (attached == null) {
+    // A read-only viewer can neither enter copy-mode nor be sent keys.
+    if (attached == true) return true;
+    final tracker = attached == null ? null : this.tracker;
+    // Keys are the only route for a session the app holds no identity for,
+    // and remain one for an attached session whose server cannot run the
+    // history request (no Python 3): either way the user confirmed the
+    // prefix for this screen first. An attached session whose view holds no
+    // tracker yet sends nothing at all.
+    if (attached == null || tracker == null || tracker.error != null) {
+      if (attached != null && tracker == null) return true;
       final prefix = this.prefix;
       if (prefix == null) return false;
       unawaited(_scrollKeys(lines, prefix));
       return true;
     }
-    final tracker = this.tracker;
     // The app attached this session: move the pane's view through the
-    // guarded request. A read-only viewer cannot enter copy-mode.
-    if (attached || tracker == null) return true;
+    // guarded request.
     final target = tracker.dragBy(lines);
     if (target != null) {
       if (target > 0) {
@@ -101,18 +113,22 @@ class TouchTmuxScroll {
   void dragEnd() => tracker?.dragEnd();
 
   Future<void> _scrollKeys(int lines, String prefix) async {
-    // Dragging down on the live view has nothing to reveal, and Ctrl+E is
-    // plain input (end of line) outside copy-mode: send nothing.
+    // Dragging down on the live view has nothing to reveal, and the scroll
+    // keys are plain input outside copy-mode: send nothing.
     if (lines == 0 || lines < 0 && _lines == 0) return;
     final entering = _lines == 0;
     final next = (_lines + lines).clamp(0, _shownLimit);
     final leaving = next == 0;
     _lines = next;
     await _c.orderedKeys([
+      // Copy-mode is entered once, where the pane stands: tmux clones the
+      // history at entry and the view starts at the live bottom. Only the
+      // relative moves below shift it; nothing visits the history top.
       if (entering) ...[_ctrl(prefix), _plain('[', '[')],
       // One view line per line of finger travel; tmux stops at its real
       // history, so an over-count only costs extra travel on the way back.
-      for (var i = 0; i < lines.abs(); i++) _ctrl(lines > 0 ? 'y' : 'e'),
+      for (var i = 0; i < lines.abs(); i++)
+        _ctrl(lines > 0 ? 'ArrowUp' : 'ArrowDown'),
       if (leaving) _plain('q', 'q'),
     ]);
   }

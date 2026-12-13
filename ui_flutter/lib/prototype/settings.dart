@@ -28,6 +28,7 @@ class SettingsPage extends StatefulWidget {
     this.paletteSettingsBuilder,
     this.typographySettingsBuilder,
     this.terminalPreferencesBuilder,
+    this.touchKeybarSettingsBuilder,
     this.diagnosticsBuilder,
     this.backupSettingsBuilder,
     this.appearanceSettingsBuilder,
@@ -43,6 +44,10 @@ class SettingsPage extends StatefulWidget {
   final WidgetBuilder? paletteSettingsBuilder;
   final WidgetBuilder? typographySettingsBuilder;
   final WidgetBuilder? terminalPreferencesBuilder;
+
+  /// Android touch shell: the key strip preference (hides with the soft
+  /// keyboard, or stays at the bottom of the terminal).
+  final WidgetBuilder? touchKeybarSettingsBuilder;
   final WidgetBuilder? diagnosticsBuilder;
   final WidgetBuilder? backupSettingsBuilder;
   final WidgetBuilder? appearanceSettingsBuilder;
@@ -267,6 +272,10 @@ class SettingsPageState extends State<SettingsPage> {
       ],
     ],
     '终端与输入' => [
+      // Android only: whether the key strip hides with the soft keyboard.
+      if (touchShell)
+        widget.touchKeybarSettingsBuilder?.call(context) ??
+            toggle('软键盘收起时隐藏快捷键条', '默认开启；关闭后快捷键条常驻在终端底部。'),
       if (widget.terminalPreferencesBuilder != null)
         widget.terminalPreferencesBuilder!(context)
       else ...[

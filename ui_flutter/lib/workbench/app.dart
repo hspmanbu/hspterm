@@ -19,6 +19,7 @@ import 'connection_status.dart';
 import '../prototype/command_palette.dart';
 import '../terminal/application_keys.dart' show PaletteBinding;
 import '../terminal/touch_keybar.dart';
+import 'touch_keybar_settings.dart';
 import 'history_controls.dart';
 import '../src/rust/tmux.dart' as tmx;
 import 'tmux_choice.dart';
@@ -109,6 +110,9 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
   Timer? _memorySampler;
   Timer? _memoryAfterUnlock;
   late final RuntimeDiagnostics _diagnostics = RuntimeDiagnostics(() => m);
+
+  /// Android touch shell: whether the key strip hides with the soft keyboard.
+  final _touchKeybarPreference = TouchKeybarPreferenceController();
 
   bool _syncDialogOpen = false;
   String? _shownSyncReview;
@@ -220,6 +224,7 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     m.requestTmuxChoice ??= _tmuxRequest;
     _unlocked = widget.model != null;
     if (!_unlocked) unawaited(_inspectVault());
+    if (_unlocked) _loadTouchKeybarPreference();
     _lockedExit = AppLifecycleListener(
       onExitRequested: () async {
         // The unlocked workbench owns the activity confirmation. Before unlock,
@@ -537,6 +542,7 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
         m.reportOperation(error);
       }
       await m.refreshTransfers();
+      _loadTouchKeybarPreference();
       if (mounted && !_lockedClosing) {
         setState(() => _unlocked = true);
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -588,34 +594,52 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     _confirmation.clear();
     _password.dispose();
     _confirmation.dispose();
+    _touchKeybarPreference.dispose();
     if (widget.model == null) m.dispose();
     super.dispose();
   }
 
-  /// Android soft-keyboard key strip for the focused terminal while the IME
-  /// is open. Keys take the focused view's hardware-key path (controller.key);
-  /// nothing is typed locally.
+  /// The key strip preference is a device-local record, readable once the
+  /// vault is open. Desktop never asks for it.
+  void _loadTouchKeybarPreference() {
+    if (touchShell) unawaited(_touchKeybarPreference.load());
+  }
+
+  /// Android soft-keyboard key strip for the focused terminal. Keys take the
+  /// focused view's hardware-key path (controller.key); nothing is typed
+  /// locally. While the IME is open the strip always shows; once it closes
+  /// the user's preference decides (hidden by default, or kept under the
+  /// terminal).
   Widget _touchKeybar(bool keyboardOpen) {
     final source = m.focus as LiveTerminalSession?;
-    if (!keyboardOpen ||
-        source == null ||
-        m.page != WorkPage.workspace ||
-        m.startPage) {
+    if (source == null || m.page != WorkPage.workspace || m.startPage) {
       return const SizedBox.shrink();
     }
-    return TouchKeybar(
-      key: ValueKey('touch-keybar-${source.id}'),
-      controller: source.controller,
-      onKey: (input) {
-        final view = source.view.currentState;
-        if (view != null && identical(view.c, source.controller)) {
-          view.sendKey(input);
-        } else {
-          unawaited(
-            source.controller.key(input).catchError(source.controller.report),
-          );
-        }
-      },
+    return ListenableBuilder(
+      listenable: _touchKeybarPreference,
+      builder: (context, _) =>
+          touchKeybarShows(
+            keyboardOpen: keyboardOpen,
+            hideWhenKeyboardClosed:
+                _touchKeybarPreference.hideWhenKeyboardClosed,
+          )
+          ? TouchKeybar(
+              key: ValueKey('touch-keybar-${source.id}'),
+              controller: source.controller,
+              onKey: (input) {
+                final view = source.view.currentState;
+                if (view != null && identical(view.c, source.controller)) {
+                  view.sendKey(input);
+                } else {
+                  unawaited(
+                    source.controller
+                        .key(input)
+                        .catchError(source.controller.report),
+                  );
+                }
+              },
+            )
+          : const SizedBox.shrink(),
     );
   }
 
@@ -632,6 +656,8 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
             SftpViewSettingsPanel(controller: m.sftpView),
         touchKeybarBuilder: (context, keyboardOpen) =>
             _touchKeybar(keyboardOpen),
+        touchKeybarSettingsBuilder: (_) =>
+            TouchKeybarSettingsPanel(controller: _touchKeybarPreference),
         backupSettingsBuilder: (_) => Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [

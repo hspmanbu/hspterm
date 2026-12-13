@@ -618,51 +618,164 @@ class TerminalController extends ChangeNotifier {
     }
   }
 
-  // Display-only refreshes must not change the user's real selection. Check
-  // raw text and mapping flags as well as the content/viewport identity; this
-  // also protects against malformed frames with an unchanged content revision.
-  bool _selectionUnchanged(rust.RenderFrame frame) {
+  /// Content line of a viewport row: counted from the oldest retained
+  /// history row, the same index the painter and search use for `first`.
+  /// Unlike the screen row it survives wheel paging, scrollbar drags, seek,
+  /// and the output that scrolls in while the view is scrolled back.
+  int contentLine(int row) {
+    final frame = metadata;
+    return row + (frame == null ? 0 : frame.historyLines - frame.displayOffset);
+  }
+
+  /// The viewport row currently showing [line], negative or past the last
+  /// row once the viewport scrolled beyond it.
+  int viewportRow(int line) => line - contentLine(0);
+
+  /// Touch shell: the grid grew — the soft keyboard closed while the
+  /// selection menu was up, or simply under an existing selection. The
+  /// selection stays on its text when the grown frame proves where that text
+  /// went: with scrollback left, the terminal keeps the cursor at the bottom
+  /// and pulls the newest history lines back into view, moving every visible
+  /// line down by as many rows; without scrollback, blank rows follow at the
+  /// bottom and nothing moves. Any difference in the selected cells, a
+  /// scrolled viewport or new output drops the selection as before, so the
+  /// keyboard hiding never cancels a copy in progress.
+  bool _touchSelectionGrown(
+    rust.RenderFrame frame,
+    rust.RenderFrame old,
+    Point<int> a,
+    Point<int> b,
+  ) {
+    if (old.columns != frame.columns ||
+        old.alternateScreen != frame.alternateScreen ||
+        old.mouseReporting != frame.mouseReporting ||
+        old.displayOffset != 0 ||
+        frame.displayOffset != 0 ||
+        old.outputLines != frame.outputLines ||
+        rows.length != old.rows) {
+      return false;
+    }
+    final pulled = (old.historyLines - frame.historyLines).clamp(
+      0,
+      frame.rows - old.rows,
+    );
+    final start = Point(a.x, a.y + pulled), end = Point(b.x, b.y + pulled);
+    final reversed = start.y > end.y || (start.y == end.y && start.x > end.x);
+    final first = reversed ? end : start, last = reversed ? start : end;
+    final changed = {for (final row in frame.changedRows) row.index: row};
+    const flags = 16 | 32 | 64 | 256 | 1024;
+    for (var y = first.y; y <= last.y; y++) {
+      // The frame must carry every row the selection covers: the old screen
+      // says nothing about where a row moved to.
+      final row = changed[y];
+      final before = y - pulled;
+      if (row == null || row.cells.length != frame.columns) return false;
+      final cells = rows[before];
+      if (cells.length != frame.columns) return false;
+      final left = y == first.y ? first.x : 0;
+      final right = y == last.y ? last.x : cells.length - 1;
+      if (left < 0 || right >= cells.length) return false;
+      for (var x = left; x <= right; x++) {
+        if (cells[x].text != row.cells[x].text ||
+            cells[x].flags & flags != row.cells[x].flags & flags) {
+          return false;
+        }
+      }
+    }
+    selectionStart = start;
+    selectionEnd = end;
+    return true;
+  }
+
+  // Display-only refreshes must not change the user's real selection, and a
+  // viewport scroll must carry it along: both endpoints stay on their
+  // content lines (never on the screen rows they happened to occupy), even
+  // when one of them leaves the visible area. Check raw text and mapping
+  // flags as well as the content/viewport identity; this also protects
+  // against malformed frames with an unchanged content revision. Returns
+  // false when the selection cannot be trusted on the new frame.
+  bool _retainSelection(rust.RenderFrame frame) {
     final old = metadata, a = selectionStart, b = selectionEnd;
+    // Touch shell: the grid grew (the soft keyboard closed under the
+    // selection menu, or simply under an existing selection). The selection
+    // stays on its text when the grown frame proves where that text went;
+    // the scroll-aware rule below is the desktop's.
+    if (touchShell &&
+        old != null &&
+        a != null &&
+        b != null &&
+        frame.rows > old.rows) {
+      return _touchSelectionGrown(frame, old, a, b);
+    }
     if (old == null ||
         a == null ||
         b == null ||
         old.columns != frame.columns ||
         old.rows != frame.rows ||
-        old.historyLines != frame.historyLines ||
-        old.displayOffset != frame.displayOffset ||
         old.alternateScreen != frame.alternateScreen ||
         old.mouseReporting != frame.mouseReporting ||
         rows.length != frame.rows) {
       return false;
     }
-    final reversed = a.y > b.y || (a.y == b.y && a.x > b.x);
-    final start = reversed ? b : a, end = reversed ? a : b;
+    // The touch shell keeps its previous rule: a viewport that moved under a
+    // long-press selection drops it (its handles never chase content).
+    final moved =
+        old.displayOffset != frame.displayOffset ||
+        old.historyLines != frame.historyLines;
+    if (touchShell && moved) return false;
+    // Screen rows the same content line moved by: the viewport top advanced
+    // by (new first - old first), plus the oldest rows the retention limit
+    // dropped. A history that grew kept every old row; one that shrank (a
+    // lower limit, CSI 3J) or that stayed at its limit while output kept
+    // scrolling lost exactly the rows that did not fit any more.
+    final grew = frame.historyLines - old.historyLines;
+    final scrolled = frame.outputLines - old.outputLines;
+    final dropped = grew < 0 ? -grew : max(0, scrolled - grew);
+    final shift = touchShell
+        ? 0
+        : frame.historyLines -
+              frame.displayOffset -
+              (old.historyLines - old.displayOffset) +
+              dropped;
+    final start = Point(a.x, a.y - shift), end = Point(b.x, b.y - shift);
+    final reversed = start.y > end.y || (start.y == end.y && start.x > end.x);
+    final first = reversed ? end : start, last = reversed ? start : end;
     for (final row in frame.changedRows) {
-      if (row.index < start.y || row.index > end.y) continue;
-      if (row.index >= rows.length ||
-          row.cells.length != rows[row.index].length) {
-        return false;
-      }
-      final before = rows[row.index],
-          left = row.index == start.y ? start.x : 0,
-          right = row.index == end.y ? end.x : before.length - 1;
-      if (left < 0 || right >= before.length) return false;
+      if (row.index < first.y || row.index > last.y) continue;
+      if (row.cells.length != frame.columns) return false;
+      // The screen row that showed this content line before the frame; a
+      // line that was off-screen has nothing to compare against.
+      final before = row.index + shift;
+      if (before < 0 || before >= rows.length) continue;
+      final cells = rows[before],
+          left = row.index == first.y ? first.x : 0,
+          right = row.index == last.y ? last.x : cells.length - 1;
+      if (left < 0 || right >= cells.length) return false;
       for (var x = left; x <= right; x++) {
-        if (before[x].text != row.cells[x].text ||
-            before[x].flags & (16 | 32 | 64 | 256 | 1024) !=
+        if (cells[x].text != row.cells[x].text ||
+            cells[x].flags & (16 | 32 | 64 | 256 | 1024) !=
                 row.cells[x].flags & (16 | 32 | 64 | 256 | 1024)) {
           return false;
         }
       }
     }
+    selectionStart = start;
+    selectionEnd = end;
     return true;
   }
 
   void applyFrame(rust.RenderFrame frame) {
     if (_disposed) return;
     // Another program owns the primary screen now: what was confirmed about
-    // the full-screen one (tmux, its prefix) and its copy-mode are gone.
-    if (touchShell && !frame.alternateScreen) touchTmux.leftAlternateScreen();
+    // the full-screen one (tmux, its prefix) and its copy-mode are gone —
+    // once, when that screen ends. Every later primary-screen frame must not
+    // reset it: a route switched on from the menu for a program that keeps
+    // the primary screen holds until the user switches it off.
+    if (touchShell &&
+        (metadata?.alternateScreen ?? false) &&
+        !frame.alternateScreen) {
+      touchTmux.leftAlternateScreen();
+    }
     if (frame.osc52Enabled != null) osc52Enabled = frame.osc52Enabled!;
     if (frame.rightClickPaste != null) rightClickPaste = frame.rightClickPaste!;
     if (frame.copyOnSelection != null) copyOnSelection = frame.copyOnSelection!;
@@ -671,7 +784,7 @@ class TerminalController extends ChangeNotifier {
         jsonDecode(frame.imagePasteShortcut!) as Map<String, dynamic>,
       );
     }
-    if (!_selectionUnchanged(frame)) selectionStart = selectionEnd = null;
+    if (!_retainSelection(frame)) selectionStart = selectionEnd = null;
     if (frame.full ||
         rows.length != frame.rows ||
         (rows.isNotEmpty && rows.first.length != frame.columns)) {
@@ -1481,14 +1594,18 @@ class TerminalController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// The selected text as currently shown: a selection may reach beyond the
+  /// visible area after a scroll (its endpoints stay on their content
+  /// lines), and the copy then covers exactly the highlighted rows, which
+  /// is what the user sees — never stale rows the viewport no longer holds.
   String selectedText() {
     final a = selectionStart, b = selectionEnd;
     if (a == null || b == null || rows.isEmpty) return '';
     final reversed = a.y > b.y || (a.y == b.y && a.x > b.x);
     final start = reversed ? b : a, end = reversed ? a : b;
     final out = StringBuffer();
-    for (var y = start.y; y <= end.y && y < rows.length; y++) {
-      if (y < 0 || rows[y].isEmpty) continue;
+    for (var y = max(start.y, 0); y <= end.y && y < rows.length; y++) {
+      if (rows[y].isEmpty) continue;
       final row = rows[y];
       final left = y == start.y ? start.x : 0;
       final right = y == end.y ? end.x : row.length - 1;
@@ -1502,7 +1619,12 @@ class TerminalController extends ChangeNotifier {
             ? value
             : value.replaceFirst(RegExp(r' +$'), ''),
       );
-      if (y < end.y && row.last.flags & 16 == 0) out.write('\n');
+      // A line break separates this row from the next one only when the
+      // selection actually reaches a next visible row: an end paged past
+      // the bottom edge copies the highlighted rows as they stand.
+      if (y < end.y && y + 1 < rows.length && row.last.flags & 16 == 0) {
+        out.write('\n');
+      }
     }
     return out.toString();
   }

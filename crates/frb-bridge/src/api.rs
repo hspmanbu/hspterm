@@ -7032,6 +7032,38 @@ pub async fn save_configuration_sync_interval(minutes: u32) -> Result<u32> {
     .await;
     crate::public_errors::finish(outcome)
 }
+/// Android touch shell: whether the auxiliary key strip hides with the soft
+/// keyboard (documented default) or stays at the bottom of the terminal.
+/// Device-local record, never synced; absence yields the default.
+pub async fn load_touch_keybar_preference() -> Result<bool> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        tokio::task::spawn_blocking(|| {
+            with_vault(|v| Ok(hspterm_storage_sync::touch_keybar::load(v)?))
+        })
+        .await?
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
+/// Saves the keybar preference through the same record CAS as the other
+/// device preferences and returns the confirmed value.
+pub async fn save_touch_keybar_preference(hide_when_keyboard_closed: bool) -> Result<bool> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        tokio::task::spawn_blocking(move || {
+            with_vault(|v| {
+                Ok(hspterm_storage_sync::touch_keybar::save(
+                    v,
+                    hide_when_keyboard_closed,
+                )?)
+            })
+        })
+        .await?
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
 /// The proposal's write-only secrets are immediately wrapped in a zeroizing
 /// buffer; neither this proposal nor passwords are returned or diagnosed.
 pub async fn save_configuration_sync_settings(proposal: String) -> Result<String> {

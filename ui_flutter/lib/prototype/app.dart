@@ -65,6 +65,7 @@ class PrototypeApp extends StatefulWidget {
     this.appearanceSettingsBuilder,
     this.sftpViewSettingsBuilder,
     this.touchKeybarBuilder,
+    this.touchKeybarSettingsBuilder,
   });
   final WorkbenchModel? model;
   final bool frameInitialized;
@@ -92,6 +93,10 @@ class PrototypeApp extends StatefulWidget {
   /// bottom of the shell only while the IME is open (second argument).
   final Widget Function(BuildContext context, bool keyboardOpen)?
   touchKeybarBuilder;
+
+  /// Android touch shell: settings entry of the key strip (hides with the
+  /// soft keyboard, or stays at the bottom of the terminal).
+  final WidgetBuilder? touchKeybarSettingsBuilder;
   @override
   State<PrototypeApp> createState() => PrototypeAppState();
 }
@@ -570,6 +575,8 @@ class PrototypeAppState extends State<PrototypeApp> {
                     typographySettingsBuilder: widget.typographySettingsBuilder,
                     terminalPreferencesBuilder:
                         widget.terminalPreferencesBuilder,
+                    touchKeybarSettingsBuilder:
+                        widget.touchKeybarSettingsBuilder,
                     diagnosticsBuilder: widget.diagnosticsBuilder,
                     fileOpenSettingsBuilder: widget.fileOpenSettingsBuilder,
                     sshNetworkSettingsBuilder: widget.sshNetworkSettingsBuilder,
@@ -595,6 +602,13 @@ class PrototypeAppState extends State<PrototypeApp> {
                           ),
                 },
               ),
+              // The key strip hugs the terminal's bottom edge: directly under
+              // it while the keyboard is closed (the user kept it on), or
+              // right above the IME while typing, where the navigation and the
+              // status line step aside.
+              if (touch && !keyboardOpen)
+                widget.touchKeybarBuilder?.call(context, keyboardOpen) ??
+                    const SizedBox.shrink(),
               if (narrow && !keyboardOpen)
                 _TouchNavBar(
                   model: m,
@@ -690,7 +704,7 @@ class PrototypeAppState extends State<PrototypeApp> {
                     ],
                   ),
                 ),
-              if (touch)
+              if (touch && keyboardOpen)
                 widget.touchKeybarBuilder?.call(context, keyboardOpen) ??
                     const SizedBox.shrink(),
             ],
