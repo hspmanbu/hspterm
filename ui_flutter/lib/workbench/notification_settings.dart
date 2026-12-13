@@ -10,9 +10,17 @@ class TerminalNotificationEditor extends StatefulWidget {
     super.key,
     required this.source,
     required this.revision,
+    this.requestSystemNotices,
   });
   final TerminalNotificationSettings source;
   final String revision;
+
+  /// Touch shell only: asks the system for POST_NOTIFICATIONS (the Android
+  /// 13+ runtime dialog; older systems grant without asking) when the
+  /// system-notification switch is turned on. True once notifications may
+  /// show. Null on the desktop, where the switch is the Windows notice
+  /// hub's and asks nothing.
+  final Future<bool> Function()? requestSystemNotices;
   @override
   State<TerminalNotificationEditor> createState() =>
       TerminalNotificationEditorState();
@@ -24,6 +32,10 @@ class TerminalNotificationEditorState
   final _quiet = TextEditingController();
   final _rules = <({TextEditingController text, bool regex, bool sensitive})>[];
   final _retired = <TextEditingController>{};
+
+  /// The system refused the notification permission on the last request;
+  /// the switch keeps the user's choice and the hint says where to grant it.
+  bool _systemDenied = false;
   bool get composing => [
     _quiet,
     ..._rules.map((r) => r.text),
@@ -47,6 +59,7 @@ class TerminalNotificationEditorState
     }
     _rules.clear();
     _values = widget.source.toJson();
+    _systemDenied = false;
     _quiet.text = '${widget.source.quietSeconds}';
     for (final r in widget.source.rules) {
       _rules.add((
@@ -54,6 +67,23 @@ class TerminalNotificationEditorState
         regex: r.regex,
         sensitive: r.caseSensitive,
       ));
+    }
+  }
+
+  /// Touch shell: the system notification switch. The permission dialog
+  /// follows the switch turning on; a refusal leaves the switch as the user
+  /// set it (the preference is honoured once the system setting is) and the
+  /// hint names the system settings.
+  Future<void> _systemNotices(bool on) async {
+    setState(() {
+      _values['desktop'] = on;
+      _systemDenied = false;
+    });
+    final request = widget.requestSystemNotices;
+    if (!on || request == null) return;
+    final granted = await request();
+    if (mounted && _values['desktop'] == true) {
+      setState(() => _systemDenied = !granted);
     }
   }
 
@@ -95,18 +125,22 @@ class TerminalNotificationEditorState
 
   @override
   Widget build(BuildContext context) {
-    Widget toggle(String key, String name, String hint) =>
-        CompactSettingsToggle(
-          child: SwitchListTile(
-            key: ValueKey('terminal-notify-$key'),
-            dense: true,
-            contentPadding: EdgeInsets.zero,
-            title: Text(name),
-            subtitle: hint.isEmpty ? null : Text(hint),
-            value: _values[key] as bool,
-            onChanged: (v) => setState(() => _values[key] = v),
-          ),
-        );
+    Widget toggle(
+      String key,
+      String name,
+      String hint, {
+      ValueChanged<bool>? onChanged,
+    }) => CompactSettingsToggle(
+      child: SwitchListTile(
+        key: ValueKey('terminal-notify-$key'),
+        dense: true,
+        contentPadding: EdgeInsets.zero,
+        title: Text(name),
+        subtitle: hint.isEmpty ? null : Text(hint),
+        value: _values[key] as bool,
+        onChanged: onChanged ?? (v) => setState(() => _values[key] = v),
+      ),
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -117,8 +151,20 @@ class TerminalNotificationEditorState
         toggle('osc', '远端 OSC 通知', '只显示文本，不执行动作、打开链接或获取网页内容。'),
         toggle('foreground', '当前焦点终端通知', '应用在前台且终端有焦点时，也显示应用内提示。'),
         toggle('background', '后台终端通知', '包括未选中的终端，或应用失焦时的终端。'),
-        // Desktop only: Android has no notification identity to register.
-        if (!touchShell)
+        if (touchShell)
+          // Android: the same stored switch, read by the system notices
+          // (terminal notices, session lost, transfer results) instead of
+          // the Windows notice hub.
+          toggle(
+            'desktop',
+            'Android 系统通知',
+            _systemDenied
+                ? '系统未授予通知权限，通知不会显示；请在系统设置中允许 HSPTerm 发送通知。'
+                : '默认关闭；开启时向系统申请通知权限（Android 13 及以上）。'
+                      '仅应用在后台时提示：终端通知、SSH 会话断开、传输完成或失败；不会自动重连或重试。',
+            onChanged: _systemNotices,
+          )
+        else
           toggle(
             'desktop',
             'Windows 桌面通知',

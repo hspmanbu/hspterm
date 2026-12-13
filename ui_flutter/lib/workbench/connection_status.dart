@@ -22,8 +22,20 @@ String terminalTransportSummary(TerminalTransportInfo value) {
 }
 
 class WorkbenchConnectionStatus extends StatefulWidget {
-  const WorkbenchConnectionStatus({super.key, required this.model});
+  const WorkbenchConnectionStatus({
+    super.key,
+    required this.model,
+    this.stacked = false,
+  });
   final LiveWorkbenchModel model;
+
+  /// Touch shell layout: the status grows downwards instead of squeezing
+  /// both texts into one row. The resource sample, when on, takes a row of
+  /// its own at the whole width (a phone had no room for it beside the
+  /// connection details), the connection details sit under it; a line
+  /// ellipsizes only once longer than the whole bar, with the full text in
+  /// its tooltip. Desktop keeps the single row.
+  final bool stacked;
   @override
   State<WorkbenchConnectionStatus> createState() =>
       _WorkbenchConnectionStatusState();
@@ -160,6 +172,16 @@ class _WorkbenchConnectionStatusState extends State<WorkbenchConnectionStatus>
               inspection.metrics ||
               resource != null ||
               inspection.error != null;
+          if (widget.stacked) {
+            return _stacked(
+              context,
+              source,
+              details,
+              resourceText,
+              resourceTooltip,
+              showResource,
+            );
+          }
           return LayoutBuilder(
             builder: (context, constraints) {
               double width(String text) {
@@ -230,6 +252,74 @@ class _WorkbenchConnectionStatusState extends State<WorkbenchConnectionStatus>
           );
         },
       ),
+    );
+  }
+
+  /// The touch shell layout (see [WorkbenchConnectionStatus.stacked]):
+  /// with sampling on, the sample is the first row and the connection
+  /// details the second; with it off, one row of details behind the monitor
+  /// icon that opens the panel. Both rows take the whole bar width and only
+  /// ellipsize beyond it.
+  Widget _stacked(
+    BuildContext context,
+    LiveTerminalSession source,
+    String details,
+    String resourceText,
+    String resourceTooltip,
+    bool showResource,
+  ) {
+    final hint = TextStyle(fontSize: 12, color: Theme.of(context).hintColor);
+    final lineStyle = DefaultTextStyle.of(context).style.merge(hint);
+    final detailsTooltip =
+        '$details\nRTT 取自当前 SSH 心跳成功 ACK，包含本机排队与当前 SSH 路线。不额外探测；关闭心跳、旧兼容模式或尚无有效样本显示 —。资源检查使用原连接的独立通道。';
+    Widget text(String value, String tooltip, {Key? key}) => Tooltip(
+      message: tooltip,
+      child: Text(
+        value,
+        key: key,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: lineStyle,
+      ),
+    );
+    Widget monitor(Widget child) => InkWell(
+      key: const ValueKey('remote-inspection-status'),
+      onTap: () => showRemoteInspection(context, source),
+      child: child,
+    );
+    const heart = Icon(Icons.monitor_heart_outlined, size: 15);
+    // The flexible text makes the row span the bar's width; the end
+    // alignment keeps the details at its right edge like the desktop's.
+    final detailsLine = Row(
+      mainAxisAlignment: MainAxisAlignment.end,
+      children: [
+        if (!showResource) ...[heart, const SizedBox(width: 8)],
+        Flexible(
+          child: text(
+            details,
+            detailsTooltip,
+            key: const ValueKey('workbench-connection-status'),
+          ),
+        ),
+      ],
+    );
+    if (!showResource) return monitor(detailsLine);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        monitor(
+          Row(
+            children: [
+              heart,
+              const SizedBox(width: 8),
+              Expanded(child: text(resourceText, resourceTooltip)),
+            ],
+          ),
+        ),
+        const SizedBox(height: 2),
+        detailsLine,
+      ],
     );
   }
 }

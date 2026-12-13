@@ -7033,8 +7033,9 @@ pub async fn save_configuration_sync_interval(minutes: u32) -> Result<u32> {
     crate::public_errors::finish(outcome)
 }
 /// Android touch shell: whether the auxiliary key strip hides with the soft
-/// keyboard (documented default) or stays at the bottom of the terminal.
-/// Device-local record, never synced; absence yields the default.
+/// keyboard or stays at the bottom of the terminal (documented default).
+/// Device-local record, never synced; absence yields the default, and a
+/// record stored by an earlier version keeps its own value.
 pub async fn load_touch_keybar_preference() -> Result<bool> {
     /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
     let outcome: Result<_> = crate::public_errors::guard(async move {

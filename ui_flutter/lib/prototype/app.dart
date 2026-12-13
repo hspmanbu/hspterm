@@ -180,6 +180,55 @@ class PrototypeAppState extends State<PrototypeApp> {
       );
   }
 
+  /// Touch shell status line: the workbench's stacked status (connection
+  /// details under the resource sample, each at the whole bar width — see
+  /// WorkbenchConnectionStatus.stacked) and nothing else. The app name, the
+  /// quiet notice box and the theme tag of the desktop row cost the phone
+  /// bar the room the sample needed; quiet notices still reach the user
+  /// through the warning/error SnackBars. The mock prototype stacks its own
+  /// two texts the same way.
+  Widget _touchStatus(BuildContext context) {
+    final status = widget.statusBarBuilder?.call(context);
+    if (status != null) {
+      // Tablets keep the desktop's quiet notice box beside the status; a
+      // phone has no room for it (warnings and errors still pop up).
+      if (MediaQuery.sizeOf(context).width >= touchNarrowBreakpoint) {
+        return Row(
+          children: [
+            SizedBox(
+              width: (MediaQuery.sizeOf(context).width * .16).clamp(0.0, 220.0),
+              child: const QuietNoticeView(),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Align(alignment: Alignment.centerRight, child: status),
+            ),
+          ],
+        );
+      }
+      return Align(alignment: Alignment.centerRight, child: status);
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: [
+        Text(
+          m.isMock ? 'UI 原型 · 模拟数据' : 'HSPTerm',
+          style: const TextStyle(fontSize: 11),
+        ),
+        if (m.focus != null)
+          Text(
+            m.isMock
+                ? 'RTT —  ·  PTY 模拟  ·  ${m.transfers.length} 个任务'
+                : '${m.focus!.statusLabel} · ${m.sessions.length} 个终端 · ${m.totalTransferCount} 个任务',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 10, color: Theme.of(context).hintColor),
+          ),
+      ],
+    );
+  }
+
   /// Android system back: an open panel closes first, a secondary page
   /// returns to the workspace, and on the terminal a second press within the
   /// window moves the task to the background. Never exits the process, never
@@ -385,47 +434,55 @@ class PrototypeAppState extends State<PrototypeApp> {
                 color: Theme.of(context).colorScheme.surface,
                 child: Row(
                   children: [
-                    const SizedBox(width: 10),
-                    GestureDetector(
-                      onPanStart: touch ? null : (_) => window(context, 'drag'),
-                      onDoubleTap: touch
-                          ? null
-                          : () => window(context, 'maximize'),
-                      onSecondaryTapUp: !touch && NativeMaximizeRegion.supported
-                          ? (_) => window(context, 'systemMenu')
-                          : null,
-                      child: Container(
-                        width: 27,
-                        height: 27,
-                        decoration: BoxDecoration(
-                          color: Theme.of(context).colorScheme.primary
-                              .withValues(alpha: .12),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Icon(
-                          Icons.terminal,
-                          color: Theme.of(context).colorScheme.primary,
-                          size: 18,
+                    // Touch shell: no app icon and no "HSPTerm" caption —
+                    // the bar starts with the host manager, so the tabs get
+                    // the width (the system has no window to drag here).
+                    if (touch)
+                      const SizedBox(width: 6)
+                    else ...[
+                      const SizedBox(width: 10),
+                      GestureDetector(
+                        onPanStart: touch
+                            ? null
+                            : (_) => window(context, 'drag'),
+                        onDoubleTap: touch
+                            ? null
+                            : () => window(context, 'maximize'),
+                        onSecondaryTapUp:
+                            !touch && NativeMaximizeRegion.supported
+                            ? (_) => window(context, 'systemMenu')
+                            : null,
+                        child: Container(
+                          width: 27,
+                          height: 27,
+                          decoration: BoxDecoration(
+                            color: Theme.of(context).colorScheme.primary
+                                .withValues(alpha: .12),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Icon(
+                            Icons.terminal,
+                            color: Theme.of(context).colorScheme.primary,
+                            size: 18,
+                          ),
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 9),
-                    // Window dragging/caption belong to desktop; the
-                    // touch shell has no native window to drag.
-                    touch
-                        ? const _TouchTitle('HSPTerm')
-                        : WindowDragRegion(
-                            onAction: (action) => window(context, action),
-                            child: const Text(
-                              'HSPTerm',
-                              style: TextStyle(
-                                fontFamily: Desk.mono,
-                                fontWeight: FontWeight.w600,
-                                fontSize: 13,
-                              ),
-                            ),
+                      const SizedBox(width: 9),
+                      // Window dragging/caption belong to desktop; the
+                      // touch shell has no native window to drag.
+                      WindowDragRegion(
+                        onAction: (action) => window(context, action),
+                        child: const Text(
+                          'HSPTerm',
+                          style: TextStyle(
+                            fontFamily: Desk.mono,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 13,
                           ),
-                    const SizedBox(width: 12),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                    ],
                     Tool(
                       Icons.dns_outlined,
                       '主机管理',
@@ -497,15 +554,26 @@ class PrototypeAppState extends State<PrototypeApp> {
                               ],
                             ),
                     ),
+                    // Touch shell: no split layout on Android, so no group
+                    // menu icon; its three terminal entries live in the
+                    // application menu below.
                     if (m.tabGroups.length == 1 &&
                         m.page == WorkPage.workspace &&
-                        !m.startPage)
+                        !m.startPage &&
+                        !touch)
                       GroupActions(model: m, group: m.layoutGroups.single),
                     PopupMenuButton<String>(
                       key: const ValueKey('app-menu'),
                       tooltip: '应用菜单',
                       icon: const Icon(Icons.more_horiz, size: 18),
                       onSelected: (s) {
+                        final group = m.layoutGroups.length == 1
+                            ? m.layoutGroups.single
+                            : null;
+                        if (group != null &&
+                            terminalGroupAction(context, m, group, s)) {
+                          return;
+                        }
                         if (s == 'settings') {
                           _settingsCategory = '外观';
                           navigate(WorkPage.settings);
@@ -537,6 +605,17 @@ class PrototypeAppState extends State<PrototypeApp> {
                           enabled: m.themeAvailable,
                           child: Text('切换深色 / 浅色'),
                         ),
+                        // The group menu's terminal entries, for the touch
+                        // shell that has no group-layout icon (only where
+                        // the icon would have shown: one group, a terminal
+                        // in front).
+                        if (touch &&
+                            m.tabGroups.length == 1 &&
+                            m.page == WorkPage.workspace &&
+                            !m.startPage) ...[
+                          const DeskMenuDivider(),
+                          ...terminalGroupMenuItems(m),
+                        ],
                         const DeskMenuDivider(),
                         DeskMenuItem(
                           value: 'sync',
@@ -620,7 +699,11 @@ class PrototypeAppState extends State<PrototypeApp> {
               // navigation give their height back to the terminal.
               if (!(narrow && keyboardOpen))
                 Container(
-                  height: 34,
+                  key: const ValueKey('workbench-status-bar'),
+                  // Touch shell: as tall as its stacked lines need (see
+                  // _touchStatus); desktop keeps the fixed single row.
+                  height: touch ? null : 34,
+                  constraints: const BoxConstraints(minHeight: 34),
                   padding: const EdgeInsets.symmetric(
                     horizontal: 12,
                     vertical: 2,
@@ -631,78 +714,58 @@ class PrototypeAppState extends State<PrototypeApp> {
                       top: BorderSide(color: Theme.of(context).dividerColor),
                     ),
                   ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        Icons.science_outlined,
-                        size: 13,
-                        color: Theme.of(context).colorScheme.primary,
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        m.isMock ? 'UI 原型 · 模拟数据' : 'HSPTerm',
-                        style: const TextStyle(fontSize: 11),
-                      ),
-                      // Phone widths: the quiet notice box gives its room to
-                      // the session text instead of overflowing the row.
-                      if (!(touch && narrow)) ...[
-                        const SizedBox(width: 8),
-                        SizedBox(
-                          width: (MediaQuery.sizeOf(context).width * .16).clamp(
-                            0.0,
-                            220.0,
-                          ),
-                          child: const QuietNoticeView(),
-                        ),
-                        const SizedBox(width: 8),
-                      ] else
-                        const SizedBox(width: 8),
-                      if (widget.statusBarBuilder != null)
-                        Expanded(
-                          flex: 5,
-                          child: Align(
-                            alignment: Alignment.centerRight,
-                            child: widget.statusBarBuilder!(context),
-                          ),
-                        )
-                      else ...[
-                        const Spacer(),
-                        if (m.focus != null)
-                          if (touch)
-                            Flexible(
-                              child: Text(
-                                m.isMock
-                                    ? 'RTT —  ·  PTY 模拟  ·  ${m.transfers.length} 个任务'
-                                    : '${m.focus!.statusLabel} · ${m.sessions.length} 个终端 · ${m.totalTransferCount} 个任务',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 10,
-                                  color: Theme.of(context).hintColor,
-                                ),
-                              ),
-                            )
-                          else
+                  child: touch
+                      ? _touchStatus(context)
+                      : Row(
+                          children: [
+                            Icon(
+                              Icons.science_outlined,
+                              size: 13,
+                              color: Theme.of(context).colorScheme.primary,
+                            ),
+                            const SizedBox(width: 6),
                             Text(
-                              m.isMock
-                                  ? 'RTT —  ·  PTY 模拟  ·  ${m.transfers.length} 个任务'
-                                  : '${m.focus!.statusLabel} · ${m.sessions.length} 个终端 · ${m.totalTransferCount} 个任务',
+                              m.isMock ? 'UI 原型 · 模拟数据' : 'HSPTerm',
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                            const SizedBox(width: 8),
+                            SizedBox(
+                              width: (MediaQuery.sizeOf(context).width * .16)
+                                  .clamp(0.0, 220.0),
+                              child: const QuietNoticeView(),
+                            ),
+                            const SizedBox(width: 8),
+                            if (widget.statusBarBuilder != null)
+                              Expanded(
+                                flex: 5,
+                                child: Align(
+                                  alignment: Alignment.centerRight,
+                                  child: widget.statusBarBuilder!(context),
+                                ),
+                              )
+                            else ...[
+                              const Spacer(),
+                              if (m.focus != null)
+                                Text(
+                                  m.isMock
+                                      ? 'RTT —  ·  PTY 模拟  ·  ${m.transfers.length} 个任务'
+                                      : '${m.focus!.statusLabel} · ${m.sessions.length} 个终端 · ${m.totalTransferCount} 个任务',
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    color: Theme.of(context).hintColor,
+                                  ),
+                                ),
+                            ],
+                            const SizedBox(width: 12),
+                            Text(
+                              m.light ? '浅色' : '深色',
                               style: TextStyle(
                                 fontSize: 10,
                                 color: Theme.of(context).hintColor,
                               ),
                             ),
-                      ],
-                      const SizedBox(width: 12),
-                      Text(
-                        m.light ? '浅色' : '深色',
-                        style: TextStyle(
-                          fontSize: 10,
-                          color: Theme.of(context).hintColor,
+                          ],
                         ),
-                      ),
-                    ],
-                  ),
                 ),
               if (touch && keyboardOpen)
                 widget.touchKeybarBuilder?.call(context, keyboardOpen) ??
@@ -735,21 +798,6 @@ class PrototypeAppState extends State<PrototypeApp> {
               : home;
         },
       ),
-    ),
-  );
-}
-
-/// Title text of the touch shell (no window drag region on Android).
-class _TouchTitle extends StatelessWidget {
-  const _TouchTitle(this.text);
-  final String text;
-  @override
-  Widget build(BuildContext context) => Text(
-    text,
-    style: const TextStyle(
-      fontFamily: Desk.mono,
-      fontWeight: FontWeight.w600,
-      fontSize: 13,
     ),
   );
 }

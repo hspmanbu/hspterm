@@ -15,9 +15,25 @@ import 'support/fake_backend.dart';
 
 class TouchBackend extends FakeBackend {
   final scrolls = <int>[];
+
+  /// Every mouse event that left the terminal: (column, row, action, button).
+  final wheels = <(int, int, int, int)>[];
   @override
   Future<void> scroll(int id, int lines) async {
     scrolls.add(lines);
+  }
+
+  @override
+  Future<void> mouse(
+    int id,
+    int column,
+    int row,
+    int action,
+    int button,
+    int mods,
+  ) async {
+    wheels.add((column, row, action, button));
+    super.mouse(id, column, row, action, button, mods);
   }
 }
 
@@ -1153,6 +1169,209 @@ void main() {
         await unmount(tester);
       }
     }),
+  );
+
+  testWidgets(
+    'Android: a mouse-reporting full-screen program scrolls by wheel events; an unanswered wheel falls back to PgUp/PgDn',
+    (tester) => onAndroid(() async {
+      // tmux with `mouse on` and `hermes --tui` in the pane: tmux enables
+      // mouse reporting on the outer terminal, copy-mode cannot move the
+      // program, and the local scrollback is empty.
+      await mount(tester, alternate: true, mouse: true);
+      try {
+        // Ten lines of travel = three wheel-up events (one per three lines)
+        // at the cell under the finger; no keys, no copy-mode, no dialog.
+        await swipe(tester, 20);
+        expect(b.wheels, hasLength(3));
+        expect(
+          b.wheels,
+          everyElement(
+            predicate<(int, int, int, int)>(
+              (e) => e.$3 == 3 && e.$4 == 3,
+              'wheel up (action 3)',
+            ),
+          ),
+        );
+        expect(b.wheels.first.$1, inInclusiveRange(1, 3), reason: 'column');
+        expect(b.wheels.first.$2, inInclusiveRange(0, 2), reason: 'row');
+        expect(b.keys, isEmpty);
+        expect(b.scrolls, isEmpty);
+        expect(find.text('拖动滚动 tmux 历史'), findsNothing);
+        expect(c.touchTmux.pending, isFalse);
+        // No answer came back: the next swipe still tries the wheel.
+        await swipe(tester, 20);
+        expect(b.wheels, hasLength(6));
+        // Two unanswered swipes in a row: the program ignores the wheel, and
+        // PgUp/PgDn take over — one page per eight lines of travel.
+        await swipe(tester, 20);
+        expect(b.wheels, hasLength(6));
+        expect(b.keys.map((k) => k.key), ['PageUp']);
+        expect(b.keys.every((k) => k.modifiers == 0 && k.kind == 0), isTrue);
+        await swipe(tester, -20);
+        expect(b.keys.map((k) => k.key), ['PageUp', 'PageDown']);
+        // The long press still selects locally over the wheel route.
+        await select(tester, [cellAt(1), cellAt(5)]);
+        expect(c.selectedText(), 'ello-');
+        await dismissMenu(tester);
+        // Mouse reporting off: the local/tmux routes are back and the
+        // verdict about the wheel is forgotten.
+        c.applyFrame(
+          fixture(
+            line: 'hello-world',
+            revision: 2,
+            contentRevision: 2,
+            alternate: true,
+          ),
+        );
+        await tester.pump();
+        await swipe(tester, 20);
+        expect(b.wheels, hasLength(6));
+        expect(find.text('拖动滚动 tmux 历史'), findsOneWidget);
+        await tester.tap(find.text('不滚动'));
+        await tester.pumpAndSettle();
+        // On again (another program took the pane): the wheel starts over...
+        c.applyFrame(
+          fixture(
+            line: 'hello-world',
+            revision: 3,
+            contentRevision: 2,
+            alternate: true,
+            mouse: true,
+          ),
+        );
+        await tester.pump();
+        await swipe(tester, 20);
+        expect(b.wheels, hasLength(9));
+        // ...and this time the program answers: the frame that follows
+        // proves the route, so later silent swipes keep sending wheel
+        // events instead of switching to page keys.
+        c.applyFrame(
+          fixture(
+            line: 'hello-world',
+            revision: 4,
+            contentRevision: 3,
+            alternate: true,
+            mouse: true,
+          ),
+        );
+        await tester.pump();
+        for (var i = 0; i < 3; i++) {
+          await swipe(tester, 20);
+        }
+        expect(b.wheels, hasLength(18));
+        expect(b.keys.map((k) => k.key), ['PageUp', 'PageDown']);
+        // A tap after the wheel route opens the keyboard like any tap and
+        // sends nothing: the app never knows whether tmux's copy-mode is up.
+        b.wheels.clear();
+        b.keys.clear();
+        final shows = keyboardShows(tester);
+        await tester.tapAt(cellAt(3), kind: _touch);
+        await tester.pumpAndSettle();
+        expect(keyboardShows(tester), shows + 1);
+        expect(b.keys, isEmpty);
+        expect(b.wheels, isEmpty);
+      } finally {
+        await unmount(tester);
+      }
+    }),
+  );
+
+  testWidgets(
+    'Android: an attached tmux pane reporting the mouse takes the wheel, a read-only viewer sends nothing',
+    (tester) => onAndroid(() async {
+      final history = TmuxHistoryTouchBackend();
+      await mount(tester, alternate: true, mouse: true, backend: history);
+      try {
+        // The app attached the session: with the mouse on, the wheel reaches
+        // tmux, which passes it to the pane's program or pages its history —
+        // not the guarded request, which would freeze the program's view.
+        c.tmuxReadonly = false;
+        c.notifyListeners();
+        await repump(tester);
+        history.history.clear();
+        await swipe(tester, 20);
+        expect(b.wheels, hasLength(3));
+        expect(history.history.where((r) => r.$2 != null), isEmpty);
+        expect(b.keys, isEmpty);
+        expect(b.scrolls, isEmpty);
+        expect(c.touchTmux.pending, isFalse);
+        // A read-only viewer can neither scroll nor be sent input.
+        c.tmuxReadonly = true;
+        c.notifyListeners();
+        await repump(tester);
+        b.wheels.clear();
+        await swipe(tester, 20);
+        expect(b.wheels, isEmpty);
+        expect(b.keys, isEmpty);
+        expect(b.scrolls, isEmpty);
+        expect(find.text('拖动滚动 tmux 历史'), findsNothing);
+      } finally {
+        await unmount(tester);
+      }
+    }),
+  );
+
+  testWidgets(
+    'Android: mouse reporting arriving on a screen in copy-mode leaves it before the first wheel event',
+    (tester) => onAndroid(() async {
+      await mount(tester, alternate: true);
+      try {
+        // tmux typed in a plain shell, confirmed by the prefix question, and
+        // a drag that entered copy-mode.
+        await swipe(tester, 20);
+        await tester.tap(find.text('tmux · 前缀 Ctrl+B'));
+        await tester.pumpAndSettle();
+        await swipe(tester, 20);
+        expect(c.touchTmux.pending, isTrue);
+        // A program with the mouse starts inside the pane: copy-mode is left
+        // exactly once (tmux would keep the wheel for its own view), the
+        // confirmation about the screen stays, and the next drag is wheel.
+        b.keys.clear();
+        c.applyFrame(
+          fixture(
+            line: 'hello-world',
+            revision: 2,
+            contentRevision: 2,
+            alternate: true,
+            mouse: true,
+          ),
+        );
+        await tester.pump();
+        expect(b.keys.map((k) => k.key), ['q']);
+        expect(c.touchTmux.pending, isFalse);
+        expect(c.touchTmux.prefix, 'b');
+        await swipe(tester, 20);
+        expect(b.wheels, hasLength(3));
+        expect(b.keys.map((k) => k.key), ['q']);
+        expect(find.text('拖动滚动 tmux 历史'), findsNothing);
+      } finally {
+        await unmount(tester);
+      }
+    }),
+  );
+
+  testWidgets(
+    'desktop: a mouse-reporting full-screen program keeps the forwarded hardware wheel',
+    (tester) async {
+      expect(touchShellOverride, isNull);
+      await mount(tester, alternate: true, mouse: true);
+      try {
+        // On desktop the capture is credible for a full-screen mouse
+        // program, so the hardware wheel is forwarded exactly as before the
+        // touch wheel route existed: the hover motion, one notch, no page
+        // keys, no copy-mode.
+        final mouse = TestPointer(1, PointerDeviceKind.mouse);
+        await tester.sendEventToBinding(mouse.hover(cellAt(3)));
+        await tester.sendEventToBinding(mouse.scroll(const Offset(0, -60)));
+        await tester.pumpAndSettle();
+        expect(b.wheels.where((e) => e.$3 >= 3).map((e) => e.$3), [3]);
+        expect(b.keys, isEmpty);
+        expect(b.scrolls, isEmpty);
+        expect(c.touchTmux.pending, isFalse);
+      } finally {
+        await unmount(tester);
+      }
+    },
   );
 
   testWidgets(

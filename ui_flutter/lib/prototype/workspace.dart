@@ -156,6 +156,62 @@ class _Tree extends StatelessWidget {
   }
 }
 
+/// The three non-layout entries of the group menu, shared with the touch
+/// shell's application menu (Android has no group-layout icon): what the
+/// selected tab's terminal can open. Returns false for any other value.
+bool terminalGroupAction(
+  BuildContext context,
+  WorkbenchModel model,
+  TabGroup group,
+  String value,
+) {
+  if (value == 'inspection') {
+    final tab = model.tabById(group.selectedId);
+    if (!context.mounted || tab == null) return true;
+    if (model.isMock) {
+      notice(context, '模拟终端不探测远端资源或读取进程');
+    } else {
+      showRemoteInspection(context, model.session(tab) as LiveTerminalSession);
+    }
+  } else if (value == 'agent') {
+    final tab = model.tabById(group.selectedId);
+    if (!context.mounted || tab == null) return true;
+    if (model case final LiveWorkbenchModel live) {
+      showTerminalAgent(
+        context,
+        live,
+        model.session(tab) as LiveTerminalSession,
+      );
+    } else {
+      notice(context, '模拟终端不会读取私钥或建立 Agent 授权');
+    }
+  } else if (value == 'forwardings') {
+    final tab = model.tabById(group.selectedId);
+    if (!context.mounted || tab == null) return true;
+    final session = model.session(tab);
+    if (model.isMock) {
+      notice(context, '模拟终端不建立真实端口转发');
+    } else if (model case final LiveWorkbenchModel live) {
+      showSavedForwardings(
+        context,
+        live,
+        session.host.snapshot(),
+        terminal: session as LiveTerminalSession,
+      );
+    }
+  } else {
+    return false;
+  }
+  return true;
+}
+
+/// The entries above, as menu items for the touch shell's application menu.
+List<PopupMenuEntry<String>> terminalGroupMenuItems(WorkbenchModel model) => [
+  const DeskMenuItem(value: 'forwardings', child: Text('当前终端端口转发')),
+  const DeskMenuItem(value: 'agent', child: Text('应用内 Agent · 限时授权')),
+  const DeskMenuItem(value: 'inspection', child: Text('远端资源与进程 · 可选')),
+];
+
 class GroupActions extends StatelessWidget {
   const GroupActions({super.key, required this.model, required this.group});
   final WorkbenchModel model;
@@ -167,9 +223,7 @@ class GroupActions extends StatelessWidget {
     icon: const Icon(Icons.splitscreen_outlined, size: 16),
     padding: EdgeInsets.zero,
     itemBuilder: (_) => [
-      const DeskMenuItem(value: 'forwardings', child: Text('当前终端端口转发')),
-      const DeskMenuItem(value: 'agent', child: Text('应用内 Agent · 限时授权')),
-      const DeskMenuItem(value: 'inspection', child: Text('远端资源与进程 · 可选')),
+      ...terminalGroupMenuItems(model),
       const DeskMenuDivider(),
       for (final (side, label) in [
         (TabPlacement.left, '左'),
@@ -196,44 +250,8 @@ class GroupActions extends StatelessWidget {
       ],
     ],
     onSelected: (value) {
-      if (value == 'inspection') {
-        final tab = model.tabById(group.selectedId);
-        if (!context.mounted || tab == null) return;
-        if (model.isMock) {
-          notice(context, '模拟终端不探测远端资源或读取进程');
-        } else {
-          showRemoteInspection(
-            context,
-            model.session(tab) as LiveTerminalSession,
-          );
-        }
-      } else if (value == 'agent') {
-        final tab = model.tabById(group.selectedId);
-        if (!context.mounted || tab == null) return;
-        if (model case final LiveWorkbenchModel live) {
-          showTerminalAgent(
-            context,
-            live,
-            model.session(tab) as LiveTerminalSession,
-          );
-        } else {
-          notice(context, '模拟终端不会读取私钥或建立 Agent 授权');
-        }
-      } else if (value == 'forwardings') {
-        final tab = model.tabById(group.selectedId);
-        if (!context.mounted || tab == null) return;
-        final session = model.session(tab);
-        if (model.isMock) {
-          notice(context, '模拟终端不建立真实端口转发');
-        } else if (model case final LiveWorkbenchModel live) {
-          showSavedForwardings(
-            context,
-            live,
-            session.host.snapshot(),
-            terminal: session as LiveTerminalSession,
-          );
-        }
-      } else if (value == 'max') {
+      if (terminalGroupAction(context, model, group, value)) return;
+      if (value == 'max') {
         model.maximize(group.id);
       } else if (value == 'merge') {
         model.focusGroup(group.id);

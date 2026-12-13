@@ -52,6 +52,7 @@ import 'remote_destination.dart';
 import 'terminal_links.dart';
 import 'terminal_paths.dart';
 import 'terminal_notifications.dart';
+import 'android_notices.dart';
 import 'forwarding_dialog.dart';
 import 'forwarding_status.dart';
 import '../src/rust/forwardings/runtime.dart' show RunStatus;
@@ -114,6 +115,14 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
   /// Android touch shell: whether the key strip hides with the soft keyboard.
   final _touchKeybarPreference = TouchKeybarPreferenceController();
 
+  /// Android touch shell: system notifications while the app is in the
+  /// background (session lost, transfer ended, terminal notices) and the
+  /// permission dialog behind their switch. Desktop keeps its Windows
+  /// notice hub alone.
+  AndroidSystemNoticeSink? _systemSink;
+  SystemTerminalDesktopNotices? _systemDesktop;
+  WorkbenchSystemNotices? _systemNotices;
+
   bool _syncDialogOpen = false;
   String? _shownSyncReview;
   void _syncChanged() {
@@ -172,6 +181,18 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     });
     // Threshold-gated stall/jank/counts instrumentation (round-8 feedback).
     _diagnostics.start();
+    if (touchShell) {
+      // One sink behind every Android system notification: the workbench's
+      // own events and the terminal notice hub's "desktop" side.
+      _systemSink = AndroidSystemNoticeSink(onTap: _activateSystemNotice);
+      _systemDesktop = SystemTerminalDesktopNotices(_systemSink!);
+      _systemNotices = WorkbenchSystemNotices(
+        model: m,
+        sink: _systemSink!,
+        enabled: () => systemNoticesAllowed(m),
+        activate: _activateSystemNotice,
+      );
+    }
     _noticeHub = TerminalNoticeHub(
       inline: (notice, activate) {
         final context = _navigator.currentContext;
@@ -186,6 +207,9 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
           action: SnackBarAction(label: '查看终端', onPressed: activate),
         );
       },
+      // Touch shell: a background terminal notice goes to the Android
+      // notification shade instead of the Windows action center.
+      desktop: _systemDesktop,
       failure: (message) {
         final context = _navigator.currentContext;
         if (!mounted || context == null) return;
@@ -224,7 +248,16 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     m.requestTmuxChoice ??= _tmuxRequest;
     _unlocked = widget.model != null;
     if (!_unlocked) unawaited(_inspectVault());
-    if (_unlocked) _loadTouchKeybarPreference();
+    if (_unlocked) {
+      _loadTouchKeybarPreference();
+      // Launched from a notification: once the first frame is up, open what
+      // it was about.
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => unawaited(
+          _systemNotices?.launchFromNotification() ?? Future.value(),
+        ),
+      );
+    }
     _lockedExit = AppLifecycleListener(
       onExitRequested: () async {
         // The unlocked workbench owns the activity confirmation. Before unlock,
@@ -553,6 +586,9 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
             const Duration(seconds: 2),
             () => _sampleMemory(MemorySampleTrigger.vaultSettled),
           );
+          // Launched from a notification while the vault was locked: open
+          // what it was about now that the workbench is up.
+          unawaited(_systemNotices?.launchFromNotification() ?? Future.value());
         });
       }
     } catch (error) {
@@ -595,8 +631,34 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     _password.dispose();
     _confirmation.dispose();
     _touchKeybarPreference.dispose();
+    _systemNotices?.dispose();
     if (widget.model == null) m.dispose();
     super.dispose();
+  }
+
+  /// A system notification was tapped (Android): the tab it was about is
+  /// brought forward, the transfer queue for a task, or the terminal of a
+  /// notice the hub still holds as current. The touch shell shows one pane
+  /// at a time, so the SFTP or queue pane in front of the terminal goes
+  /// first. The system already returned to the app; this only decides what
+  /// it shows.
+  void _activateSystemNotice(String payload) {
+    if (!mounted || !_unlocked || m.isClosing) return;
+    if (payload == noticeTransfersPayload) {
+      unawaited(
+        _workbench.currentState?.touchPane(true, queue: true) ?? Future.value(),
+      );
+      return;
+    }
+    unawaited(() async {
+      await _workbench.currentState?.touchPane(false);
+      if (!mounted) return;
+      if (payload.startsWith('tab:')) {
+        await _activateNoticeTab(payload.substring(4));
+        return;
+      }
+      _systemDesktop?.tapped(payload);
+    }());
   }
 
   /// The key strip preference is a device-local record, readable once the
@@ -608,13 +670,16 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
   /// Android soft-keyboard key strip for the focused terminal. Keys take the
   /// focused view's hardware-key path (controller.key); nothing is typed
   /// locally. While the IME is open the strip always shows; once it closes
-  /// the user's preference decides (hidden by default, or kept under the
-  /// terminal).
+  /// the user's preference decides (hidden, or kept under the terminal —
+  /// and then only while the terminal is in front: the SFTP panel and the
+  /// queue page replace it on a phone, and the SFTP panel maximized hides
+  /// it on a tablet too).
   Widget _touchKeybar(bool keyboardOpen) {
     final source = m.focus as LiveTerminalSession?;
     if (source == null || m.page != WorkPage.workspace || m.startPage) {
       return const SizedBox.shrink();
     }
+    final terminalInFront = touchKeybarTerminalInFront(m);
     return ListenableBuilder(
       listenable: _touchKeybarPreference,
       builder: (context, _) =>
@@ -622,6 +687,7 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
             keyboardOpen: keyboardOpen,
             hideWhenKeyboardClosed:
                 _touchKeybarPreference.hideWhenKeyboardClosed,
+            terminalInFront: terminalInFront,
           )
           ? TouchKeybar(
               key: ValueKey('touch-keybar-${source.id}'),
@@ -694,10 +760,18 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
             TypographySettingsPanel(controller: m.typography),
         terminalPreferencesBuilder: (_) => TerminalPreferencesPanel(
           gateway: NativeTerminalPreferencesGateway(m),
+          // Android: the notifications switch asks the system for its
+          // permission the first time it is turned on.
+          requestSystemNotices: _systemSink?.requestPermission,
         ),
         diagnosticsBuilder: (_) =>
             DiagnosticsPanel(gateway: NativeDiagnosticsGateway(m)),
-        statusBarBuilder: (_) => WorkbenchConnectionStatus(model: m),
+        statusBarBuilder: (_) => WorkbenchConnectionStatus(
+          model: m,
+          // Touch shell: the status stacks so a phone shows the resource
+          // sample in full; desktop keeps its single row.
+          stacked: touchShell,
+        ),
         noticeBuilder: (_) =>
             ConfigurationSyncBanner(controller: m.configurationSync),
         paletteSettingsBuilder: (_) =>

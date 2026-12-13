@@ -14,7 +14,7 @@ class MemoryGateway implements TouchKeybarPreferenceGateway {
   @override
   Future<bool> load() async {
     if (failLoad) throw StateError('vault locked');
-    return stored ?? true;
+    return stored ?? false;
   }
 
   @override
@@ -42,47 +42,55 @@ SwitchListTile _switch(WidgetTester tester) => tester.widget<SwitchListTile>(
 );
 
 void main() {
-  test('hides by default; the stored answer applies once loaded', () async {
-    final gateway = MemoryGateway()..stored = false;
+  test('stays by default; a stored answer applies once loaded', () async {
+    // A record left by an earlier version (the hiding was on) keeps its
+    // value; the documented default for everyone else is the strip staying.
+    final gateway = MemoryGateway()..stored = true;
     final controller = TouchKeybarPreferenceController(gateway: gateway);
     addTearDown(controller.dispose);
     expect(
       controller.hideWhenKeyboardClosed,
-      isTrue,
-      reason: 'documented default',
+      isFalse,
+      reason: 'documented default: the strip stays',
     );
     expect(controller.loaded, isFalse);
     await controller.load();
-    expect(controller.hideWhenKeyboardClosed, isFalse);
+    expect(controller.hideWhenKeyboardClosed, isTrue);
     expect(controller.loaded, isTrue);
     expect(controller.error, isNull);
     // Loading again neither asks the store nor changes anything.
     await controller.load();
-    expect(controller.hideWhenKeyboardClosed, isFalse);
+    expect(controller.hideWhenKeyboardClosed, isTrue);
+    // No record at all: the default comes back from the store as well.
+    final fresh = TouchKeybarPreferenceController(gateway: MemoryGateway());
+    addTearDown(fresh.dispose);
+    await fresh.load();
+    expect(fresh.hideWhenKeyboardClosed, isFalse);
+    expect(fresh.loaded, isTrue);
   });
 
   test(
-    'turning the hiding off saves at once and applies the confirmed value',
+    'turning the hiding on saves at once and applies the confirmed value',
     () async {
       final gateway = MemoryGateway();
       final controller = TouchKeybarPreferenceController(gateway: gateway);
       addTearDown(controller.dispose);
       var notified = 0;
       controller.addListener(() => notified++);
-      await controller.setHideWhenKeyboardClosed(false);
-      expect(gateway.saves, [false]);
-      expect(gateway.stored, isFalse);
-      expect(controller.hideWhenKeyboardClosed, isFalse);
+      await controller.setHideWhenKeyboardClosed(true);
+      expect(gateway.saves, [true]);
+      expect(gateway.stored, isTrue);
+      expect(controller.hideWhenKeyboardClosed, isTrue);
       expect(controller.loaded, isTrue);
       expect(notified, greaterThan(0));
       // The next start finds it again.
       final again = TouchKeybarPreferenceController(gateway: gateway);
       addTearDown(again.dispose);
       await again.load();
-      expect(again.hideWhenKeyboardClosed, isFalse);
-      await controller.setHideWhenKeyboardClosed(true);
-      expect(gateway.saves, [false, true]);
-      expect(controller.hideWhenKeyboardClosed, isTrue);
+      expect(again.hideWhenKeyboardClosed, isTrue);
+      await controller.setHideWhenKeyboardClosed(false);
+      expect(gateway.saves, [true, false]);
+      expect(controller.hideWhenKeyboardClosed, isFalse);
     },
   );
 
@@ -90,11 +98,11 @@ void main() {
     final gateway = MemoryGateway()..failSave = true;
     final controller = TouchKeybarPreferenceController(gateway: gateway);
     addTearDown(controller.dispose);
-    await controller.setHideWhenKeyboardClosed(false);
-    expect(gateway.saves, [false]);
+    await controller.setHideWhenKeyboardClosed(true);
+    expect(gateway.saves, [true]);
     expect(
       controller.hideWhenKeyboardClosed,
-      isTrue,
+      isFalse,
       reason: 'still the default',
     );
     expect(controller.error, contains('保存快捷键条偏好失败'));
@@ -108,11 +116,11 @@ void main() {
       final controller = TouchKeybarPreferenceController(gateway: gateway);
       addTearDown(controller.dispose);
       await controller.load();
-      expect(controller.hideWhenKeyboardClosed, isTrue);
+      expect(controller.hideWhenKeyboardClosed, isFalse);
       expect(controller.error, contains('读取快捷键条偏好失败'));
       gateway.failLoad = false;
-      await controller.setHideWhenKeyboardClosed(false);
-      expect(controller.hideWhenKeyboardClosed, isFalse);
+      await controller.setHideWhenKeyboardClosed(true);
+      expect(controller.hideWhenKeyboardClosed, isTrue);
       expect(controller.error, isNull);
     },
   );
@@ -126,15 +134,35 @@ void main() {
       touchKeybarShows(keyboardOpen: true, hideWhenKeyboardClosed: false),
       isTrue,
     );
+    // The keyboard stays open even over the SFTP panel: the strip stays too.
+    expect(
+      touchKeybarShows(
+        keyboardOpen: true,
+        hideWhenKeyboardClosed: true,
+        terminalInFront: false,
+      ),
+      isTrue,
+    );
     expect(
       touchKeybarShows(keyboardOpen: false, hideWhenKeyboardClosed: true),
       isFalse,
-      reason: 'hidden once the keyboard closes (default)',
+      reason: 'hidden once the keyboard closes (user turned it on)',
     );
     expect(
       touchKeybarShows(keyboardOpen: false, hideWhenKeyboardClosed: false),
       isTrue,
-      reason: 'kept under the terminal',
+      reason: 'kept under the terminal (default)',
+    );
+    // Kept under the terminal only while the terminal is in front: the
+    // SFTP panel and the queue page replace it on a phone.
+    expect(
+      touchKeybarShows(
+        keyboardOpen: false,
+        hideWhenKeyboardClosed: false,
+        terminalInFront: false,
+      ),
+      isFalse,
+      reason: 'no terminal to reach while the SFTP panel is up',
     );
   });
 
@@ -146,14 +174,15 @@ void main() {
     addTearDown(controller.dispose);
     await _mountPanel(tester, controller);
     expect(find.text('软键盘收起时隐藏快捷键条'), findsOneWidget);
-    expect(_switch(tester).value, isTrue);
+    expect(_switch(tester).value, isFalse, reason: 'default: stays');
+    expect(find.textContaining('默认关闭'), findsOneWidget);
     expect(gateway.saves, isEmpty, reason: 'nothing saved by showing it');
     await tester.tap(
       find.byKey(const ValueKey('touch-keybar-hide-when-keyboard-closed')),
     );
     await tester.pumpAndSettle();
-    expect(gateway.saves, [false]);
-    expect(_switch(tester).value, isFalse);
+    expect(gateway.saves, [true]);
+    expect(_switch(tester).value, isTrue);
     expect(find.textContaining('保存快捷键条偏好失败'), findsNothing);
     // A failed save returns the switch to the value still in effect.
     gateway.failSave = true;
@@ -161,8 +190,8 @@ void main() {
       find.byKey(const ValueKey('touch-keybar-hide-when-keyboard-closed')),
     );
     await tester.pumpAndSettle();
-    expect(gateway.saves, [false, true]);
-    expect(_switch(tester).value, isFalse);
+    expect(gateway.saves, [true, false]);
+    expect(_switch(tester).value, isTrue);
     expect(find.textContaining('保存快捷键条偏好失败'), findsOneWidget);
   });
 

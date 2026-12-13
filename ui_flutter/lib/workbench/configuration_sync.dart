@@ -344,7 +344,8 @@ class ConfigurationSyncController extends ChangeNotifier {
     return error;
   }
 
-  bool get noticeDismissed => _dismissedFault != null && _dismissedFault == _activeFault;
+  bool get noticeDismissed =>
+      _dismissedFault != null && _dismissedFault == _activeFault;
   void dismissNotice() {
     _dismissedFault = _activeFault;
     error = null;
@@ -667,6 +668,7 @@ class ConfigurationSyncController extends ChangeNotifier {
     if (fault != null) _dismissedFault = fault;
     return _synchronize(automatic: false);
   }
+
   Future<void> _synchronize({required bool automatic}) => _run(() async {
     if (state?.eligible != true) return;
     historyRead = false;

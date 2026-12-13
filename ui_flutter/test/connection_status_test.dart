@@ -7,6 +7,7 @@ import 'transfer_connection_selection_test.dart' show session;
 import 'support/terminal_cleanup.dart';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hspterm/src/rust/api.dart' as rust;
 import 'package:hspterm/terminal/controller.dart';
@@ -89,6 +90,111 @@ void main() {
           expect(connection.data, isNot(contains('终端')));
           expect(tester.takeException(), isNull);
         }
+      } finally {
+        await tester.pumpWidget(const SizedBox());
+        await drainAsync(tester, model.shutdown());
+        model.dispose();
+        await closeTerminal(tester, source.controller);
+        source.disposeInspection();
+      }
+    },
+  );
+
+  testWidgets(
+    'touch shell: the sample gets its own full-width row, the connection details sit under it, nothing is squeezed away',
+    (tester) async {
+      final source = session('Fixture', 1, 4);
+      final model = _StatusModel(source);
+      source.inspection.metrics = true;
+      source.inspection.summary = RemoteResourceSummary(
+        RemoteResourceSample.parse(
+          jsonEncode({
+            'version': 1,
+            'boot': '01234567-89ab-cdef-0123-456789abcdef',
+            'millis': 1000,
+            'cpu_total': 100,
+            'cpu_idle': 20,
+            'memory_total': 1024,
+            'memory_available': 256,
+            'disk_total': 2048,
+            'disk_available': 512,
+            'rx': 1024,
+            'tx': 512,
+          }),
+        ),
+        null,
+      );
+      try {
+        RenderParagraph paragraph(Finder text) =>
+            tester.renderObject<RenderParagraph>(text);
+        // The test font is a square 1em per glyph, far wider than the real
+        // one: at a phone bar's width (480 minus padding) the whole sample
+        // still reads in full; narrower bars ellipsize instead of overflowing.
+        for (final width in [456.0, 360.0]) {
+          final fits = width >= 450;
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: Align(
+                  alignment: Alignment.topRight,
+                  child: SizedBox(
+                    width: width,
+                    child: WorkbenchConnectionStatus(
+                      model: model,
+                      stacked: true,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          final bar = find.byType(WorkbenchConnectionStatus);
+          final resource = find.byKey(
+            const ValueKey('remote-inspection-status'),
+          );
+          final connection = find.byKey(
+            const ValueKey('workbench-connection-status'),
+          );
+          // Two rows: the sample above, the details below; both right-aligned
+          // to the bar's edge, the sample as wide as the bar.
+          expect(
+            tester.getRect(resource).bottom,
+            lessThanOrEqualTo(tester.getRect(connection).top),
+          );
+          expect(tester.getRect(resource).left, tester.getRect(bar).left);
+          expect(
+            tester.getRect(connection).right,
+            closeTo(tester.getRect(bar).right, 1),
+          );
+          final sample = paragraph(
+            find.descendant(of: resource, matching: find.byType(Text)),
+          );
+          final label = sample.text.toPlainText();
+          // No second sample yet: CPU and rates read —, memory and disk
+          // are single-sample values.
+          expect(label, 'CPU — · 内存 75% · 根盘 75% · 收↓— 发↑—');
+          // The whole sample reads in full at a phone bar's width; a narrower
+          // bar ellipsizes the line instead of overflowing.
+          expect(sample.didExceedMaxLines, !fits, reason: 'width $width');
+          expect(
+            tester.getRect(connection).top - tester.getRect(resource).bottom,
+            lessThan(6),
+            reason: 'one compact status, not two rows of padding',
+          );
+          expect(tester.takeException(), isNull);
+        }
+        // Sampling off: one row of details behind the monitor icon, the bar
+        // back to the desktop's height.
+        source.inspection.metrics = false;
+        source.inspection.summary = null;
+        source.inspection.notifyListeners();
+        await tester.pump();
+        final bar = find.byType(WorkbenchConnectionStatus);
+        expect(tester.getSize(bar).height, lessThanOrEqualTo(34));
+        expect(find.textContaining('CPU'), findsNothing);
+        expect(find.byIcon(Icons.monitor_heart_outlined), findsOneWidget);
+        expect(tester.takeException(), isNull);
       } finally {
         await tester.pumpWidget(const SizedBox());
         await drainAsync(tester, model.shutdown());

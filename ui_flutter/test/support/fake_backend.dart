@@ -172,6 +172,7 @@ class FakeBackend implements TerminalBackend {
 
 rust.RenderFrame fixture({
   int revision = 1,
+  int contentRevision = 1,
   bool full = true,
   bool mouse = false,
   bool alternate = false,
@@ -181,7 +182,7 @@ rust.RenderFrame fixture({
   List<rust.RenderHyperlink>? hyperlinks,
 }) => rust.RenderFrame(
   revision: revision,
-  contentRevision: 1,
+  contentRevision: contentRevision,
   outputLines: 0,
   sizeLocked: false,
   searchRevision: null,

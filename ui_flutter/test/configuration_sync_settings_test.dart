@@ -302,10 +302,7 @@ void main() {
       expect(gateway.writes, hasLength(1));
       final proposal = gateway.writes.single;
       expect(proposal['confirm_target_change'], isTrue);
-      expect(
-        proposal['derive_collection'],
-        'https://fixture.invalid/dav/',
-      );
+      expect(proposal['derive_collection'], 'https://fixture.invalid/dav/');
       expect(
         proposal['target'],
         containsPair(

@@ -262,8 +262,16 @@ class NativeTerminalPreferencesGateway implements TerminalPreferencesGateway {
 }
 
 class TerminalPreferencesPanel extends StatefulWidget {
-  const TerminalPreferencesPanel({super.key, required this.gateway});
+  const TerminalPreferencesPanel({
+    super.key,
+    required this.gateway,
+    this.requestSystemNotices,
+  });
   final TerminalPreferencesGateway gateway;
+
+  /// Touch shell: the Android notification permission request behind the
+  /// system-notification switch (see [TerminalNotificationEditor.requestSystemNotices]).
+  final Future<bool> Function()? requestSystemNotices;
   @override
   State<TerminalPreferencesPanel> createState() =>
       _TerminalPreferencesPanelState();
@@ -451,7 +459,7 @@ class _TerminalPreferencesPanelState extends State<TerminalPreferencesPanel> {
                 scrollable: true,
                 title: const Text('保存终端设置？'),
                 content: Text(
-                  '历史上限 ${value.historyLines} 行仅作用于新建终端，不裁剪现有历史。光标和配色作为默认值更新，远端控制序列仍可临时覆盖。OSC52 ${value.osc52 ? '允许读写' : '关闭读写'}。右键${value.rightPaste ? '粘贴（Shift+右键菜单）' : '菜单'}；远端鼠标捕获优先。选中即复制${value.copySelection ? '开启（全空白不复制）' : '关闭'}。路径直贴${value.pastePaths ? '开启' : '关闭'}。多行粘贴安全预览始终保留。\n终端通知${value.notifications.enabled ? '开启' : '关闭'}；Windows桌面通知${value.notifications.desktop ? '开启' : '关闭'}；远端正文预览${value.notifications.preview ? '开启，可能含敏感内容' : '关闭'}。SFTP任务不发送桌面通知。',
+                  '历史上限 ${value.historyLines} 行仅作用于新建终端，不裁剪现有历史。光标和配色作为默认值更新，远端控制序列仍可临时覆盖。OSC52 ${value.osc52 ? '允许读写' : '关闭读写'}。右键${value.rightPaste ? '粘贴（Shift+右键菜单）' : '菜单'}；远端鼠标捕获优先。选中即复制${value.copySelection ? '开启（全空白不复制）' : '关闭'}。路径直贴${value.pastePaths ? '开启' : '关闭'}。多行粘贴安全预览始终保留。\n终端通知${value.notifications.enabled ? '开启' : '关闭'}；${touchShell ? 'Android系统通知' : 'Windows桌面通知'}${value.notifications.desktop ? '开启' : '关闭'}；远端正文预览${value.notifications.preview ? '开启，可能含敏感内容' : '关闭'}。${touchShell ? '系统通知仅在应用退后台时提示终端通知、SSH会话断开与SFTP任务结果，不自动重连或重试。' : 'SFTP任务不发送桌面通知。'}',
                 ),
                 actions: [
                   TextButton(
@@ -718,6 +726,7 @@ class _TerminalPreferencesPanelState extends State<TerminalPreferencesPanel> {
                   key: _notificationEditor,
                   source: source.value.notifications,
                   revision: '${source.scope}/${source.revision}',
+                  requestSystemNotices: widget.requestSystemNotices,
                 ),
               const Divider(height: 32),
               Wrap(

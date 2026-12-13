@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../platform/touch_shell.dart';
 import '../src/rust/forwardings/runtime.dart' show RunStatus;
 import '../workbench/forwarding_dialog.dart';
 import '../workbench/forwarding_status.dart';
@@ -222,20 +224,82 @@ class _TerminalTabStripState extends State<TerminalTabStrip> {
     });
   }
 
+  /// Touch shell card width: the smallest width that shows every title in
+  /// full, shared by all cards of the strip (one uniform width). The chrome
+  /// around the title is the card's own: 2 margin + 9 leading padding + the
+  /// 6 state dot + 7 gap + the 30 close button (pinned cards have none) +
+  /// the forwarding mark when the host has saved rules. A title longer than
+  /// half the strip is capped there and ellipsized, so two cards always fit
+  /// side by side and the rest of the strip scrolls.
+  double _touchTabWidth(BuildContext context, double viewport) {
+    final style = DefaultTextStyle.of(context).style.copyWith(fontSize: 11);
+    final scaler = MediaQuery.textScalerOf(context),
+        direction = Directionality.of(context);
+    var widest = 0.0;
+    for (final t in group.tabs) {
+      final session = model.session(t);
+      final live =
+          !model.isMock &&
+              model is LiveWorkbenchModel &&
+              session is LiveTerminalSession
+          ? session
+          : null;
+      final painter = TextPainter(
+        text: TextSpan(text: terminalTabLabel(model, t), style: style),
+        textDirection: direction,
+        textScaler: scaler,
+        maxLines: 1,
+      )..layout();
+      final chrome =
+          2 +
+          9 +
+          6 +
+          7 +
+          (t.pinned ? 0 : 30) +
+          (live != null && (live.forwardings.rules.value?.isNotEmpty ?? false)
+              ? 18
+              : 0) +
+          1;
+      if (painter.width + chrome > widest) widest = painter.width + chrome;
+      painter.dispose();
+    }
+    return widest.clamp(90.0, math.max(90.0, viewport * .5));
+  }
+
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, bounds) {
-      // Narrower default cards (Windows workbench feedback): more tabs fit
-      // before scrolling; hover/selected visuals are unchanged.
-      final width = ((bounds.maxWidth - 32) / group.tabs.length).clamp(
-        90.0,
-        150.0,
-      );
-      final viewport = (bounds.maxWidth - 32).clamp(0.0, double.infinity);
+      final touch = touchShell;
+      // Touch shell: the new-tab button stands outside the scrolling tab
+      // area, fixed at its right edge, so the area itself is narrower.
       final trailing = widget.onNewTab == null ? 0.0 : 30.0;
-      final contentWidth = group.tabs.length * (width + 2) + 28 + trailing;
+      final viewport = (bounds.maxWidth - 32 - (touch ? trailing : 0)).clamp(
+        0.0,
+        double.infinity,
+      );
+      final width = touch
+          ? _touchTabWidth(context, viewport)
+          // Narrower default cards (Windows workbench feedback): more tabs
+          // fit before scrolling; hover/selected visuals are unchanged.
+          : ((bounds.maxWidth - 32) / group.tabs.length).clamp(90.0, 150.0);
+      final contentWidth =
+          group.tabs.length * (width + 2) + 28 + (touch ? 0 : trailing);
       final spare = (viewport - contentWidth).clamp(0.0, double.infinity);
       revealSelected(width, viewport);
+      final newTab = widget.onNewTab == null
+          ? null
+          : SizedBox(
+              width: 30,
+              child: IconButton(
+                key: const ValueKey('new-terminal'),
+                tooltip: '新建终端标签',
+                onPressed: () async {
+                  if (await leave()) await widget.onNewTab!();
+                },
+                icon: const Icon(Icons.add, size: 15),
+                padding: EdgeInsets.zero,
+              ),
+            );
       return Row(
         children: [
           SizedBox(
@@ -309,25 +373,17 @@ class _TerminalTabStripState extends State<TerminalTabStrip> {
                                 .withValues(alpha: .2),
                     ),
                   ),
-                  // Browser-style trailing new-tab button: flows after the
-                  // last card instead of the former fixed top-right slot.
-                  if (widget.onNewTab != null)
-                    SizedBox(
-                      width: 30,
-                      child: IconButton(
-                        key: const ValueKey('new-terminal'),
-                        tooltip: '新建终端标签',
-                        onPressed: () async {
-                          if (await leave()) await widget.onNewTab!();
-                        },
-                        icon: const Icon(Icons.add, size: 15),
-                        padding: EdgeInsets.zero,
-                      ),
-                    ),
+                  // Desktop: browser-style trailing new-tab button, flowing
+                  // after the last card instead of the former fixed top-right
+                  // slot.
+                  if (newTab != null && !touch) newTab,
                 ],
               ),
             ),
           ),
+          // Touch shell: the same button outside the scrolling area, pinned
+          // to its right edge — it never scrolls away with the tabs.
+          if (newTab != null && touch) newTab,
           if (widget.onWindowAction != null && spare > 0)
             SizedBox(
               width: spare,

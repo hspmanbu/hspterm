@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../prototype/model.dart' show WorkbenchModel;
 import '../prototype/settings_style.dart';
 import '../src/rust/api.dart' as rust;
 
@@ -37,13 +38,15 @@ class TouchKeybarPreferenceController extends ChangeNotifier {
     : _gateway = gateway ?? const NativeTouchKeybarPreferenceGateway();
 
   final TouchKeybarPreferenceGateway _gateway;
-  bool _hideWhenKeyboardClosed = true;
+  bool _hideWhenKeyboardClosed = false;
   bool _loaded = false, _busy = false, _disposed = false;
   String? _error;
   Future<void>? _loading;
 
   /// True: the strip shows only while the soft keyboard is open. False: the
-  /// strip stays at the bottom of the terminal whatever the keyboard does.
+  /// strip stays at the bottom of the terminal whatever the keyboard does
+  /// (the documented default; a record stored by an earlier version keeps
+  /// its own value).
   bool get hideWhenKeyboardClosed => _hideWhenKeyboardClosed;
   bool get loaded => _loaded;
   bool get busy => _busy;
@@ -64,7 +67,7 @@ class TouchKeybarPreferenceController extends ChangeNotifier {
     } catch (error) {
       if (_disposed) return;
       // The default stays in effect; the settings page shows why.
-      _error = '读取快捷键条偏好失败；暂按默认（软键盘收起时隐藏）显示。';
+      _error = '读取快捷键条偏好失败；暂按默认（常驻终端底部）显示。';
     }
     _notify();
   }();
@@ -97,12 +100,21 @@ class TouchKeybarPreferenceController extends ChangeNotifier {
 }
 
 /// The preference as the shell applies it: the strip always shows while the
-/// IME is open; once it closes, only a user who turned the hiding off keeps
-/// it under the terminal.
+/// IME is open; once it closes, only a user who left the hiding off keeps
+/// it under the terminal — and only while the terminal itself is in front
+/// ([terminalInFront]): the SFTP panel and the queue page replace the
+/// terminal on a phone, and the keys have no terminal to reach there.
 bool touchKeybarShows({
   required bool keyboardOpen,
   required bool hideWhenKeyboardClosed,
-}) => keyboardOpen || !hideWhenKeyboardClosed;
+  bool terminalInFront = true,
+}) => keyboardOpen || (!hideWhenKeyboardClosed && terminalInFront);
+
+/// Whether the terminal area of the workbench is on screen: on a phone the
+/// open SFTP panel (files, or the queue page behind its button) replaces
+/// it; on a tablet the panel sits beside it unless maximized.
+bool touchKeybarTerminalInFront(WorkbenchModel model) =>
+    !(model.sidebar && (model.touchNarrow || model.filesMaximized));
 
 /// Settings entry of the touch keybar preference. The switch saves at once;
 /// a failed save returns the switch to the value still in effect.
@@ -153,7 +165,9 @@ class _TouchKeybarSettingsPanelState extends State<TouchKeybarSettingsPanel> {
         contentPadding: EdgeInsets.zero,
         title: const Text('软键盘收起时隐藏快捷键条'),
         subtitle: Text(
-          error ?? '默认开启：快捷键条仅随软键盘显示。关闭后常驻在终端底部，不随键盘收起。',
+          error ??
+              '默认关闭：快捷键条常驻在终端底部，不随键盘收起（SFTP 面板在前台时不显示）。'
+                  '开启后快捷键条仅随软键盘显示。',
           style: TextStyle(
             fontSize: 11,
             color: error == null ? null : Theme.of(context).colorScheme.error,

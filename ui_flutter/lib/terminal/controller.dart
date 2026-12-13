@@ -776,6 +776,15 @@ class TerminalController extends ChangeNotifier {
         !frame.alternateScreen) {
       touchTmux.leftAlternateScreen();
     }
+    // The program turned the mouse on (tmux `mouse on`, a TUI): drags
+    // scroll it with wheel events from now on, so a copy-mode opened by
+    // the earlier drag routes is left before the wheel reaches the pane.
+    if (touchShell &&
+        metadata != null &&
+        !metadata!.mouseReporting &&
+        frame.mouseReporting) {
+      touchTmux.mouseReportingBegan();
+    }
     if (frame.osc52Enabled != null) osc52Enabled = frame.osc52Enabled!;
     if (frame.rightClickPaste != null) rightClickPaste = frame.rightClickPaste!;
     if (frame.copyOnSelection != null) copyOnSelection = frame.copyOnSelection!;

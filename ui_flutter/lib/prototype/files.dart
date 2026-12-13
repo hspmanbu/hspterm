@@ -24,6 +24,7 @@ import 'file_scrollbar.dart';
 import 'cached_path_field.dart';
 import 'queue.dart';
 import 'bookmarks.dart';
+import 'touch_downloads.dart';
 import '../platform/explorer_drop.dart';
 import '../platform/touch_shell.dart';
 import '../app_notice.dart';
@@ -113,7 +114,14 @@ class SftpSidebar extends StatelessWidget {
         color: Theme.of(context).colorScheme.surface,
         child: model.queueMaximized
             ? queueBuilder?.call(context) ?? TransferQueue(model: model)
-            : files,
+            // Under the file list alone: a footer naming the downloads in
+            // progress with their speed and the way to the queue.
+            : Column(
+                children: [
+                  Expanded(child: files),
+                  TouchDownloadLine(model: model),
+                ],
+              ),
       );
     }
     return LayoutBuilder(

@@ -1,14 +1,16 @@
 //! Device-local Android touch keybar preference: whether the auxiliary key
-//! strip hides with the soft keyboard (default) or stays at the bottom of the
-//! terminal. Versioned JSON with the same record CAS discipline as the other
-//! device preferences; never synced, never in backups, no network.
+//! strip hides with the soft keyboard or stays at the bottom of the terminal
+//! (the documented default). Versioned JSON with the same record CAS
+//! discipline as the other device preferences; never synced, never in
+//! backups, no network.
 use crate::{RecordChange, StorageError, Vault};
 use serde::{Deserialize, Serialize};
 
 const RECORD: &str = "device-touch-keybar-v1";
 const MAX_BYTES: usize = 4096;
-/// Documented default: the strip only shows while the soft keyboard is open.
-pub const DEFAULT_HIDE_WHEN_KEYBOARD_CLOSED: bool = true;
+/// Documented default: the strip stays at the bottom of the terminal. A
+/// record stored by an earlier version keeps its own value untouched.
+pub const DEFAULT_HIDE_WHEN_KEYBOARD_CLOSED: bool = false;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -78,15 +80,17 @@ mod tests {
     fn keybar_defaults_persists_and_rejects_corrupt_records() {
         let root = tempfile::tempdir().unwrap();
         let mut v = Vault::create(&root.path().join("keybar.vault"), b"synthetic-master").unwrap();
-        assert!(load(&mut v).unwrap(), "documented default");
-        assert!(!save(&mut v, false).unwrap());
-        assert!(!load(&mut v).unwrap());
+        // Documented default: the strip stays (the hiding is off). A record
+        // stored by an earlier version keeps the value it has.
+        assert!(!load(&mut v).unwrap(), "documented default");
         assert!(save(&mut v, true).unwrap());
         assert!(load(&mut v).unwrap());
+        assert!(!save(&mut v, false).unwrap());
+        assert!(!load(&mut v).unwrap());
         let raw = v.get_bounded(RECORD, MAX_BYTES).unwrap().unwrap();
         assert_eq!(
             std::str::from_utf8(raw.as_slice()).unwrap(),
-            "{\"version\":1,\"hide_when_keyboard_closed\":true}"
+            "{\"version\":1,\"hide_when_keyboard_closed\":false}"
         );
         for corrupt in [
             "{\"version\":2,\"hide_when_keyboard_closed\":false}",

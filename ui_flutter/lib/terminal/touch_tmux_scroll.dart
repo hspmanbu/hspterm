@@ -68,6 +68,16 @@ class TouchTmuxScroll {
     _sought = false;
   }
 
+  /// The pane's program turned the mouse on (tmux `mouse on`, a TUI asking
+  /// for the mouse): a drag now scrolls it with wheel events (see the
+  /// terminal view), so a copy-mode the keys or guarded route opened is left
+  /// first — otherwise tmux keeps the wheel for its copy-mode view and the
+  /// program never sees it. The confirmation about the screen (tmux, prefix)
+  /// stays: the program may turn the mouse off again.
+  void mouseReportingBegan() {
+    if (pending) unawaited(leave());
+  }
+
   /// A drag of [lines] (positive: towards older history) on a screen the
   /// local terminal cannot scroll. Returns true when the drag needs nothing
   /// else; false when the keys route is the remaining way and may be offered

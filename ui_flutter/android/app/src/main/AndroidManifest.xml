@@ -1,5 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Android 13+ asks for this at runtime before any notification shows:
+         SSH session lost and transfer finished/failed while the app is in
+         the background (see workbench/android_notices.dart). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <application
         android:label="hspterm"
         android:name="${applicationName}"

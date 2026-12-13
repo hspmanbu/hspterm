@@ -1972,8 +1972,9 @@ Future<int> saveConfigurationSyncInterval({required int minutes}) => RustLib
     .crateApiSaveConfigurationSyncInterval(minutes: minutes);
 
 /// Android touch shell: whether the auxiliary key strip hides with the soft
-/// keyboard (documented default) or stays at the bottom of the terminal.
-/// Device-local record, never synced; absence yields the default.
+/// keyboard or stays at the bottom of the terminal (documented default).
+/// Device-local record, never synced; absence yields the default, and a
+/// record stored by an earlier version keeps its own value.
 Future<bool> loadTouchKeybarPreference() =>
     RustLib.instance.api.crateApiLoadTouchKeybarPreference();
 

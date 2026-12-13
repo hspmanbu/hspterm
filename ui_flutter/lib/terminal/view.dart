@@ -163,6 +163,24 @@ class TerminalViewState extends State<TerminalView>
   /// cannot scroll; when it ends, the tmux copy-mode route is offered once.
   bool _touchTmuxOffer = false;
 
+  /// Android: wheel route for a mouse-reporting screen (tmux with `mouse
+  /// on`, or a TUI that asked for the mouse). The drag becomes wheel events
+  /// the program scrolls by itself — copy-mode cannot move a full-screen
+  /// program, and the local scrollback has nothing of a pane tmux redraws.
+  /// One event per [touchWheelLines] lines of finger travel (the usual
+  /// three-line step of mouse-aware programs). A program that ignores wheel
+  /// events gets PgUp/PgDn instead: a swipe whose wheel produced no output
+  /// is a miss, two misses in a row switch the route for the rest of this
+  /// mouse-reporting episode, and a single answered wheel proves the route
+  /// for good. The probe is settled when the next swipe begins, so a slow
+  /// link's answer still counts.
+  static const touchWheelLines = 3, touchPageLines = 8;
+  bool _touchWheelProven = false, _touchWheelDead = false;
+  int _touchWheelMisses = 0;
+  int? _touchWheelProbe;
+  int _touchWheelCarry = 0;
+  (bool, bool)? _touchWheelScreen;
+
   /// Shared tmux history request state of this terminal: the desktop rail and
   /// the Android touch drag use the same single outstanding request.
   late TmuxHistoryTracker _tmuxHistory;
@@ -441,6 +459,15 @@ class TerminalViewState extends State<TerminalView>
     _syncSuggestions();
     _hoverLink.value = null;
     final f = c.metadata;
+    if (_touch && f != null) {
+      // Another program took the screen, or this one turned the mouse off:
+      // what was learned about the wheel route no longer holds.
+      final screen = (f.mouseReporting, f.alternateScreen);
+      if (_touchWheelScreen case final known?) {
+        if (known != screen) _touchWheelReset();
+      }
+      _touchWheelScreen = screen;
+    }
     final animate =
         c.visible &&
         _focus.hasFocus &&
@@ -893,10 +920,10 @@ class TerminalViewState extends State<TerminalView>
 
   /// Remote mouse forwarding only while the capture is credible: with the
   /// plain-shell proof ready, leftover TUI mouse mode gets no events. The
-  /// touch shell never forwards pointer events at all — a mouse-reporting
-  /// program and the tmux viewer get the same local gestures as a plain
-  /// shell (finger scroll through the local history, long-press selection,
-  /// tap for the keyboard); nothing is routed to the remote as a mouse.
+  /// touch shell forwards no presses here — a mouse-reporting program and
+  /// the tmux viewer get the same local gestures as a plain shell (long-press
+  /// selection, tap for the keyboard); a drag goes through the wheel route
+  /// of [_touchWheel] instead, the only pointer input it ever sends.
   bool get _forwardRemoteMouse => !_touch && _capture && !c.shellInputReady;
 
   /// Anchor cell of the active local drag in the current viewport. The
@@ -1021,19 +1048,23 @@ class TerminalViewState extends State<TerminalView>
   /// Android touch gestures (stage 2): single-finger drag scrolls history,
   /// long press starts a free selection whose handles can be dragged, a
   /// finger lifting on a bare long press opens the paste menu, two fingers
-  /// pinch to zoom the font. Nothing here reaches the remote as a mouse
-  /// event, whatever the remote program negotiated (mouse reporting, tmux).
-  /// Desktop never enters these paths.
+  /// pinch to zoom the font. No press, drag or release reaches the remote as
+  /// a mouse event, whatever the remote program negotiated. The single
+  /// exception is the drag on a mouse-reporting screen, which becomes wheel
+  /// events so the program scrolls itself (see [_touchWheel]). Desktop never
+  /// enters these paths.
   bool get _touch => touchShell;
   bool _touchEvent(PointerEvent event) =>
       _touch && event.kind == PointerDeviceKind.touch;
 
   /// One history line per cell height of finger travel, routed exactly like
   /// a wheel notch on the local scrollback. A mouse-reporting program gets
-  /// the same local scroll: the touch shell sends no button 4/5 events.
+  /// the drag as wheel events instead (the one exception to "nothing reaches
+  /// the remote as a mouse": it is the only way a tmux pane's own program
+  /// scrolls); every other screen scrolls locally.
   void _scrollLines(Offset local, int lines) {
     if (lines == 0 || c.id == null) return;
-    if (_touch && _touchTmuxScroll(lines)) return;
+    if (_touch && _touchTmuxScroll(local, lines)) return;
     _run(c.scroll(lines));
   }
 
@@ -1046,7 +1077,12 @@ class TerminalViewState extends State<TerminalView>
   /// TouchTmuxScroll). A route the user confirmed holds whatever screen the
   /// pane shows now. True when the lines were consumed there. The local
   /// scroll serves every other screen, desktop included.
-  bool _touchTmuxScroll(int lines) {
+  ///
+  /// A mouse-reporting screen comes first: its program wants the wheel and
+  /// copy-mode cannot move it, so the drag is sent as wheel events
+  /// ([_touchWheel]); without mouse reporting the copy-mode routes below
+  /// stay as they were.
+  bool _touchTmuxScroll(Offset local, int lines) {
     final frame = c.metadata;
     if (frame == null) return false;
     final tmux = c.touchTmux;
@@ -1054,6 +1090,19 @@ class TerminalViewState extends State<TerminalView>
     final confirmed = tmux.prefix != null || tmux.pending;
     final unscrollable =
         frame.alternateScreen || (attached == false && frame.historyLines == 0);
+    if (frame.mouseReporting &&
+        attached != true &&
+        (unscrollable || attached != null || confirmed)) {
+      // A mouse-reporting screen tmux certainly owns, or a full-screen one,
+      // scrolls itself: tmux passes the wheel to the pane's program or pages
+      // its own history, and a TUI outside tmux scrolls by its own rules.
+      // The local scroll stays for a primary screen with local history and
+      // no tmux known (nothing says the wheel would be answered). A
+      // read-only viewer can neither scroll nor be sent input: nothing is.
+      _touchWheel(local, lines, frame);
+      return true;
+    }
+    if (!frame.mouseReporting) _touchWheelReset();
     if (!confirmed && !unscrollable) return false;
     if (tmux.drag(lines)) return true;
     // An attached session on the primary screen keeps its local history
@@ -1109,6 +1158,71 @@ class TerminalViewState extends State<TerminalView>
       return;
     }
     tmux.prefix = prefix;
+  }
+
+  /// The drag [lines] (positive: towards older history) on a mouse-reporting
+  /// screen, sent as wheel events at the cell under the finger (SGR
+  /// `ESC[<64;x;yM` / `ESC[<65;x;yM` when the program negotiated SGR, the
+  /// legacy encoding otherwise — the terminal's own mouse encoder decides,
+  /// exactly like the desktop wheel). One event per [touchWheelLines] lines
+  /// of travel; once the route proved dead, one PgUp/PgDn per
+  /// [touchPageLines] lines instead.
+  void _touchWheel(Offset local, int lines, rust.RenderFrame frame) {
+    if (!c.connected) return;
+    if (!_touchWheelProven && !_touchWheelDead && _touchWheelProbe == null) {
+      // Armed by the first event of this swipe; settled at the next swipe's
+      // start, when any answer had time to arrive.
+      _touchWheelProbe = frame.contentRevision;
+    }
+    final dead = _touchWheelDead,
+        unit = dead ? touchPageLines : touchWheelLines;
+    _touchWheelCarry += lines;
+    final count = _touchWheelCarry ~/ unit;
+    if (count == 0) return;
+    _touchWheelCarry -= count * unit;
+    final cell = _point(local);
+    for (var i = 0; i < count.abs(); i++) {
+      if (dead) {
+        _run(
+          c.orderedKeys([
+            rust.KeyboardInput(
+              key: count > 0 ? 'PageUp' : 'PageDown',
+              modifiers: 0,
+              kind: 0,
+            ),
+          ]),
+        );
+      } else {
+        // Action 3 = wheel up, 4 = wheel down (the desktop wheel's codes).
+        _run(c.mouse(cell.x, cell.y, count > 0 ? 3 : 4, 3, 0));
+      }
+    }
+  }
+
+  /// A new swipe begins: the previous swipe's wheel probe is settled against
+  /// the frame as it stands now (output since then = the program answered).
+  void _touchWheelSwipeBegan() {
+    final probe = _touchWheelProbe;
+    _touchWheelProbe = null;
+    _touchWheelCarry = 0;
+    if (probe == null || _touchWheelProven || _touchWheelDead) return;
+    final frame = c.metadata;
+    if (frame == null) return;
+    if (frame.contentRevision != probe) {
+      _touchWheelProven = true;
+      _touchWheelMisses = 0;
+    } else if (++_touchWheelMisses >= 2) {
+      _touchWheelDead = true;
+    }
+  }
+
+  /// Another screen (mouse turned off, or the full-screen program ended):
+  /// what was learned about this program's wheel no longer holds.
+  void _touchWheelReset() {
+    _touchWheelProven = _touchWheelDead = false;
+    _touchWheelMisses = 0;
+    _touchWheelProbe = null;
+    _touchWheelCarry = 0;
   }
 
   void _touchDown(PointerDownEvent event) {
@@ -1379,6 +1493,7 @@ class TerminalViewState extends State<TerminalView>
     if (!_touchScrolling &&
         (event.localPosition - _touchOrigin).distance > kTouchSlop) {
       _touchScrolling = true;
+      _touchWheelSwipeBegan();
       _touchLongPress?.cancel();
       _touchLongPress = null;
     }
@@ -1479,6 +1594,7 @@ class TerminalViewState extends State<TerminalView>
     _touchBaseStart = _touchBaseEnd = null;
     _touchSelecting = _touchScrolling = false;
     _touchScrollCarry = 0;
+    _touchWheelCarry = 0;
   }
 
   /// Grid cell under a global position, or null before the first layout.
