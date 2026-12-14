@@ -1,0 +1,412 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+
+import '../platform/local_storage.dart';
+import '../prototype/model.dart';
+
+/// Identity of a transfer task once it stopped running, for the upload cache
+/// cleanup: [finished] tasks never read their local source again.
+typedef TransferEnded = ({String id, bool finished});
+
+/// Browsing state of the "本地文件" panel: roots (the app's own storage plus
+/// the SAF directory grants), the current directory and its listing, the
+/// navigation history, and the cache copies uploads of URI-only documents go
+/// through. The panel renders it with the SFTP list's own row model.
+///
+/// Nothing here connects anything or touches a remote; the panel feeds the
+/// resolved local paths to the workbench's transfer queue.
+class LocalFilesController extends ChangeNotifier {
+  LocalFilesController({required this.backend});
+  final LocalStorageBackend backend;
+
+  List<LocalRoot> roots = const [];
+  LocalDirectory? directory;
+  List<LocalEntry> entries = const [];
+  bool loading = false, ready = false;
+  String? error;
+  final back = <LocalDirectory>[];
+  final forward = <LocalDirectory>[];
+
+  /// Document URI of every tree directory visited (by root and relative
+  /// path): a SAF child query needs the parent's document, not its path.
+  final _directoryUris = <String, String>{};
+
+  /// Cache copies made for uploads, by local path until the queue accepts
+  /// them, then by task id until the task finished.
+  final _untrackedCopies = <String, String>{};
+  final _uploadCopies = <String, String>{};
+  Future<void>? _preparing;
+  int _request = 0;
+
+  /// Resolves the app root, clears last run's upload cache and loads the
+  /// roots; [openPath] reveals a filesystem path (a download's folder).
+  Future<void> start({String? openPath}) async {
+    await _ensurePrepared();
+    await refreshRoots();
+    if (openPath != null) {
+      await revealPath(openPath);
+    } else if (directory == null) {
+      await navigate(LocalDirectory(backend.appRoot, ''));
+    }
+  }
+
+  Future<void> _ensurePrepared() {
+    if (ready) return Future.value();
+    final pending = _preparing;
+    if (pending != null) return pending;
+    final future = _prepare();
+    _preparing = future;
+    return future;
+  }
+
+  Future<void> _prepare() async {
+    try {
+      await backend.prepare();
+      ready = true;
+    } finally {
+      _preparing = null;
+    }
+  }
+
+  Future<void> refreshRoots() async {
+    await _ensurePrepared();
+    try {
+      roots = List.unmodifiable(await backend.roots());
+      _notify();
+    } catch (error) {
+      _fail('无法读取本地存储位置：${describe(error)}');
+    }
+  }
+
+  /// Filesystem path "下载到本地文件" downloads into (the app root, which
+  /// the panel shows first); the store is prepared on first use.
+  Future<String> downloadDirectory() async {
+    await _ensurePrepared();
+    return backend.appRoot.path ?? '/应用内部存储';
+  }
+
+  /// Shows a filesystem path (a file's own folder counts) in whatever root
+  /// contains it — the app root or a shared-storage tree. False when no
+  /// root contains the path (the caller keeps whatever is shown).
+  Future<bool> revealPath(String path) async {
+    await _ensurePrepared();
+    if (roots.isEmpty) await refreshRoots();
+    var normalized = path.replaceAll('\\', '/');
+    if (normalized.length > 1 && normalized.endsWith('/')) {
+      normalized = normalized.substring(0, normalized.length - 1);
+    }
+    final isDirectory =
+        !File(normalized).existsSync() ||
+        FileSystemEntity.isDirectorySync(normalized);
+    final folder = isDirectory
+        ? normalized
+        : normalized.substring(0, normalized.lastIndexOf('/'));
+    LocalRoot? best;
+    for (final root in roots) {
+      final base = root.path;
+      if (base == null) continue;
+      final inside = folder == base
+          ? ''
+          : folder.startsWith('$base/')
+          ? folder.substring(base.length + 1)
+          : null;
+      if (inside != null &&
+          (best == null || (best.path?.length ?? 0) < base.length)) {
+        best = root;
+      }
+    }
+    if (best == null) return false;
+    final base = best.path!;
+    final inside = folder == base ? '' : folder.substring(base.length + 1);
+    await navigate(LocalDirectory(best, inside));
+    return true;
+  }
+
+  Future<void> navigate(LocalDirectory target, {bool remember = true}) async {
+    await _ensurePrepared();
+    final request = ++_request;
+    final origin = directory;
+    // Inside a tree, a sub-directory lists through its own document.
+    if (target.root.uri != null &&
+        target.relative.isNotEmpty &&
+        target.parentUri == null) {
+      target = LocalDirectory(
+        target.root,
+        target.relative,
+        parentUri: await _documentUriOf(target),
+      );
+      if (request != _request) return;
+    }
+    if (origin != null && remember && !_sameDirectory(origin, target)) {
+      back.add(origin);
+      forward.clear();
+    }
+    directory = target;
+    entries = const [];
+    loading = true;
+    error = null;
+    _notify();
+    try {
+      final listed = await backend.list(target);
+      if (request != _request) return;
+      entries = List.unmodifiable(listed);
+    } catch (error) {
+      if (request != _request) return;
+      _fail('无法读取目录：${describe(error)}');
+      return;
+    } finally {
+      if (request == _request) {
+        loading = false;
+        _notify();
+      }
+    }
+  }
+
+  /// The document URI of a tree directory, remembered from the visit that
+  /// entered it or resolved by walking down from the tree root by name.
+  Future<String?> _documentUriOf(LocalDirectory target) async {
+    final cached = _directoryUris[_key(target)];
+    if (cached != null) return cached;
+    String? uri;
+    var relative = '';
+    for (final part in target.relative.split('/')) {
+      final listing = await backend.list(
+        LocalDirectory(target.root, relative, parentUri: uri),
+      );
+      LocalEntry? match;
+      for (final entry in listing) {
+        if (entry.directory && entry.name == part) {
+          match = entry;
+          break;
+        }
+      }
+      final found = match?.uri;
+      if (found == null) return null;
+      uri = found;
+      relative = relative.isEmpty ? part : '$relative/$part';
+      _directoryUris[_key(LocalDirectory(target.root, relative))] = found;
+    }
+    return uri;
+  }
+
+  String _key(LocalDirectory value) => '${value.root.id}/${value.relative}';
+
+  static bool _sameDirectory(LocalDirectory a, LocalDirectory b) =>
+      a.root.id == b.root.id && a.relative == b.relative;
+
+  /// Enters a folder (a tap in the list); opens a file with the system
+  /// ([openFile] overrides the system launch, e.g. the built-in preview).
+  Future<void> openEntry(
+    LocalEntry entry, {
+    List<String>? mimes,
+    Future<void> Function(LocalEntry)? openFile,
+  }) async {
+    if (entry.directory) {
+      final current = directory!;
+      final relative = current.relative.isEmpty
+          ? entry.name
+          : '${current.relative}/${entry.name}';
+      final uri = entry.uri;
+      if (uri != null) {
+        _directoryUris[_key(LocalDirectory(current.root, relative))] = uri;
+      }
+      await navigate(LocalDirectory(current.root, relative, parentUri: uri));
+      return;
+    }
+    if (openFile != null) {
+      await openFile(entry);
+      return;
+    }
+    final shown = await backend.open(entry, mimes: mimes);
+    if (!shown) throw StateError('系统文件管理器无法打开此文件夹');
+  }
+
+  Future<void> up() async {
+    final current = directory;
+    if (current == null || current.relative.isEmpty) return;
+    final slash = current.relative.lastIndexOf('/');
+    await navigate(
+      LocalDirectory(
+        current.root,
+        slash <= 0 ? '' : current.relative.substring(0, slash),
+      ),
+    );
+  }
+
+  Future<void> goBack() async {
+    if (back.isEmpty || directory == null) return;
+    final target = back.removeLast();
+    forward.add(directory!);
+    await navigate(target, remember: false);
+  }
+
+  Future<void> goForward() async {
+    if (forward.isEmpty || directory == null) return;
+    final target = forward.removeLast();
+    back.add(directory!);
+    await navigate(target, remember: false);
+  }
+
+  Future<void> refresh() async {
+    final current = directory;
+    if (current == null) return;
+    await navigate(current, remember: false);
+  }
+
+  /// The system directory picker (`ACTION_OPEN_DOCUMENT_TREE`); the grant
+  /// is persisted by the native side, so the root survives restarts.
+  Future<bool> addRoot() async {
+    await _ensurePrepared();
+    try {
+      final root = await backend.pickRoot();
+      if (root == null) return false;
+      await refreshRoots();
+      await navigate(LocalDirectory(root, ''));
+      return true;
+    } catch (error) {
+      _fail('目录授权失败：${describe(error)}');
+      return false;
+    }
+  }
+
+  Future<void> removeRoot(LocalRoot root) async {
+    if (root.kind == LocalRootKind.app) return;
+    try {
+      await backend.releaseRoot(root);
+    } catch (error) {
+      _fail('取消目录授权失败：${describe(error)}');
+      return;
+    }
+    _directoryUris.removeWhere((key, _) => key.startsWith('${root.id}/'));
+    await refreshRoots();
+    if (directory?.root.id == root.id) {
+      await navigate(LocalDirectory(backend.appRoot, ''), remember: false);
+    }
+  }
+
+  Future<LocalEntry?> createFolder(String name) async {
+    final parent = directory!;
+    try {
+      final created = await backend.createDirectory(parent, name);
+      await refresh();
+      return created;
+    } catch (error) {
+      _fail('新建文件夹失败：${describe(error)}');
+      return null;
+    }
+  }
+
+  Future<LocalEntry?> rename(LocalEntry entry, String name) async {
+    final parent = directory!;
+    try {
+      final renamed = await backend.rename(parent, entry, name);
+      if (renamed != null) await refresh();
+      return renamed;
+    } catch (error) {
+      _fail('重命名失败：${describe(error)}');
+      return null;
+    }
+  }
+
+  /// Deletes every entry; the first failure is reported after the rest ran.
+  Future<void> delete(Iterable<LocalEntry> items) async {
+    Object? first;
+    for (final entry in items) {
+      try {
+        await backend.delete(entry);
+      } catch (error) {
+        first ??= error;
+      }
+    }
+    await refresh();
+    if (first != null) throw StateError('部分项目未能删除：${describe(first)}');
+  }
+
+  /// Local sources for an upload of [items] into [remoteDirectory]: the
+  /// readable path, or a cache copy for documents only reachable by URI.
+  /// Cache copies are remembered per local path until [trackUploads] binds
+  /// them to their task ids.
+  Future<List<LocalTransferRequest>> uploadRequests(
+    Iterable<LocalEntry> items,
+    String remoteDirectory,
+  ) async {
+    final requests = <LocalTransferRequest>[];
+    for (final entry in items) {
+      var local = backend.directPath(entry);
+      if (local == null) {
+        local = await backend.copyToCache(entry);
+        _untrackedCopies[local] = entry.name;
+      }
+      requests.add(
+        LocalTransferRequest(
+          local,
+          remoteDirectory == '/'
+              ? '/${entry.name}'
+              : '$remoteDirectory/${entry.name}',
+        ),
+      );
+    }
+    return requests;
+  }
+
+  /// Binds accepted task ids (in request order) to their cache copies so a
+  /// finished task can drop its copy. Copies of requests the queue did not
+  /// take ([accepted] < requests) are dropped at once; copies of accepted
+  /// tasks whose ids the failure path did not report stay for the task and
+  /// are cleared at the next start.
+  void trackUploads(
+    List<String> ids,
+    List<LocalTransferRequest> requests, {
+    int? accepted,
+  }) {
+    final taken = accepted ?? ids.length;
+    for (var i = 0; i < taken && i < requests.length; i++) {
+      final copy = _untrackedCopies.remove(requests[i].local);
+      if (copy != null && i < ids.length) {
+        _uploadCopies[ids[i]] = requests[i].local;
+      }
+    }
+    for (final path in _untrackedCopies.keys) {
+      _deleteQuietly(path);
+    }
+    _untrackedCopies.clear();
+  }
+
+  /// Drops the cache copy of every finished upload; a failed or paused task
+  /// keeps its source for a retry.
+  void uploadsFinished(Iterable<TransferEnded> ended) {
+    var dropped = false;
+    for (final task in ended) {
+      // Not finished (failed, paused): the entry stays for a retry.
+      if (!task.finished) continue;
+      final path = _uploadCopies.remove(task.id);
+      if (path == null) continue;
+      _deleteQuietly(path);
+      dropped = true;
+    }
+    if (dropped) _notify();
+  }
+
+  static void _deleteQuietly(String path) {
+    try {
+      final file = File(path);
+      if (file.existsSync()) file.deleteSync();
+    } on FileSystemException {
+      // The system cleans the cache.
+    }
+  }
+
+  void _fail(String message) {
+    error = message;
+    loading = false;
+    _notify();
+  }
+
+  void _notify() {
+    if (hasListeners) notifyListeners();
+  }
+
+  static String describe(Object error) =>
+      error is StateError ? error.message : '$error';
+}

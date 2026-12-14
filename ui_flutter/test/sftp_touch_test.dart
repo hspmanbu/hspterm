@@ -2,6 +2,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hspterm/app_notice.dart';
 import 'package:hspterm/platform/touch_shell.dart';
 import 'package:hspterm/prototype/files.dart';
 import 'package:hspterm/prototype/model.dart';
@@ -20,6 +21,8 @@ Future<void> onAndroid(Future<void> Function() body) async {
     touchShellOverride = null;
   }
 }
+
+String? lastNotice() => quietNoticeNotifier.value?.message;
 
 /// A demo session whose listing is long enough to scroll.
 void longListing(TerminalSession source) {
@@ -128,10 +131,13 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('sftp-selection-bar')), findsOneWidget);
       expect(find.text('已选 1'), findsOneWidget);
+      // The action bar: 移动 / 复制 / 粘贴 / 下载到本地文件 / 重命名 / 删除 /
+      // 更多 — no plain 下载 button any more.
       for (final action in [
         'move',
         'copy',
-        'download',
+        'paste',
+        'download-local',
         'rename',
         'delete',
         'more',
@@ -142,6 +148,18 @@ void main() {
           reason: action,
         );
       }
+      expect(find.byKey(const ValueKey('sftp-action-download')), findsNothing);
+      IconButton pasteButton() => tester.widget<IconButton>(
+        find.descendant(
+          of: find.byKey(const ValueKey('sftp-action-paste')),
+          matching: find.byType(IconButton),
+        ),
+      );
+      expect(
+        pasteButton().onPressed,
+        isNull,
+        reason: 'nothing to paste before a 复制',
+      );
       // In multi-select a tap toggles instead of opening.
       await tester.tapAt(
         rowPoint(tester, second),
@@ -172,6 +190,166 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('sftp-selection-bar')), findsNothing);
       expect(find.textContaining('已选'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: 复制 fills the clipboard and enables 粘贴; 粘贴 copies into the directory shown',
+    (tester) => onAndroid(() async {
+      final m = WorkbenchModel()..demo();
+      final source = m.focus!;
+      await mount(tester, m);
+      final file = source.files.firstWhere((f) => !f.folder);
+      await longPressAt(tester, rowPoint(tester, row(file.name)));
+      await tester.pumpAndSettle();
+      IconButton pasteButton() => tester.widget<IconButton>(
+        find.descendant(
+          of: find.byKey(const ValueKey('sftp-action-paste')),
+          matching: find.byType(IconButton),
+        ),
+      );
+      expect(pasteButton().onPressed, isNull);
+      await tester.tap(find.byKey(const ValueKey('sftp-action-copy')));
+      await tester.pumpAndSettle();
+      // The selection bar closed after the action; a new long press shows
+      // the bar with 粘贴 enabled now.
+      expect(lastNotice(), contains('模拟文件剪贴板：1 项'));
+      await longPressAt(tester, rowPoint(tester, row(file.name)));
+      await tester.pumpAndSettle();
+      expect(pasteButton().onPressed, isNotNull);
+      // Navigate to another mock folder, long press the parent row's sibling
+      // and paste there: the mock listing gains "… 副本" entries.
+      final folder = source.files.firstWhere((f) => f.folder);
+      await tester.tap(find.byKey(const ValueKey('sftp-action-cancel')));
+      await tester.pumpAndSettle();
+      await tester.tapAt(
+        rowPoint(tester, row(folder.name)),
+        kind: PointerDeviceKind.touch,
+      );
+      await tester.pumpAndSettle();
+      expect(source.path, isNot('/home/ubuntu/project'));
+      await longPressAt(tester, rowPoint(tester, row(source.files.first.name)));
+      await tester.pumpAndSettle();
+      expect(pasteButton().onPressed, isNotNull);
+      await tester.tap(find.byKey(const ValueKey('sftp-action-paste')));
+      await tester.pumpAndSettle();
+      expect(lastNotice(), contains('仅演示粘贴列表'));
+      expect(source.files.where((f) => f.name.contains(' 副本')), hasLength(1));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: 移动 picks a folder of this host from its root and moves there (mock)',
+    (tester) => onAndroid(() async {
+      final m = WorkbenchModel()..demo();
+      final source = m.focus!;
+      source.directories['/'] = [
+        DemoFile('/home', 'home', folder: true, kind: '文件夹'),
+        DemoFile('/var', 'var', folder: true, kind: '文件夹'),
+      ];
+      await mount(tester, m);
+      final file = source.files.firstWhere((f) => !f.folder);
+      final name = file.name;
+      await longPressAt(tester, rowPoint(tester, row(name)));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('移动到…'), findsNothing);
+      expect(find.byTooltip('复制到…'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('sftp-action-move')));
+      await tester.pumpAndSettle();
+      // The picker starts at the remote root with its folders.
+      expect(
+        find.byKey(const ValueKey('remote-move-target-path')),
+        findsOneWidget,
+      );
+      expect(find.text('移动 1 项到…'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('remote-move-target-folder-home')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('remote-move-target-folder-var')),
+        findsOneWidget,
+      );
+      // Walking into a folder: the breadcrumb follows, 上级 returns.
+      await tester.tap(
+        find.byKey(const ValueKey('remote-move-target-folder-home')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('home'), findsWidgets);
+      await tester.tap(find.byKey(const ValueKey('remote-move-target-up')));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('remote-move-target-folder-var')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('remote-move-target-confirm')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('remote-move-target-path')),
+        findsNothing,
+      );
+      expect(lastNotice(), contains('模拟移动到 /var'));
+      // The mock moved the entry: gone from the listing, present in /var.
+      expect(source.files.where((f) => f.name == name), isEmpty);
+      expect(
+        source.directories['/var']!.where((f) => f.name == name),
+        hasLength(1),
+      );
+      expect(find.byKey(const ValueKey('sftp-selection-bar')), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: 更多 offers 打开为 under 打开 and 发送到本地文件',
+    (tester) => onAndroid(() async {
+      final m = WorkbenchModel()..demo();
+      final source = m.focus!;
+      await mount(tester, m);
+      final file = source.files.firstWhere((f) => !f.folder);
+      await longPressAt(tester, rowPoint(tester, row(file.name)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('sftp-action-more')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('file-menu-open-as')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('file-menu-send-local')),
+        findsOneWidget,
+      );
+      // 打开为 sits right below 打开 in the menu column.
+      final open = tester
+          .getCenter(find.widgetWithText(MenuItemButton, '打开'))
+          .dy;
+      final openAs = tester.getCenter(find.text('打开为')).dy;
+      final download = tester
+          .getCenter(find.widgetWithText(MenuItemButton, '下载'))
+          .dy;
+      expect(open, lessThan(openAs));
+      expect(openAs, lessThan(download));
+      await tester.tap(find.byKey(const ValueKey('file-menu-open-as')));
+      await tester.pumpAndSettle();
+      for (final choice in ['text', 'media', 'package', 'other']) {
+        expect(
+          find.byKey(ValueKey('open-as-$choice')),
+          findsOneWidget,
+          reason: choice,
+        );
+      }
+      // Mock: the choice names the MIME candidates it would offer.
+      await tester.tap(find.byKey(const ValueKey('open-as-media')));
+      await tester.pumpAndSettle();
+      expect(lastNotice(), contains('作为 [audio/*, video/*] 打开'));
+      expect(find.byKey(const ValueKey('sftp-selection-bar')), findsNothing);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       m.dispose();

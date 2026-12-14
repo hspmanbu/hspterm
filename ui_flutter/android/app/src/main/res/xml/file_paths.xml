@@ -1,9 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- FileProvider roots: app-private storage only, so no storage permission is
-     involved. Preview copies and export temporaries live under the cache and
-     files directories. -->
+<!-- FileProvider roots. cache/files/external-files are app-private storage
+     (preview copies, export temporaries, downloads into "本地文件"), so no
+     storage permission is involved for them. root-path additionally covers
+     the shared-storage files a download lands at after the user picked a
+     folder through the Storage Access Framework: those belong to this app
+     (it created them), and a file:// URI would be rejected since API 24, so
+     opening them in another app needs a content:// URI too. The provider is
+     not exported; only the single URI an intent grants is readable. -->
 <paths>
     <cache-path name="cache" path="."/>
     <files-path name="files" path="."/>
     <external-files-path name="external_files" path="."/>
+    <root-path name="shared" path="/"/>
 </paths>

@@ -13,6 +13,7 @@ import 'package:flutter/services.dart';
 import 'design.dart';
 import 'files.dart';
 import 'hosts.dart';
+import 'local_files.dart';
 import 'model.dart';
 import 'back_policy.dart';
 import '../platform/touch_shell.dart';
@@ -66,11 +67,16 @@ class PrototypeApp extends StatefulWidget {
     this.sftpViewSettingsBuilder,
     this.touchKeybarBuilder,
     this.touchKeybarSettingsBuilder,
+    this.localFilesBuilder,
   });
   final WorkbenchModel? model;
   final bool frameInitialized;
   final TerminalSurfaceBuilder? terminalBuilder;
   final WidgetBuilder? sidebarBuilder;
+
+  /// Touch shell: the "本地文件" pane's content; defaults to the shared
+  /// local-files panel over the workbench's own store.
+  final WidgetBuilder? localFilesBuilder;
   final WidgetBuilder? transferSettingsBuilder;
   final WidgetBuilder? fileOpenSettingsBuilder;
   final WidgetBuilder? sshNetworkSettingsBuilder;
@@ -164,10 +170,17 @@ class PrototypeAppState extends State<PrototypeApp> {
 
   /// Narrow touch shell: show one pane at a time (terminal, or the SFTP
   /// panel with its queue maximized or not).
-  Future<void> touchPane(bool sidebar, {bool queue = false}) async {
+  Future<void> touchPane(
+    bool sidebar, {
+    bool queue = false,
+    bool local = false,
+  }) async {
     if (m.page != WorkPage.workspace && !await leave()) return;
     if (!mounted || m.isClosing) return;
     m.sidebar = sidebar;
+    // The terminal tab keeps whichever file pane was last in front; the
+    // SFTP and 本地文件 tabs select it explicitly.
+    if (sidebar) m.localFiles = local;
     m.queueMaximized = queue;
     m.filesMaximized = false;
     m.show(WorkPage.workspace);
@@ -684,6 +697,7 @@ class PrototypeAppState extends State<PrototypeApp> {
                             model: m,
                             terminalBuilder: widget.terminalBuilder,
                             sidebarBuilder: widget.sidebarBuilder,
+                            localFilesBuilder: widget.localFilesBuilder,
                             narrow: narrow,
                           ),
                 },
@@ -809,9 +823,10 @@ class PrototypeAppState extends State<PrototypeApp> {
   );
 }
 
-/// Narrow touch shell navigation: terminal / SFTP / hosts / settings / exit,
-/// one pane at a time instead of side-by-side panels. The transfer queue has
-/// no entry of its own: it lives behind the SFTP panel's 传输队列 button.
+/// Narrow touch shell navigation: terminal / SFTP / 本地文件 / hosts /
+/// settings / exit, one pane at a time instead of side-by-side panels. The
+/// transfer queue has no entry of its own: it lives behind the file panels'
+/// 传输队列 button.
 class _TouchNavBar extends StatelessWidget {
   const _TouchNavBar({
     required this.model,
@@ -820,7 +835,7 @@ class _TouchNavBar extends StatelessWidget {
     required this.exit,
   });
   final WorkbenchModel model;
-  final Future<void> Function(bool sidebar, {bool queue}) pane;
+  final Future<void> Function(bool sidebar, {bool queue, bool local}) pane;
   final Future<void> Function(WorkPage) navigate;
   final Future<void> Function() exit;
 
@@ -840,8 +855,15 @@ class _TouchNavBar extends StatelessWidget {
         'sftp',
         Icons.folder_open_outlined,
         'SFTP',
-        workspace && m.sidebar,
+        workspace && m.sidebar && !m.localFiles,
         () => pane(true),
+      ),
+      (
+        'local',
+        Icons.phone_android_outlined,
+        '本地文件',
+        workspace && m.sidebar && m.localFiles,
+        () => pane(true, local: true),
       ),
       (
         'hosts',
@@ -911,22 +933,27 @@ class _WorkbenchBody extends StatelessWidget {
     required this.model,
     this.terminalBuilder,
     this.sidebarBuilder,
+    this.localFilesBuilder,
     this.narrow = false,
   });
   final WorkbenchModel model;
   final TerminalSurfaceBuilder? terminalBuilder;
   final WidgetBuilder? sidebarBuilder;
+  final WidgetBuilder? localFilesBuilder;
 
-  /// Touch shell below the breakpoint: the SFTP panel and the terminal are
-  /// never side by side; whichever is open takes the full width.
+  /// Touch shell below the breakpoint: the SFTP panel (or 本地文件) and the
+  /// terminal are never side by side; whichever is open takes the full width.
   final bool narrow;
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, b) {
       final m = model;
+      Widget files() => m.localFiles
+          ? localFilesBuilder?.call(context) ?? LocalFilesSidebar(model: m)
+          : sidebarBuilder?.call(context) ?? SftpSidebar(model: m);
       if (narrow) {
         return m.sidebar
-            ? sidebarBuilder?.call(context) ?? SftpSidebar(model: m)
+            ? files()
             : TerminalWorkspace(model: m, terminalBuilder: terminalBuilder);
       }
       final width = m.filesMaximized
@@ -938,10 +965,7 @@ class _WorkbenchBody extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (m.sidebar)
-            SizedBox(
-              width: width,
-              child: sidebarBuilder?.call(context) ?? SftpSidebar(model: m),
-            )
+            SizedBox(width: width, child: files())
           else
             Container(
               width: 42,

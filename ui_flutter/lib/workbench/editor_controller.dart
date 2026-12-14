@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../src/rust/api.dart' as rust;
 import '../src/rust/editors.dart';
 import '../terminal/controller.dart';
+import 'editor_text_controller.dart';
 import 'external_editor.dart';
 
 abstract interface class EditorBackend {
@@ -124,7 +125,10 @@ class RemoteEditorController extends ChangeNotifier {
       external?.busy == true ||
       _externalStartWork != null ||
       _externalCleanupWork != null;
-  final content = TextEditingController();
+
+  /// The document text. [EditorTextController] renders tabs as wide
+  /// placeholders but keeps the text byte-faithful (tabs stay tabs).
+  final content = EditorTextController();
   EditorSummary? summary;
   TerminalController? _source;
   TerminalController? get source => _source;
@@ -253,6 +257,9 @@ class RemoteEditorController extends ChangeNotifier {
       lineEnding = document.summary.lineEnding;
       _committed = document.text;
       content.text = document.text; // still loading: not a user edit
+      // Open at the top: an invalid selection makes the focused field scroll
+      // to the end of the document.
+      content.selection = const TextSelection.collapsed(offset: 0);
     } catch (e) {
       if (!closing && !closed) _remoteError = '读取编辑文件失败：$e';
     } finally {
@@ -429,6 +436,7 @@ class RemoteEditorController extends ChangeNotifier {
       lineEnding = document.summary.lineEnding;
       _committed = document.text;
       content.text = document.text;
+      content.selection = const TextSelection.collapsed(offset: 0);
       _local++;
       _persisted = _local; // Rust already committed this exact draft.
       _localError = null;

@@ -5,7 +5,6 @@ import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.util.Log
-import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -31,10 +30,18 @@ import java.io.IOException
 /// FileProvider `content://` URI through `ACTION_VIEW` (`file://` URIs are
 /// rejected since API 24).
 ///
+/// Downloads and the "本地文件" panel: the user picks shared-storage folders
+/// through `ACTION_OPEN_DOCUMENT_TREE` (persisted grants, no storage
+/// permission). Folders open in the system file manager (DocumentsUI, which
+/// handles `ACTION_VIEW` of a `vnd.android.document/directory` document);
+/// documents open by their tree-scoped URI so the grant travels with the
+/// intent; a downloaded file on shared storage opens through the FileProvider.
+///
 /// [UNVERIFIED device]: written and built on Linux, verified on an x86_64
 /// emulator (API 35) only.
 class MainActivity : FlutterActivity() {
     private var pendingCreate: MethodChannel.Result? = null
+    private var pendingTree: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -63,6 +70,23 @@ class MainActivity : FlutterActivity() {
                 "writeDocument" -> writeDocument(call, result)
                 "copyDocument" -> copyDocument(call, result)
                 "viewFile" -> viewFile(call, result)
+                "viewDirectory" -> result.success(viewDirectory(call.argument<String>("path")!!))
+                "viewDocument" -> result.success(viewDocument(call, result))
+                "pickTree" -> pickTree(result)
+                "listRoots" -> result.success(LocalDocuments.roots(this).map { it.toMap() })
+                "listTree" -> listTree(call, result)
+                "releaseTree" -> releaseTree(call, result)
+                "copyDocumentToCache" -> copyDocumentToCache(call, result)
+                "createTreeDirectory" -> treeMutation(call, result) { tree, parent, arguments ->
+                    LocalDocuments.createDirectory(this, tree, parent, arguments.argument<String>("name")!!)?.toString()
+                }
+                "writeTreeDocument" -> writeTreeDocument(call, result)
+                "renameTreeDocument" -> treeMutation(call, result) { tree, parent, arguments ->
+                    LocalDocuments.rename(this, Uri.parse(arguments.argument<String>("uri")!!), arguments.argument<String>("name")!!)?.toString()
+                }
+                "deleteTreeDocument" -> treeMutation(call, result) { _, _, arguments ->
+                    if (LocalDocuments.delete(this, Uri.parse(arguments.argument<String>("uri")!!))) "deleted" else null
+                }
                 else -> result.notImplemented()
             }
         }
@@ -91,6 +115,27 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /// `ACTION_OPEN_DOCUMENT_TREE`: the user picks a folder the app may
+    /// browse from then on. The grant is persisted so the "本地文件" roots
+    /// survive restarts; it is released only by the explicit "取消授权".
+    private fun pickTree(result: MethodChannel.Result) {
+        if (pendingTree != null) {
+            result.error("busy", "目录授权选择器已打开", null)
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        }
+        try {
+            pendingTree = result
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQUEST_OPEN_DOCUMENT_TREE)
+        } catch (error: ActivityNotFoundException) {
+            pendingTree = null
+            result.error("unsupported", "此设备没有可用的目录授权选择器", null)
+        }
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == REQUEST_CREATE_DOCUMENT) {
             val reply = pendingCreate ?: return
@@ -99,6 +144,29 @@ class MainActivity : FlutterActivity() {
             // result; nothing is persisted for later launches.
             val uri = if (resultCode == RESULT_OK) data?.data else null
             reply.success(uri?.toString())
+            return
+        }
+        if (requestCode == REQUEST_OPEN_DOCUMENT_TREE) {
+            val reply = pendingTree ?: return
+            pendingTree = null
+            val uri = if (resultCode == RESULT_OK) data?.data else null
+            if (uri == null) {
+                reply.success(null)
+                return
+            }
+            try {
+                // Take only what the picker offered; a provider that refuses
+                // persistence still works for this launch and is listed again
+                // only while the process lives (see listRoots: persisted only).
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+            } catch (error: SecurityException) {
+                Log.w(TAG, "tree grant is not persistable: ${uri.lastPathSegment}", error)
+            }
+            val root = LocalDocuments.TreeRoot(uri.toString(), LocalDocuments.treeName(uri), LocalDocuments.treePath(uri))
+            reply.success(root.toMap())
             return
         }
         super.onActivityResult(requestCode, resultCode, data)
@@ -146,6 +214,12 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /// Opens a local file in another app. [mime] is one MIME pattern;
+    /// [mimes] ("打开为") lists candidates in order of preference and the
+    /// first with a handler wins. Without either the type is guessed from the
+    /// name, falling back to `*/*` for unknown extensions (the user asked to
+    /// open the file; a generic "no handler" for an unknown suffix would
+    /// hide every app that accepts anything).
     private fun viewFile(call: MethodCall, result: MethodChannel.Result) {
         val path = call.argument<String>("path") ?: run {
             result.error("bad_args", "缺少文件路径", null)
@@ -156,7 +230,8 @@ class MainActivity : FlutterActivity() {
             result.error("missing", "临时文件已不可用", null)
             return
         }
-        val mime = call.argument<String>("mime") ?: guessMime(file.name)
+        val mimes = call.argument<List<String>>("mimes")
+            ?: listOf(call.argument<String>("mime") ?: guessedMime(file.name))
         val uri = try {
             FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
         } catch (error: IllegalArgumentException) {
@@ -164,38 +239,198 @@ class MainActivity : FlutterActivity() {
             result.error("outside_paths", "文件不在可共享的目录内", null)
             return
         }
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, mime)
-            // A content URI is only readable elsewhere through this grant.
-            clipData = ClipData.newRawUri(file.name, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        launch(uri, mimes, file.name, result)
+    }
+
+    private fun guessedMime(name: String): String {
+        val mime = LocalDocuments.guessMime(name)
+        return if (mime == "application/octet-stream") "*/*" else mime
+    }
+
+    /// Opens a directory in the system file manager: DocumentsUI handles
+    /// `ACTION_VIEW` of a `vnd.android.document/directory` document on the
+    /// external storage provider, so a downloaded folder on shared storage
+    /// opens exactly there. Returns false when nothing opened — an
+    /// app-private directory is invisible to every file manager, and
+    /// DocumentsUI cannot read a FileProvider URI — so the caller shows the
+    /// folder in the app's own "本地文件" panel instead.
+    private fun viewDirectory(path: String): Boolean {
+        if (!File(path).isDirectory) return false
+        val exact = LocalDocuments.viewDirectoryIntent(path) ?: return false
+        if (start(exact)) return true
+        // The folder itself has no handler (gone, or a provider quirk):
+        // its storage volume's root is still better than nothing.
+        val root = LocalDocuments.viewVolumeRootIntent(path) ?: return false
+        return start(root)
+    }
+
+    private fun viewDocument(call: MethodCall, result: MethodChannel.Result) {
+        val uri = call.argument<String>("uri") ?: run {
+            result.error("bad_args", "缺少文档", null)
+            return
         }
+        val name = call.argument<String>("name") ?: uri.substringAfterLast('/')
+        val mimes = call.argument<List<String>>("mimes")
+            ?: listOfNotNull(call.argument<String>("mime") ?: LocalDocuments.guessMime(name))
+        launch(Uri.parse(uri), mimes, name, result)
+    }
+
+    /// Starts `ACTION_VIEW` for the first MIME pattern with a handler; the
+    /// read grant travels as ClipData (the data URI alone is not enough for
+    /// `content://` on API 16+).
+    private fun launch(uri: Uri, mimes: List<String>, name: String, result: MethodChannel.Result) {
+        for (mime in mimes.filter { it.isNotBlank() }.ifEmpty { listOf("*/*") }) {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                clipData = ClipData.newRawUri(name, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            if (start(intent)) {
+                result.success(true)
+                return
+            }
+        }
+        result.error("no_handler", "没有可打开此类型文件的应用", null)
+    }
+
+    /// Starts [intent] without throwing; false when nothing handles it.
+    private fun start(intent: Intent): Boolean = try {
+        startActivity(intent)
+        true
+    } catch (error: ActivityNotFoundException) {
+        false
+    }
+
+    private fun listTree(call: MethodCall, result: MethodChannel.Result) {
+        val tree = call.argument<String>("tree") ?: run {
+            result.error("bad_args", "缺少目录授权", null)
+            return
+        }
+        val parent = call.argument<String>("parent")
         try {
-            // Several handlers: the system shows its "打开方式" chooser.
-            startActivity(intent)
-            result.success(true)
-        } catch (error: ActivityNotFoundException) {
-            result.error("no_handler", "没有可打开此类型文件的应用", null)
+            val entries = LocalDocuments.list(
+                this,
+                Uri.parse(tree),
+                parent?.let(Uri::parse),
+            ).map { it.toMap() }
+            result.success(entries)
+        } catch (error: Exception) {
+            result.error("list_failed", error.message ?: "无法读取所选目录", null)
         }
     }
 
-    private fun guessMime(name: String): String {
-        val dot = name.lastIndexOf('.')
-        if (dot < 0 || dot == name.length - 1) return "application/octet-stream"
-        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(
-            name.substring(dot + 1).lowercase(),
-        ) ?: "application/octet-stream"
+    private fun releaseTree(call: MethodCall, result: MethodChannel.Result) {
+        val tree = call.argument<String>("tree") ?: run {
+            result.error("bad_args", "缺少目录授权", null)
+            return
+        }
+        try {
+            contentResolver.releasePersistableUriPermission(
+                Uri.parse(tree),
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+            result.success(true)
+        } catch (error: SecurityException) {
+            result.error("release_failed", error.message ?: "无法取消目录授权", null)
+        }
+    }
+
+    private fun copyDocumentToCache(call: MethodCall, result: MethodChannel.Result) {
+        val uri = call.argument<String>("uri") ?: run {
+            result.error("bad_args", "缺少文档", null)
+            return
+        }
+        try {
+            val copied = LocalDocuments.copyToCache(this, Uri.parse(uri), "local-upload")
+            result.success(mapOf("path" to copied.first.path, "name" to copied.second))
+        } catch (error: Exception) {
+            result.error("read_failed", error.message ?: "无法读取所选文档", null)
+        }
+    }
+
+    /// Streams a local file into a new document of an authorized directory
+    /// (download-to-local-files, export). The provider may rename on clash;
+    /// the assigned display name is returned.
+    private fun writeTreeDocument(call: MethodCall, result: MethodChannel.Result) {
+        val tree = call.argument<String>("tree") ?: run {
+            result.error("bad_args", "缺少目录授权", null)
+            return
+        }
+        val source = call.argument<String>("path")?.let(::File) ?: run {
+            result.error("bad_args", "缺少来源文件", null)
+            return
+        }
+        if (!source.isFile) {
+            result.error("missing", "来源文件已不可用", null)
+            return
+        }
+        val name = call.argument<String>("name") ?: source.name
+        try {
+            val assigned = LocalDocuments.writeDocument(
+                this,
+                Uri.parse(tree),
+                call.argument<String>("parent")?.let(Uri::parse),
+                name,
+                call.argument<String>("mime") ?: LocalDocuments.guessMime(name),
+                source,
+            )
+            result.success(assigned)
+        } catch (error: Exception) {
+            result.error("write_failed", error.message ?: "写入所选目录失败", null)
+        }
+    }
+
+    /// Shared plumbing for create/rename/delete: [mutate] returns the new
+    /// document URI, or null when the provider refused.
+    private fun treeMutation(
+        call: MethodCall,
+        result: MethodChannel.Result,
+        mutate: (Uri, Uri?, MethodCall) -> String?,
+    ) {
+        val tree = call.argument<String>("tree")?.let(Uri::parse) ?: run {
+            result.error("bad_args", "缺少目录授权", null)
+            return
+        }
+        val parent = call.argument<String>("parent")?.let(Uri::parse)
+        try {
+            val outcome = mutate(tree, parent, call)
+                ?: run {
+                    result.error("refused", "目标目录不允许此操作", null)
+                    return
+                }
+            result.success(outcome)
+        } catch (error: Exception) {
+            result.error("mutation_failed", error.message ?: "目录操作失败", null)
+        }
     }
 
     override fun onDestroy() {
         // The Dart side of a pending picker is gone; nothing is answered.
         pendingCreate = null
+        pendingTree = null
         super.onDestroy()
     }
 
     companion object {
         private const val TAG = "HSPTerm"
-        // Private request code; every other result goes to the plugins.
+        // Private request codes; every other result goes to the plugins.
         private const val REQUEST_CREATE_DOCUMENT = 0x4853
+        private const val REQUEST_OPEN_DOCUMENT_TREE = 0x4854
     }
 }
+
+private fun LocalDocuments.TreeRoot.toMap(): Map<String, Any?> = mapOf(
+    "uri" to uri,
+    "name" to name,
+    "path" to path,
+)
+
+private fun LocalDocuments.Entry.toMap(): Map<String, Any?> = mapOf(
+    "uri" to uri,
+    "name" to name,
+    "directory" to directory,
+    "size" to size,
+    "modified" to modified,
+    "mime" to mime,
+    "path" to path,
+)

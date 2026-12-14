@@ -4,6 +4,7 @@ import '../workbench/model.dart'
     show LiveTerminalSession, LiveWorkbenchModel, RemoteFileSubmissionFailure;
 import '../workbench/terminal_paths.dart';
 import '../workbench/remote_destination.dart';
+import '../workbench/remote_move_target.dart';
 
 import 'dart:async';
 
@@ -17,6 +18,7 @@ import 'dart:io';
 
 import 'design.dart';
 import '../workbench/file_kinds.dart';
+import '../workbench/file_preview.dart' show openAsMimes;
 import '../src/rust/api.dart' as rust;
 import '../run_log.dart';
 import 'model.dart';
@@ -69,6 +71,15 @@ typedef RemoteBatchDestination = Future<void> Function(
   bool move,
 );
 
+/// "打开为": open a remote file with the system's handlers for the given
+/// MIME candidates (see `openAsMimes`), through the preview download.
+typedef RemoteFileOpenerAs = Future<void> Function(
+  BuildContext,
+  TerminalSession,
+  DemoFile,
+  List<String> mimes,
+);
+
 class SftpSidebar extends StatelessWidget {
   const SftpSidebar({
     super.key,
@@ -80,6 +91,7 @@ class SftpSidebar extends StatelessWidget {
     this.onSearchFiles,
     this.onTransferTo,
     this.onEditorDrafts,
+    this.onOpenFileAs,
   });
   final WorkbenchModel model;
   final WidgetBuilder? queueBuilder;
@@ -90,6 +102,7 @@ class SftpSidebar extends StatelessWidget {
   final Future<DemoFile?> Function(BuildContext, TerminalSession)?
   onSearchFiles;
   final Future<void> Function(BuildContext)? onEditorDrafts;
+  final RemoteFileOpenerAs? onOpenFileAs;
   @override
   Widget build(BuildContext context) {
     // Touch shell: the queue is a page of its own behind the SFTP header
@@ -109,6 +122,7 @@ class SftpSidebar extends StatelessWidget {
               onSearchFiles: onSearchFiles,
               onTransferTo: onTransferTo,
               onEditorDrafts: onEditorDrafts,
+              onOpenFileAs: onOpenFileAs,
             );
       return Material(
         color: Theme.of(context).colorScheme.surface,
@@ -148,6 +162,7 @@ class SftpSidebar extends StatelessWidget {
                           onSearchFiles: onSearchFiles,
                           onTransferTo: onTransferTo,
                           onEditorDrafts: onEditorDrafts,
+                          onOpenFileAs: onOpenFileAs,
                         ),
                 ),
               if (!model.queueMaximized)
@@ -192,6 +207,7 @@ class FilesPanel extends StatefulWidget {
     this.onSearchFiles,
     this.onTransferTo,
     this.onEditorDrafts,
+    this.onOpenFileAs,
   });
   final WorkbenchModel model;
   final TerminalSession pane;
@@ -202,14 +218,163 @@ class FilesPanel extends StatefulWidget {
   final Future<DemoFile?> Function(BuildContext, TerminalSession)?
   onSearchFiles;
   final Future<void> Function(BuildContext)? onEditorDrafts;
+  final RemoteFileOpenerAs? onOpenFileAs;
   @override
   State<FilesPanel> createState() => _FilesPanelState();
 }
 
-int _compareText(String a, String b) {
+/// Case-insensitive compare with the raw spelling as a stable tie-breaker:
+/// mixed-case listings must not bucket uppercase first. Shared by the SFTP
+/// and 本地文件 lists.
+int compareFileText(String a, String b) {
   final x = a.toLowerCase().compareTo(b.toLowerCase());
   return x != 0 ? x : a.compareTo(b);
 }
+
+/// Column vocabulary of the file lists (SFTP and 本地文件): stable
+/// identifiers (persisted per host for SFTP), their labels and default
+/// widths. The canonical order doubles as the sort-column index mapping.
+const fileColumnIds = [
+  'name',
+  'size',
+  'modified',
+  'kind',
+  'permissions',
+  'owner',
+];
+const fileColumnLabels = {
+  'name': '名称',
+  'size': '大小',
+  'modified': '修改时间',
+  'kind': '类型',
+  'permissions': '权限',
+  'owner': '所有者',
+};
+const fileColumnDefaultWidths = {
+  'name': 210.0,
+  'size': 90.0,
+  'modified': 155.0,
+  'kind': 105.0,
+  'permissions': 108.0,
+  'owner': 96.0,
+};
+
+/// Glyph of a non-folder entry from its kind label (see `sftpFileKind` for
+/// the classification source); folders use [Icons.folder_outlined].
+IconData fileKindIcon(String kind) => switch (kind) {
+  'JSON' || 'YAML' || 'XML' || 'CSV' => Icons.data_object,
+  'Markdown' => Icons.article_outlined,
+  '日志' || '文本' => Icons.description_outlined,
+  'Python' ||
+  'JavaScript' ||
+  'TypeScript' ||
+  'Rust' ||
+  'Go' ||
+  'Java' ||
+  'C' ||
+  'C++' ||
+  '.NET' ||
+  'Kotlin' ||
+  'Swift/Objective-C' ||
+  '源代码' ||
+  'CSS' ||
+  'HTML' => Icons.code,
+  'SQL' || '数据库' => Icons.storage_outlined,
+  '配置文件' => Icons.tune,
+  'Word' || 'Excel' || 'PowerPoint' || 'Notebook' => Icons.article_outlined,
+  '安装包' => Icons.inventory_2_outlined,
+  '字体' => Icons.font_download_outlined,
+  '磁盘映像' => Icons.disc_full_outlined,
+  '密钥' => Icons.key_outlined,
+  '二进制' => Icons.memory_outlined,
+  'Shell' => Icons.terminal,
+  '图片' => Icons.image_outlined,
+  '视频' => Icons.movie_outlined,
+  '音频' => Icons.audio_file_outlined,
+  'PDF' => Icons.picture_as_pdf_outlined,
+  '压缩包' => Icons.folder_zip_outlined,
+  '可执行' || '动态库' => Icons.settings_applications_outlined,
+  _ => Icons.description_outlined,
+};
+
+/// Desk-themed panel style shared by the file menus (SFTP and 本地文件)
+/// and their cascades.
+MenuStyle panelMenuStyle(BuildContext context) {
+  final scheme = Theme.of(context).colorScheme;
+  return MenuStyle(
+    backgroundColor: WidgetStatePropertyAll(scheme.surface),
+    surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
+    elevation: const WidgetStatePropertyAll(8),
+    padding: const WidgetStatePropertyAll(EdgeInsets.symmetric(vertical: 4)),
+    shape: WidgetStatePropertyAll(
+      RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: scheme.outlineVariant),
+      ),
+    ),
+    minimumSize: const WidgetStatePropertyAll(Size(264, 0)),
+    maximumSize: const WidgetStatePropertyAll(Size(560, 560)),
+  );
+}
+
+/// Compact menu item: 34px rows, subtle hover, dimmed disabled.
+ButtonStyle panelMenuItemStyle(BuildContext context) {
+  final scheme = Theme.of(context).colorScheme;
+  return ButtonStyle(
+    foregroundColor: WidgetStateProperty.resolveWith(
+      (states) => states.contains(WidgetState.disabled)
+          ? scheme.onSurfaceVariant.withValues(alpha: 0.45)
+          : scheme.onSurface,
+    ),
+    backgroundColor: WidgetStateProperty.resolveWith(
+      (states) => states.contains(WidgetState.hovered)
+          ? scheme.primary.withValues(alpha: 0.10)
+          : Colors.transparent,
+    ),
+    overlayColor: WidgetStatePropertyAll(
+      scheme.primary.withValues(alpha: 0.08),
+    ),
+    textStyle: WidgetStatePropertyAll(
+      TextStyle(fontSize: 13, color: scheme.onSurface),
+    ),
+    padding: const WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 12)),
+    minimumSize: const WidgetStatePropertyAll(Size.fromHeight(34)),
+    maximumSize: const WidgetStatePropertyAll(Size.fromWidth(double.infinity)),
+  );
+}
+
+/// Static-file icon of a row (folder/kind precedence follows metadata) with
+/// the symlink badge; shared by the name cell so the edit swap keeps the
+/// glyph position identical.
+Widget fileKindIconWidget(BuildContext context, DemoFile f) => SizedBox(
+  width: 18,
+  height: 18,
+  child: Stack(
+    children: [
+      Icon(
+        f.folder ? Icons.folder_outlined : fileKindIcon(f.kind),
+        size: 16,
+        color: f.folder ? Desk.warning : Theme.of(context).hintColor,
+      ),
+      if (f.symlink)
+        Positioned(
+          right: 0,
+          bottom: 0,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.surface,
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              Icons.subdirectory_arrow_right,
+              size: 10,
+              color: Theme.of(context).colorScheme.primary,
+            ),
+          ),
+        ),
+    ],
+  ),
+);
 
 class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
   final _fileMenu = MenuController();
@@ -362,32 +527,11 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
           p.files.length,
         );
   // Stable column identifiers (persisted per host); the canonical order
-  // below doubles as the sort-column index mapping. Default layout leads
-  // with 名称-大小-修改时间.
-  static const _columnIds = [
-    'name',
-    'size',
-    'modified',
-    'kind',
-    'permissions',
-    'owner',
-  ];
-  static const _columnLabels = {
-    'name': '名称',
-    'size': '大小',
-    'modified': '修改时间',
-    'kind': '类型',
-    'permissions': '权限',
-    'owner': '所有者',
-  };
-  static const _columnDefaultWidths = {
-    'name': 210.0,
-    'size': 90.0,
-    'modified': 155.0,
-    'kind': 105.0,
-    'permissions': 108.0,
-    'owner': 96.0,
-  };
+  // doubles as the sort-column index mapping. Default layout leads with
+  // 名称-大小-修改时间. The vocabulary is shared with 本地文件.
+  static const _columnIds = fileColumnIds;
+  static const _columnLabels = fileColumnLabels;
+  static const _columnDefaultWidths = fileColumnDefaultWidths;
   List<String> _columnOrder = List.of(_columnIds);
   Set<String> _hiddenColumns = {};
   final widths = <String, double>{..._columnDefaultWidths};
@@ -763,10 +907,10 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
               : a.modified.compareTo(b.modified),
         // Case-insensitive compare with the raw spelling as a stable
         // tie-breaker: mixed-case listings must not bucket uppercase first.
-        3 => _compareText(a.kind, b.kind),
+        3 => compareFileText(a.kind, b.kind),
         4 => (a.permissions ?? -1).compareTo(b.permissions ?? -1),
-        5 => _compareText(a.owner ?? '', b.owner ?? ''),
-        _ => _compareText(a.name, b.name),
+        5 => compareFileText(a.owner ?? '', b.owner ?? ''),
+        _ => compareFileText(a.name, b.name),
       };
       return ascending ? x : -x;
     });
@@ -1067,6 +1211,131 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
     );
   }
 
+  /// Whether a remote file clipboard exists (live: the model's; mock: this
+  /// panel's). Drives the action bar's 粘贴 button.
+  bool get _hasFileClipboard => m.isMock
+      ? clipboard.isNotEmpty
+      : m.remoteFileClipboardDescription != null;
+
+  /// Same-host move (the action bar's 移动): pick a folder of the connected
+  /// host — the picker starts at its root — and rename/copy+delete there
+  /// through the remote file clipboard, which is what 粘贴 into another
+  /// directory of the same host does. Nothing crosses hosts.
+  Future<void> _moveWithinHost(List<DemoFile> files) async {
+    if (files.isEmpty || _disconnected) return;
+    final origin = p;
+    final request = _menuRequest;
+    final liveModel = m;
+    final liveSource = origin;
+    final live =
+        liveModel is LiveWorkbenchModel && liveSource is LiveTerminalSession;
+    final target = await showRemoteMoveTarget(
+      context,
+      hostLabel: origin.host.name,
+      count: files.length,
+      listFolders: live
+          ? (path) => liveModel.peekDirectory(liveSource, path)
+          : (path) async => origin.directories.putIfAbsent(
+              path,
+              () => [
+                for (final name in ['documents', 'tmp', 'backup'])
+                  DemoFile('$path/$name', name, folder: true, kind: '文件夹'),
+              ],
+            ),
+    );
+    if (target == null || !mounted) return;
+    if (target == origin.path) {
+      notice(context, '目标与当前目录相同，未移动');
+      return;
+    }
+    if (request != _menuRequest ||
+        !identical(p, origin) ||
+        _disconnected ||
+        !p.files.toSet().containsAll(files)) {
+      notice(context, '目录或会话已切换，请重新选择；未执行移动', level: AppNoticeLevel.warning);
+      return;
+    }
+    if (live) {
+      final model = liveModel, source = liveSource;
+      model.copyRemoteFileClipboard(source, files, cut: true);
+      try {
+        final ids = await model.pasteRemoteFileClipboard(
+          source,
+          target,
+          source.connectionGeneration,
+          allowMemoryRelay: true,
+          allowDirect: true,
+          expectedClipboardRevision: model.remoteFileClipboardRevision,
+        );
+        if (mounted) {
+          notice(
+            context,
+            ids.isEmpty
+                ? '远端移动已完成：${origin.host.name} › $target'
+                : '已加入 ${ids.length} 个移动任务 → ${origin.host.name} › $target',
+            level: AppNoticeLevel.success,
+          );
+        }
+      } catch (error) {
+        if (mounted) {
+          notice(context, '移动未全部入队：$error', level: AppNoticeLevel.warning);
+        }
+      }
+      return;
+    }
+    final destination = origin.directories.putIfAbsent(target, () => []);
+    for (final f in files) {
+      destination.add(
+        DemoFile(
+          m.nextId(),
+          f.name,
+          folder: f.folder,
+          kind: f.kind,
+          size: f.size,
+        ),
+      );
+    }
+    origin.files.removeWhere(files.contains);
+    m.changed();
+    notice(context, '模拟移动到 $target；没有真实文件操作');
+  }
+
+  /// "下载到本地文件" / "发送到本地文件": the selection downloads into the
+  /// app's own storage (本地文件 › 应用内部存储) through the usual transfer
+  /// queue — no folder picker, nothing shared-storage related to grant.
+  Future<void> _downloadToLocalFiles(List<DemoFile> files) async {
+    if (files.isEmpty || _disconnected) return;
+    final target = p;
+    final generation = p.connectionGeneration;
+    final directory = await m.localStore.downloadDirectory();
+    for (final file in files) {
+      if (file.name.isEmpty ||
+          file.name == '.' ||
+          file.name == '..' ||
+          file.name.contains('/') ||
+          file.name.contains('\u0000')) {
+        throw StateError('远端文件名不能安全映射到本地，请先在远端重命名');
+      }
+    }
+    final requests = files
+        .map(
+          (file) => LocalTransferRequest(
+            '$directory${Platform.pathSeparator}${file.name}',
+            file.id,
+          ),
+        )
+        .toList(growable: false);
+    await m.submitFileTransfers(
+      target,
+      requests,
+      generation: generation,
+      upload: false,
+    );
+    if (mounted) {
+      notice(context, '已加入 ${requests.length} 个下载任务 → 本地文件 › 应用内部存储');
+    }
+  }
+
   Future<void> download(List<DemoFile> files) async {
     if (files.isEmpty) return;
     final target = p;
@@ -1102,124 +1371,12 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
     );
   }
 
-  /// Icon for a non-folder entry from its kind label (see _kindOf for the
-  /// classification source).
   /// Desk-themed panel style shared by the file menu and its cascades.
-  MenuStyle _panelMenuStyle(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return MenuStyle(
-      backgroundColor: WidgetStatePropertyAll(scheme.surface),
-      surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
-      elevation: const WidgetStatePropertyAll(8),
-      padding: const WidgetStatePropertyAll(EdgeInsets.symmetric(vertical: 4)),
-      shape: WidgetStatePropertyAll(
-        RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-          side: BorderSide(color: scheme.outlineVariant),
-        ),
-      ),
-      minimumSize: const WidgetStatePropertyAll(Size(264, 0)),
-      maximumSize: const WidgetStatePropertyAll(Size(560, 560)),
-    );
-  }
+  MenuStyle _panelMenuStyle(BuildContext context) => panelMenuStyle(context);
 
   /// Compact desktop-menu item: 34px rows, subtle hover, dimmed disabled.
-  ButtonStyle _menuItemStyle(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return ButtonStyle(
-      foregroundColor: WidgetStateProperty.resolveWith(
-        (states) => states.contains(WidgetState.disabled)
-            ? scheme.onSurfaceVariant.withValues(alpha: 0.45)
-            : scheme.onSurface,
-      ),
-      backgroundColor: WidgetStateProperty.resolveWith(
-        (states) => states.contains(WidgetState.hovered)
-            ? scheme.primary.withValues(alpha: 0.10)
-            : Colors.transparent,
-      ),
-      overlayColor: WidgetStatePropertyAll(
-        scheme.primary.withValues(alpha: 0.08),
-      ),
-      textStyle: WidgetStatePropertyAll(
-        TextStyle(fontSize: 13, color: scheme.onSurface),
-      ),
-      padding: const WidgetStatePropertyAll(
-        EdgeInsets.symmetric(horizontal: 12),
-      ),
-      minimumSize: const WidgetStatePropertyAll(Size.fromHeight(34)),
-      maximumSize: const WidgetStatePropertyAll(
-        Size.fromWidth(double.infinity),
-      ),
-    );
-  }
-
-  IconData _kindIcon(String kind) => switch (kind) {
-    'JSON' || 'YAML' || 'XML' || 'CSV' => Icons.data_object,
-    'Markdown' => Icons.article_outlined,
-    '日志' || '文本' => Icons.description_outlined,
-    'Python' ||
-    'JavaScript' ||
-    'TypeScript' ||
-    'Rust' ||
-    'Go' ||
-    'Java' ||
-    'C' ||
-    'C++' ||
-    '.NET' ||
-    'Kotlin' ||
-    'Swift/Objective-C' ||
-    '源代码' ||
-    'CSS' ||
-    'HTML' => Icons.code,
-    'SQL' || '数据库' => Icons.storage_outlined,
-    '配置文件' => Icons.tune,
-    'Word' || 'Excel' || 'PowerPoint' || 'Notebook' => Icons.article_outlined,
-    '安装包' => Icons.inventory_2_outlined,
-    '字体' => Icons.font_download_outlined,
-    '磁盘映像' => Icons.disc_full_outlined,
-    '密钥' => Icons.key_outlined,
-    '二进制' => Icons.memory_outlined,
-    'Shell' => Icons.terminal,
-    '图片' => Icons.image_outlined,
-    '视频' => Icons.movie_outlined,
-    '音频' => Icons.audio_file_outlined,
-    'PDF' => Icons.picture_as_pdf_outlined,
-    '压缩包' => Icons.folder_zip_outlined,
-    '可执行' || '动态库' => Icons.settings_applications_outlined,
-    _ => Icons.description_outlined,
-  };
-
-  /// Static-file icon shared by the name cell so the edit swap keeps the
-  /// glyph position identical (folder/kind precedence follows metadata).
-  Widget _fileIcon(BuildContext context, DemoFile f) => SizedBox(
-    width: 18,
-    height: 18,
-    child: Stack(
-      children: [
-        Icon(
-          f.folder ? Icons.folder_outlined : _kindIcon(f.kind),
-          size: 16,
-          color: f.folder ? Desk.warning : Theme.of(context).hintColor,
-        ),
-        if (f.symlink)
-          Positioned(
-            right: 0,
-            bottom: 0,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: Theme.of(context).colorScheme.surface,
-                shape: BoxShape.circle,
-              ),
-              child: Icon(
-                Icons.subdirectory_arrow_right,
-                size: 10,
-                color: Theme.of(context).colorScheme.primary,
-              ),
-            ),
-          ),
-      ],
-    ),
-  );
+  ButtonStyle _menuItemStyle(BuildContext context) =>
+      panelMenuItemStyle(context);
 
   /// Non-editing name cell: gutter, icon, ellipsized name.
   Widget _nameCell(BuildContext context, DemoFile f, double width) => SizedBox(
@@ -1413,6 +1570,11 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
       ),
     );
   }
+
+  /// Static-file icon shared by the name cell so the edit swap keeps the
+  /// glyph position identical (folder/kind precedence follows metadata).
+  Widget _fileIcon(BuildContext context, DemoFile f) =>
+      fileKindIconWidget(context, f);
 
   void beginRename() {
     if (selected.length != 1) return;
@@ -1635,6 +1797,13 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
     }
   }
 
+  /// The one selected row when exactly one is selected (the menu's
+  /// single-entry items follow it), else null.
+  DemoFile? get _singleSelectedFile {
+    final chosen = p.files.where((f) => selected.contains(f.id)).toList();
+    return chosen.length == 1 ? chosen.first : null;
+  }
+
   List<Widget> _buildFileMenuChildren() => [
     // Compact icon toolbar (the pre-round-7 layout): copy/cut/paste/rename/
     // delete as one horizontal row, restored on top of the MenuAnchor menu.
@@ -1665,11 +1834,46 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
       onPressed: () => _dispatchFileAction('open'),
       child: const Text('打开'),
     ),
+    // Touch shell: pick the system "打开方式" by type. The file downloads
+    // like a preview and opens with the handlers of the chosen MIME group.
+    // Enablement follows the single selected row (read when the menu is
+    // built); the entry itself is resolved again at dispatch time.
+    if (_touch)
+      SubmenuButton(
+        style: _menuItemStyle(context),
+        key: const ValueKey('file-menu-open-as'),
+        menuChildren: [
+          for (final (value, label) in const [
+            ('text', '文本文件'),
+            ('media', '音视频文件'),
+            ('package', '安装包'),
+            ('other', '其他'),
+          ])
+            MenuItemButton(
+              key: ValueKey('open-as-$value'),
+              style: _menuItemStyle(context),
+              onPressed: switch (_singleSelectedFile) {
+                final DemoFile single when !single.folder && !single.symlink =>
+                  () => _dispatchFileAction('open-as:$value'),
+                _ => null,
+              },
+              child: Text(label),
+            ),
+        ],
+        child: const Text('打开为'),
+      ),
     MenuItemButton(
       style: _menuItemStyle(context),
       onPressed: () => _dispatchFileAction('download'),
       child: const Text('下载'),
     ),
+    if (_touch)
+      MenuItemButton(
+        style: _menuItemStyle(context),
+        key: const ValueKey('file-menu-send-local'),
+        onPressed: () => _dispatchFileAction('download-local'),
+        child: const Text('发送到本地文件'),
+      ),
     if (widget.onEditFile != null)
       MenuItemButton(
         style: _menuItemStyle(context),
@@ -1748,7 +1952,15 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
     _fileMenu.close();
     // Re-validate freshness at dispatch time, exactly like the old
     // post-showMenu guard.
-    await menuDispatch(action, file: _menuFile);
+    try {
+      await menuDispatch(action, file: _menuFile);
+    } finally {
+      // The 更多 bar menu: an action closes multi-select like the bar's own
+      // buttons do (rename keeps the row for the inline editor).
+      if (_touch && _touchMultiSelect && action != 'rename' && mounted) {
+        _touchCancelSelection();
+      }
+    }
   }
 
   /// Opens the shared MenuAnchor file menu at [position] for [file]; the
@@ -1918,9 +2130,26 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
       return;
     }
     final row = file;
+    if (action.startsWith('open-as:')) {
+      // "打开为": the preview download, then the system handlers of the
+      // chosen MIME group (never the built-in editor).
+      final openerAs = widget.onOpenFileAs;
+      final choice = action.substring('open-as:'.length);
+      final mimes = row == null ? const <String>[] : openAsMimes(choice, row);
+      if (openerAs != null && row != null && !row.folder) {
+        run(openerAs(context, origin, row, mimes));
+      } else {
+        notice(context, '模拟：将 ${row?.name ?? ''} 作为 $mimes 打开；未下载');
+      }
+      return;
+    }
     switch (action) {
       case 'open':
         if (row != null) open(row);
+      case 'move-local':
+        await _moveWithinHost(files);
+      case 'download-local':
+        await _downloadToLocalFiles(files);
       case 'edit':
         final editor = widget.onEditFile;
         if (editor != null && row != null) run(editor(context, p, row));
@@ -2524,9 +2753,13 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
     );
   }
 
-  /// Android multi-select action bar. Move/copy/download/delete/rename go
-  /// through the same dispatch as the context menu; 更多 opens that menu
-  /// for the full set of entries.
+  /// Android multi-select action bar. 移动/复制/粘贴 go through the same
+  /// dispatch as the context menu: 移动 picks a folder of this host and
+  /// moves there; 复制 puts the selection on the remote file clipboard and
+  /// 粘贴 (enabled only with one) copies or moves it into the directory
+  /// shown now; 下载到本地文件 sends the selection to the app's own storage
+  /// through the queue. 更多 opens the file menu for the full set of
+  /// entries (cross-host 复制到/移动到, 打开为, …).
   Widget _touchActionBar(BuildContext context) {
     final files = p.files.where((f) => selected.contains(f.id)).toList();
     final single = files.length == 1 ? files.first : null;
@@ -2536,81 +2769,99 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
       height: 36,
       padding: const EdgeInsets.symmetric(horizontal: 5),
       color: scheme.primary.withValues(alpha: .10),
-      child: Row(
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(right: 2),
-            child: Text(
-              '已选 ${files.length}',
-              style: TextStyle(fontSize: 10, color: scheme.primary),
+      // Compact tools: eight entries (移动/复制/粘贴/下载到本地文件/重命名/
+      // 删除/更多/取消) plus the count must fit a 360dp phone; the
+      // Material default 48px buttons would push 取消 off-screen.
+      child: Theme(
+        data: Theme.of(context).copyWith(
+          visualDensity: VisualDensity.compact,
+          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+        child: Row(
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(right: 2),
+              child: Text(
+                '已选 ${files.length}',
+                style: TextStyle(fontSize: 10, color: scheme.primary),
+              ),
             ),
-          ),
-          Tool(
-            Icons.drive_file_move_outlined,
-            '移动到…',
-            files.isEmpty || _disconnected
-                ? null
-                : () => _touchAction('move-to'),
-            key: const ValueKey('sftp-action-move'),
-            size: 17,
-          ),
-          Tool(
-            Icons.content_copy_outlined,
-            '复制到…',
-            files.isEmpty || _disconnected
-                ? null
-                : () => _touchAction('copy-to'),
-            key: const ValueKey('sftp-action-copy'),
-            size: 17,
-          ),
-          Tool(
-            Icons.file_download_outlined,
-            '下载',
-            files.isEmpty || _disconnected
-                ? null
-                : () => _touchAction('download'),
-            key: const ValueKey('sftp-action-download'),
-            size: 17,
-          ),
-          Tool(
-            Icons.drive_file_rename_outline,
-            '重命名',
-            single == null || _disconnected || _renameBusy
-                ? null
-                : () {
-                    _touchSelectionDone();
-                    beginRename();
-                  },
-            key: const ValueKey('sftp-action-rename'),
-            size: 17,
-          ),
-          Tool(
-            Icons.delete_outline,
-            '删除',
-            files.isEmpty || _deleteBusy || _disconnected
-                ? null
-                : () => _touchAction('delete'),
-            key: const ValueKey('sftp-action-delete'),
-            size: 17,
-          ),
-          Builder(
-            builder: (context) => Tool(
-              Icons.more_horiz,
-              '更多',
-              files.isEmpty ? null : () => _openFileMenuFrom(context, files),
-              key: const ValueKey('sftp-action-more'),
+            Tool(
+              Icons.drive_file_move_outlined,
+              '移动',
+              files.isEmpty || _disconnected
+                  ? null
+                  : () => _touchAction('move-local'),
+              key: const ValueKey('sftp-action-move'),
               size: 17,
             ),
-          ),
-          const Spacer(),
-          Tool(
-            Icons.close,
-            '取消选择',
-            _touchCancelSelection,
-            key: const ValueKey('sftp-action-cancel'),
-            size: 16,
-          ),
-        ],
+            Tool(
+              Icons.content_copy_outlined,
+              '复制',
+              files.isEmpty || _disconnected
+                  ? null
+                  : () => _touchAction('copy'),
+              key: const ValueKey('sftp-action-copy'),
+              size: 17,
+            ),
+            Tool(
+              Icons.content_paste,
+              '粘贴',
+              files.isEmpty || _disconnected || !_hasFileClipboard
+                  ? null
+                  : () => _touchAction('paste'),
+              key: const ValueKey('sftp-action-paste'),
+              size: 17,
+            ),
+            Tool(
+              Icons.download_for_offline_outlined,
+              '下载到本地文件',
+              files.isEmpty || _disconnected
+                  ? null
+                  : () => _touchAction('download-local'),
+              key: const ValueKey('sftp-action-download-local'),
+              size: 17,
+            ),
+            Tool(
+              Icons.drive_file_rename_outline,
+              '重命名',
+              single == null || _disconnected || _renameBusy
+                  ? null
+                  : () {
+                      _touchSelectionDone();
+                      beginRename();
+                    },
+              key: const ValueKey('sftp-action-rename'),
+              size: 17,
+            ),
+            Tool(
+              Icons.delete_outline,
+              '删除',
+              files.isEmpty || _deleteBusy || _disconnected
+                  ? null
+                  : () => _touchAction('delete'),
+              key: const ValueKey('sftp-action-delete'),
+              size: 17,
+            ),
+            Builder(
+              builder: (context) => Tool(
+                Icons.more_horiz,
+                '更多',
+                files.isEmpty ? null : () => _openFileMenuFrom(context, files),
+                key: const ValueKey('sftp-action-more'),
+                size: 17,
+              ),
+            ),
+            const Spacer(),
+            Tool(
+              Icons.close,
+              '取消选择',
+              _touchCancelSelection,
+              key: const ValueKey('sftp-action-cancel'),
+              size: 16,
+            ),
+          ],
+        ),
       ),
     );
   }

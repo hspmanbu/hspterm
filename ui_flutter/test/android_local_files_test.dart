@@ -1,0 +1,318 @@
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hspterm/platform/android_file.dart';
+import 'package:hspterm/platform/local_storage.dart';
+import 'package:hspterm/prototype/model.dart';
+import 'package:hspterm/workbench/file_kinds.dart';
+import 'package:hspterm/workbench/file_preview.dart';
+import 'package:hspterm/workbench/local_file_actions.dart';
+import 'package:hspterm/workbench/local_files_model.dart';
+
+/// Android storage boundary of the local files: opening a downloaded file
+/// or folder goes through the `hspterm/android_file` channel (FileProvider
+/// `content://` for files, DocumentsUI for shared-storage folders) instead
+/// of a `file://` launch, which Android rejects; SAF trees are listed and
+/// mutated by their document URIs; "打开为" offers MIME candidates.
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  const channel = MethodChannel('hspterm/android_file');
+  tearDown(() {
+    messenger.setMockMethodCallHandler(channel, null);
+    androidSafOverride = null;
+  });
+
+  List<MethodCall> mock(Future<Object?> Function(MethodCall) reply) {
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return reply(call);
+    });
+    return calls;
+  }
+
+  test('Android: a local file opens through the FileProvider channel, never file://', () async {
+    androidSafOverride = true;
+    final file = File(
+      '${Directory.systemTemp.createTempSync('hspterm-open-').path}/a.txt',
+    )..writeAsStringSync('x');
+    addTearDown(() => file.parent.deleteSync(recursive: true));
+    final calls = mock((call) async => true);
+    expect(await openLocalUri(localFileUri(file.path)), isTrue);
+    expect(calls.single.method, 'viewFile');
+    expect(calls.single.arguments['path'], file.absolute.path);
+    expect(calls.single.arguments['mime'], isNull);
+    expect(calls.single.arguments['mimes'], isNull);
+  });
+
+  test('Android: "打开为" passes the MIME candidates; the first with a handler is the native side\'s pick', () async {
+    androidSafOverride = true;
+    final file = File(
+      '${Directory.systemTemp.createTempSync('hspterm-open-as-').path}/clip.mp3',
+    )..writeAsStringSync('x');
+    addTearDown(() => file.parent.deleteSync(recursive: true));
+    final calls = mock((call) async => true);
+    await openAndroidLocalPath(file.path, mimes: const ['audio/*', 'video/*']);
+    expect(calls.single.method, 'viewFile');
+    expect(calls.single.arguments['mimes'], ['audio/*', 'video/*']);
+    final demo = demoFile('clip.mp3');
+    expect(openAsMimes('text', demo), ['text/*']);
+    expect(openAsMimes('media', demo), ['audio/*', 'video/*']);
+    expect(openAsMimes('media', demoFile('movie.mkv')), ['video/*', 'audio/*']);
+    expect(openAsMimes('package', demo), [
+      'application/vnd.android.package-archive',
+    ]);
+    expect(openAsMimes('other', demo), ['*/*']);
+    await openCachedFileAs(file.path, const ['video/*']);
+    expect(calls.last.arguments['mimes'], ['video/*']);
+  });
+
+  test('Android: a shared-storage folder opens in the system file manager; a private one reports false', () async {
+    androidSafOverride = true;
+    final dir = Directory.systemTemp.createTempSync('hspterm-dir-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final calls = mock(
+      (call) async =>
+          call.arguments['path'] == '/storage/emulated/0/Download/HSPTerm',
+    );
+    expect(
+      await openLocalUri(
+        localFileUri('/storage/emulated/0/Download/HSPTerm', directory: true),
+        directory: true,
+      ),
+      isTrue,
+    );
+    expect(calls.single.method, 'viewDirectory');
+    expect(calls.single.arguments, {
+      'path': '/storage/emulated/0/Download/HSPTerm',
+    });
+    // App-private: nothing can show it; false lets the caller open the
+    // 本地文件 pane instead (no exception, no dead error).
+    expect(
+      await openLocalUri(
+        localFileUri(dir.path, directory: true),
+        directory: true,
+      ),
+      isFalse,
+    );
+  });
+
+  test('Android: a failed native open is reported in the user\'s terms', () async {
+    androidSafOverride = true;
+    final file = File(
+      '${Directory.systemTemp.createTempSync('hspterm-open-fail-').path}/a.xyz',
+    )..writeAsStringSync('x');
+    addTearDown(() => file.parent.deleteSync(recursive: true));
+    mock(
+      (call) async =>
+          throw PlatformException(code: 'no_handler', message: 'raw'),
+    );
+    await expectLater(
+      openLocalUri(localFileUri(file.path)),
+      throwsA(
+        isA<StateError>().having((e) => e.message, 'message', '没有可打开此类型文件的应用'),
+      ),
+    );
+  });
+
+  test('Android: a SAF tree lists by its document URIs and mutates through them', () async {
+    androidSafOverride = true;
+    final backend = PlatformLocalStorage();
+    addTearDown(
+      () => Directory(
+        '${Directory.systemTemp.path}/${PlatformLocalStorage.appDirectoryName}',
+      ).deleteSync(recursive: true),
+    );
+    final calls = mock((call) async {
+      switch (call.method) {
+        case 'listTree':
+          return [
+            {
+              'uri': 'content://com.android.externalstorage.documents/tree/primary%3ADownload/document/primary%3ADownload%2FHSPTerm',
+              'name': 'HSPTerm',
+              'directory': true,
+              'size': null,
+              'modified': 1765400000000,
+              'mime': 'vnd.android.document/directory',
+              'path': '/storage/emulated/0/Download/HSPTerm',
+            },
+            {
+              'uri': 'content://com.android.externalstorage.documents/tree/primary%3ADownload/document/primary%3ADownload%2Fnotes.txt',
+              'name': 'notes.txt',
+              'directory': false,
+              'size': 12,
+              'modified': 1765400000000,
+              'mime': 'text/plain',
+              'path': '/storage/emulated/0/Download/notes.txt',
+            },
+          ];
+        case 'createTreeDirectory':
+          return 'content://com.android.externalstorage.documents/tree/primary%3ADownload/document/primary%3ADownload%2Fnew';
+        case 'renameTreeDocument':
+          return 'content://x/document/renamed';
+        case 'deleteTreeDocument':
+          return 'deleted';
+        case 'copyDocumentToCache':
+          return {
+            'path': '/cache/local-upload/1-notes.txt',
+            'name': 'notes.txt',
+          };
+        case 'viewDocument':
+          return true;
+        case 'listRoots':
+          return [
+            {
+              'uri': 'content://com.android.externalstorage.documents/tree/primary%3ADownload',
+              'name': '内部存储/Download',
+              'path': '/storage/emulated/0/Download',
+            },
+          ];
+        default:
+          return null;
+      }
+    });
+    final roots = await backend.roots();
+    expect(roots.map((r) => r.name), ['应用内部存储', '内部存储/Download']);
+    final tree = roots[1];
+    final entries = await backend.list(LocalDirectory(tree, ''));
+    expect(calls.last.method, 'listTree');
+    expect(calls.last.arguments['tree'], tree.uri);
+    expect(calls.last.arguments['parent'], isNull);
+    expect(entries.map((e) => e.name), ['HSPTerm', 'notes.txt']);
+    expect(
+      entries.first.uri,
+      startsWith('content://com.android.externalstorage.documents/tree/'),
+    );
+    expect(entries.first.path, '/storage/emulated/0/Download/HSPTerm');
+    // Inside the folder the listing names the directory's document.
+    await backend.list(
+      LocalDirectory(tree, 'HSPTerm', parentUri: entries.first.uri),
+    );
+    expect(calls.last.arguments['parent'], entries.first.uri);
+    // Opening: a document by URI, a folder in DocumentsUI.
+    await backend.open(entries[1]);
+    expect(calls.last.method, 'viewDocument');
+    expect(calls.last.arguments['uri'], entries[1].uri);
+    await backend.open(entries[0]);
+    expect(calls.last.arguments['mime'], 'vnd.android.document/directory');
+    // Mutations travel with the tree grant.
+    await backend.createDirectory(LocalDirectory(tree, ''), 'new');
+    expect(calls.last.arguments, {
+      'tree': tree.uri,
+      'parent': null,
+      'name': 'new',
+    });
+    await backend.rename(LocalDirectory(tree, ''), entries[1], 'renamed.txt');
+    expect(calls.last.method, 'renameTreeDocument');
+    expect(calls.last.arguments['uri'], entries[1].uri);
+    expect(calls.last.arguments['name'], 'renamed.txt');
+    await backend.delete(entries[1]);
+    expect(calls.last.method, 'deleteTreeDocument');
+    expect(calls.last.arguments['tree'], tree.uri);
+    // A document without a readable path is copied to the cache.
+    expect(
+      await backend.copyToCache(entries[1]),
+      '/cache/local-upload/1-notes.txt',
+    );
+    expect(calls.last.method, 'copyDocumentToCache');
+  });
+
+  test('Android: treeOf maps a tree-scoped document back to its grant', () {
+    expect(
+      PlatformLocalStorage.treeOf(
+        'content://com.android.externalstorage.documents/tree/primary%3ADownload/document/primary%3ADownload%2Fx',
+      ),
+      'content://com.android.externalstorage.documents/tree/primary%3ADownload',
+    );
+    expect(
+      PlatformLocalStorage.treeOf('content://p/document/x'),
+      'content://p/document/x',
+    );
+  });
+
+  test('Android: directPath is null for a path the app cannot read, so uploads copy instead', () async {
+    androidSafOverride = true;
+    final backend = PlatformLocalStorage();
+    expect(
+      backend.directPath(
+        const LocalEntry(
+          name: 'a',
+          directory: false,
+          path: '/nonexistent/a.txt',
+        ),
+      ),
+      isNull,
+    );
+    expect(
+      backend.directPath(
+        const LocalEntry(name: 'a', directory: false, uri: 'content://x'),
+      ),
+      isNull,
+    );
+    final file = File(
+      '${Directory.systemTemp.createTempSync('hspterm-direct-').path}/a.txt',
+    )..writeAsStringSync('x');
+    addTearDown(() => file.parent.deleteSync(recursive: true));
+    expect(
+      backend.directPath(
+        LocalEntry(name: 'a', directory: false, path: file.path),
+      ),
+      file.path,
+    );
+  });
+
+  test('controller: a tree sub-directory without a document URI is resolved by walking down from the root', () async {
+    final backend = _WalkBackend();
+    final store = LocalFilesController(backend: backend);
+    await store.start();
+    expect(backend.listed, [''], reason: 'the app root lists once');
+    await store.navigate(LocalDirectory(backend.treeRoot, 'a/b'));
+    expect(store.directory?.parentUri, 'content://t/document/b');
+    expect(backend.listed, ['', '', 'a', 'a/b']);
+    // Visited directories remember their document; going up and back does
+    // not re-walk the root.
+    backend.listed.clear();
+    await store.up();
+    await store.navigate(LocalDirectory(backend.treeRoot, 'a/b'));
+    expect(store.directory?.parentUri, 'content://t/document/b');
+    expect(backend.listed, ['a', 'a/b']);
+  });
+}
+
+DemoFile demoFile(String name) => DemoFile(
+  '/$name',
+  name,
+  kind: sftpFileKind(name, folder: false, symlink: false),
+  size: '—',
+);
+
+/// A tree root whose listing answers by relative path.
+class _WalkBackend extends MemoryLocalStorage {
+  final treeRoot = LocalRoot(
+    id: 'content://t/tree/primary',
+    name: '内部存储',
+    kind: LocalRootKind.tree,
+    uri: 'content://t/tree/primary',
+  );
+  final listed = <String>[];
+  @override
+  LocalRoot get appRoot => treeRoot;
+  @override
+  Future<List<LocalRoot>> roots() async => [treeRoot];
+  @override
+  Future<List<LocalEntry>> list(LocalDirectory directory) async {
+    listed.add(directory.relative);
+    return switch (directory.relative) {
+      '' => [
+        LocalEntry(name: 'a', directory: true, uri: 'content://t/document/a'),
+      ],
+      'a' => [
+        LocalEntry(name: 'b', directory: true, uri: 'content://t/document/b'),
+      ],
+      _ => [],
+    };
+  }
+}

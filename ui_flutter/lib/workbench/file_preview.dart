@@ -38,12 +38,35 @@ class NativeFilePreviewBackend implements FilePreviewBackend {
 /// Opens a cached copy with the system's own application. Android shares it
 /// as a FileProvider `content://` URI through `ACTION_VIEW` (the system shows
 /// its "打开方式" chooser); no storage permission and no `file://` URI.
-Future<void> openCachedFile(String path) async {
+Future<void> openCachedFile(String path) => openCachedFileAs(path, const []);
+
+/// MIME candidates of the "打开为" choices (the Android system "打开方式"
+/// filters by type): text files, audio/video, installer packages, anything.
+List<String> openAsMimes(String choice, DemoFile file) => switch (choice) {
+  'text' => const ['text/*'],
+  'media' =>
+    file.kind == '视频'
+        ? const ['video/*', 'audio/*']
+        : const ['audio/*', 'video/*'],
+  'package' => const ['application/vnd.android.package-archive'],
+  _ => const ['*/*'],
+};
+
+/// Opens a cached copy with the system's own application, offering the
+/// given MIME candidates ("打开为"; an empty list leaves the type to the
+/// system). Android shares it as a FileProvider `content://` URI through
+/// `ACTION_VIEW` — the first candidate with a handler wins, so "音视频"
+/// reaches both music and video players; no storage permission and no
+/// `file://` URI.
+Future<void> openCachedFileAs(String path, List<String> mimes) async {
   final file = File(path);
   if (!file.isAbsolute || !await file.exists()) throw StateError('临时预览文件已不可用');
   if (androidSafSupported) {
     try {
-      await viewAndroidFile(file.absolute.path);
+      await viewAndroidFile(
+        file.absolute.path,
+        mimes: mimes.isEmpty ? null : mimes,
+      );
     } on PlatformException catch (error) {
       throw StateError(androidFileError(error));
     }
@@ -154,6 +177,24 @@ Future<void> showFilePreview(
     ),
   );
 }
+
+/// "打开为" a remote file: the preview flow (temporary download, large-file
+/// confirmation) with the chosen MIME candidates instead of the system's
+/// association. Unlike [openRemoteFile] it never routes to the built-in
+/// editor — the user asked for another app.
+Future<void> openRemoteFileAs(
+  BuildContext context,
+  LiveWorkbenchModel model,
+  TerminalSession source,
+  DemoFile file,
+  List<String> mimes,
+) => showFilePreview(
+  context,
+  model,
+  source,
+  file,
+  opener: (path) => openCachedFileAs(path, mimes),
+);
 
 /// The ticket is reserved before this dialog mounts. Cancelling before prepare
 /// starts is valid, and delayed results cannot launch an external application.

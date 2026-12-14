@@ -15,6 +15,11 @@ import '../terminal/editor_style.dart';
 import '../src/rust/api.dart' as rust;
 import '../src/rust/editors.dart';
 import 'editor_controller.dart';
+import 'editor_text_controller.dart';
+import 'file_editor_find.dart';
+import 'file_editor_pane.dart';
+import 'file_editor_status.dart';
+import 'file_editor_toolbar.dart';
 import 'model.dart';
 import '../app_notice.dart';
 
@@ -131,16 +136,33 @@ Future<void> showRemoteEditorDialog(
 }
 
 class RemoteEditorDialog extends StatefulWidget {
-  const RemoteEditorDialog({super.key, required this.controller, this.model});
+  const RemoteEditorDialog({
+    super.key,
+    required this.controller,
+    this.model,
+    this.preferences,
+  });
   final RemoteEditorController controller;
   final LiveWorkbenchModel? model;
+
+  /// View settings (wrap, whitespace marks, indent unit); defaults to the
+  /// session-wide [EditorPreferences.instance].
+  final EditorPreferences? preferences;
   @override
   State<RemoteEditorDialog> createState() => _RemoteEditorDialogState();
 }
 
 class _RemoteEditorDialogState extends State<RemoteEditorDialog> {
-  final _scroll = ScrollController();
+  final _focus = FocusNode(debugLabel: 'remote-editor');
+  final _undo = UndoHistoryController();
+  final _pane = GlobalKey<FileEditorPaneState>();
+  final _lines = EditorLines();
+  final _search = EditorSearch();
+  late final EditorPreferences _prefs =
+      widget.preferences ?? EditorPreferences.instance;
   bool _asking = false;
+  bool _findOpen = false, _findReplace = false;
+  String? _searchedText;
   String _inputEncoding = 'gb18030';
   RemoteEditorController get c => widget.controller;
   String _progressLabel(EditorProgress? p) {
@@ -162,16 +184,70 @@ class _RemoteEditorDialogState extends State<RemoteEditorDialog> {
         : '$phase · ${p.acknowledged} / ${p.total} 字节';
   }
 
+  bool get _formatEditable =>
+      c.ready &&
+      !c.rawMode &&
+      !c.saving &&
+      !c.closing &&
+      !c.closed &&
+      !c.externalActive &&
+      !c.externalBusy;
+
   @override
   void initState() {
     super.initState();
+    c.content.addListener(_contentChanged);
+    _prefs.addListener(_settingsChanged);
+    _focus.addListener(_settingsChanged);
     unawaited(c.load());
   }
 
   @override
   void dispose() {
-    _scroll.dispose();
+    c.content.removeListener(_contentChanged);
+    _prefs.removeListener(_settingsChanged);
+    _focus.removeListener(_settingsChanged);
+    _focus.dispose();
+    _undo.dispose();
+    _search.dispose();
     super.dispose();
+  }
+
+  void _settingsChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// While the find bar is open, a text change re-runs the search from the
+  /// current match (or the caret) so highlights and the counter follow edits.
+  void _contentChanged() {
+    if (!_findOpen) return;
+    final text = c.content.text;
+    if (identical(_searchedText, text)) return;
+    _searchedText = text;
+    final selection = c.content.selection;
+    _search.refresh(
+      text,
+      _search.current >= 0 && _search.current < _search.matches.length
+          ? _search.matches[_search.current].start
+          : selection.isValid
+          ? selection.extentOffset
+          : 0,
+    );
+  }
+
+  void _openFind({bool replace = false}) {
+    if (!c.ready || c.rawMode) return;
+    setState(() {
+      _findOpen = true;
+      if (replace) _findReplace = true;
+    });
+  }
+
+  void _closeFind() {
+    setState(() => _findOpen = false);
+    _search.configure(query: '');
+    _search.refresh(c.content.text, 0);
+    if (_focus.canRequestFocus) _focus.requestFocus();
   }
 
   Future<void> _close() async {
@@ -294,38 +370,6 @@ class _RemoteEditorDialogState extends State<RemoteEditorDialog> {
     }
   }
 
-  Widget format(
-    String value,
-    String label,
-    Map<String, String> choices,
-    ValueChanged<String> change,
-  ) => SizedBox(
-    width: 146,
-    child: DropdownButtonFormField<String>(
-      key: ValueKey('editor-format-$label-$value'),
-      initialValue: value,
-      isExpanded: true,
-      decoration: InputDecoration(labelText: label, isDense: true),
-      items: choices.entries
-          .map(
-            (e) => DropdownMenuItem(
-              value: e.key,
-              child: Text(e.value, style: const TextStyle(fontSize: 12)),
-            ),
-          )
-          .toList(),
-      onChanged:
-          c.saving ||
-              c.closing ||
-              c.closed ||
-              c.externalActive ||
-              c.externalBusy
-          ? null
-          : (v) {
-              if (v != null) change(v);
-            },
-    ),
-  );
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: c,
@@ -354,12 +398,32 @@ class _RemoteEditorDialogState extends State<RemoteEditorDialog> {
           shortcuts: const {
             SingleActivator(LogicalKeyboardKey.keyS, control: true):
                 _SaveEditorIntent(),
+            // The text-editing defaults only bind Ctrl+Shift+Z to redo;
+            // Ctrl+Y is the Windows/Linux light-editor convention.
+            SingleActivator(LogicalKeyboardKey.keyY, control: true):
+                RedoTextIntent(SelectionChangedCause.keyboard),
+            SingleActivator(LogicalKeyboardKey.keyF, control: true):
+                _FindEditorIntent(),
+            SingleActivator(LogicalKeyboardKey.keyH, control: true):
+                _ReplaceEditorIntent(),
           },
           child: Actions(
             actions: {
               _SaveEditorIntent: CallbackAction<_SaveEditorIntent>(
                 onInvoke: (_) {
                   if (c.canSave) unawaited(c.save());
+                  return null;
+                },
+              ),
+              _FindEditorIntent: CallbackAction<_FindEditorIntent>(
+                onInvoke: (_) {
+                  _openFind();
+                  return null;
+                },
+              ),
+              _ReplaceEditorIntent: CallbackAction<_ReplaceEditorIntent>(
+                onInvoke: (_) {
+                  _openFind(replace: true);
                   return null;
                 },
               ),
@@ -386,6 +450,33 @@ class _RemoteEditorDialogState extends State<RemoteEditorDialog> {
                               ),
                             ),
                           ),
+                          if (c.ready && !c.rawMode)
+                            ValueListenableBuilder<UndoHistoryValue>(
+                              valueListenable: _undo,
+                              builder: (context, value, _) => Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  IconButton(
+                                    key: const ValueKey('editor-undo'),
+                                    tooltip: '撤销（Ctrl+Z）',
+                                    visualDensity: VisualDensity.compact,
+                                    onPressed: value.canUndo
+                                        ? _undo.undo
+                                        : null,
+                                    icon: const Icon(Icons.undo, size: 18),
+                                  ),
+                                  IconButton(
+                                    key: const ValueKey('editor-redo'),
+                                    tooltip: '重做（Ctrl+Y）',
+                                    visualDensity: VisualDensity.compact,
+                                    onPressed: value.canRedo
+                                        ? _undo.redo
+                                        : null,
+                                    icon: const Icon(Icons.redo, size: 18),
+                                  ),
+                                ],
+                              ),
+                            ),
                           TextButton(
                             key: const ValueKey('editor-close'),
                             onPressed: c.saving || c.closing || c.externalBusy
@@ -407,20 +498,6 @@ class _RemoteEditorDialogState extends State<RemoteEditorDialog> {
                           runSpacing: 8,
                           crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
-                            if (!c.rawMode)
-                              format(
-                                c.encoding,
-                                '编码',
-                                editorEncodings,
-                                (v) => c.setFormat(encoding: v),
-                              ),
-                            if (!c.rawMode)
-                              format(c.lineEnding, '换行', const {
-                                'preserve': '保留原文',
-                                'lf': 'LF',
-                                'crlf': 'CRLF',
-                                'cr': 'CR',
-                              }, (v) => c.setFormat(lineEnding: v)),
                             FilledButton.icon(
                               key: const ValueKey('editor-save'),
                               onPressed: c.canSave ? c.save : null,
@@ -665,55 +742,118 @@ class _RemoteEditorDialogState extends State<RemoteEditorDialog> {
                                         ),
                                       ),
                                     )
-                                  : DecoratedBox(
-                                      key: const ValueKey('editor-text-region'),
-                                      decoration: BoxDecoration(
-                                        border: Border.all(
-                                          color: Theme.of(context).dividerColor,
+                                  : Column(
+                                      children: [
+                                        if (_findOpen)
+                                          FileEditorFindBar(
+                                            controller: c.content,
+                                            search: _search,
+                                            editorFocus: _focus,
+                                            replaceVisible: _findReplace,
+                                            canReplace: _formatEditable,
+                                            onClose: _closeFind,
+                                            onReveal: (offset) => _pane
+                                                .currentState
+                                                ?.reveal(offset),
+                                          ),
+                                        Expanded(
+                                          child: DecoratedBox(
+                                            key: const ValueKey(
+                                              'editor-text-region',
+                                            ),
+                                            decoration: BoxDecoration(
+                                              border: Border.all(
+                                                color: Theme.of(context)
+                                                    .dividerColor,
+                                              ),
+                                              borderRadius:
+                                                  BorderRadius.circular(4),
+                                            ),
+                                            child: ClipRRect(
+                                              borderRadius:
+                                                  BorderRadius.circular(4),
+                                              child: FileEditorPane(
+                                                key: _pane,
+                                                controller: c.content,
+                                                focus: _focus,
+                                                preferences: _prefs,
+                                                search: _search,
+                                                undo: _undo,
+                                                newLine: () =>
+                                                    editorDocumentNewLine(
+                                                      c.content.text,
+                                                      c.lineEnding,
+                                                    ),
+                                                enabled:
+                                                    !c.saving &&
+                                                    !c.closing &&
+                                                    !c.closed,
+                                                readOnly:
+                                                    c.externalActive ||
+                                                    c.externalBusy,
+                                                // Android opens the file for
+                                                // reading first: the keyboard
+                                                // comes on tap, editing and
+                                                // saving back stay.
+                                                autofocus: !touchShell,
+                                                style: plainEditorStyle(
+                                                  context,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
                                         ),
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
-                                      child: TextField(
-                                        key: const ValueKey('editor-content'),
-                                        controller: c.content,
-                                        scrollController: _scroll,
-                                        enabled:
-                                            !c.saving &&
-                                            !c.closing &&
-                                            !c.closed,
-                                        readOnly:
-                                            c.externalActive || c.externalBusy,
-                                        // Android opens the file for reading
-                                        // first: the keyboard comes on tap,
-                                        // editing and saving back stay.
-                                        autofocus: !touchShell,
-                                        expands: true,
-                                        maxLines: null,
-                                        textAlignVertical:
-                                            TextAlignVertical.top,
-                                        keyboardType: TextInputType.multiline,
-                                        autocorrect: false,
-                                        // No enableSuggestions:false here:
-                                        // Android maps it to the visible-
-                                        // password input type and the system
-                                        // 安全键盘 takes over (see
-                                        // terminalInputConfiguration).
-                                        style: plainEditorStyle(context),
-                                        strutStyle: StrutStyle.fromTextStyle(
-                                          plainEditorStyle(context),
-                                          forceStrutHeight: true,
+                                        // Shown while the text itself has focus
+                                        // (the soft keyboard is up), never for
+                                        // the find fields.
+                                        if (touchShell && _focus.hasFocus)
+                                          TextFieldTapRegion(
+                                            child:
+                                                ValueListenableBuilder<
+                                                  UndoHistoryValue
+                                                >(
+                                                  valueListenable: _undo,
+                                                  builder:
+                                                      (
+                                                        context,
+                                                        value,
+                                                        _,
+                                                      ) => FileEditorTouchBar(
+                                                        onTab: () => _pane
+                                                            .currentState
+                                                            ?.indent(),
+                                                        onOutdent: () => _pane
+                                                            .currentState
+                                                            ?.indent(
+                                                              outdent: true,
+                                                            ),
+                                                        onUndo: _undo.undo,
+                                                        onRedo: _undo.redo,
+                                                        onSave: c.canSave
+                                                            ? c.save
+                                                            : null,
+                                                        onFind: () =>
+                                                            _openFind(),
+                                                        canUndo: value.canUndo,
+                                                        canRedo: value.canRedo,
+                                                        canSave: c.canSave,
+                                                      ),
+                                                ),
+                                          ),
+                                        const SizedBox(height: 6),
+                                        FileEditorStatus(
+                                          controller: c.content,
+                                          lines: _lines,
+                                          preferences: _prefs,
+                                          encoding: c.encoding,
+                                          lineEnding: c.lineEnding,
+                                          formatEditable: _formatEditable,
+                                          onEncoding: (v) =>
+                                              c.setFormat(encoding: v),
+                                          onLineEnding: (v) =>
+                                              c.setFormat(lineEnding: v),
                                         ),
-                                        textInputAction:
-                                            TextInputAction.newline,
-                                        smartDashesType:
-                                            SmartDashesType.disabled,
-                                        smartQuotesType:
-                                            SmartQuotesType.disabled,
-                                        decoration: const InputDecoration(
-                                          border: InputBorder.none,
-                                          contentPadding: EdgeInsets.all(10),
-                                        ),
-                                      ),
+                                      ],
                                     )
                             : Center(
                                 child: Text(
@@ -752,6 +892,14 @@ class _RemoteEditorDialogState extends State<RemoteEditorDialog> {
 
 class _SaveEditorIntent extends Intent {
   const _SaveEditorIntent();
+}
+
+class _FindEditorIntent extends Intent {
+  const _FindEditorIntent();
+}
+
+class _ReplaceEditorIntent extends Intent {
+  const _ReplaceEditorIntent();
 }
 
 Future<void> showEditorDrafts(

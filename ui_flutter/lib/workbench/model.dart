@@ -1,7 +1,9 @@
 import 'image_upload_task.dart';
 import '../src/rust/network_settings.dart';
 import '../app_notice.dart';
+import '../platform/local_storage.dart';
 import '../run_log.dart';
+import 'local_files_model.dart';
 import 'staging_cleanup_port.dart';
 import '../terminal/application_keys.dart';
 import '../src/rust/shortcut_settings.dart' as shortcut;
@@ -572,6 +574,7 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
        typography = typographyController ?? TerminalTypographyController(),
        backendFactory =
            backendFactory ?? (() => const NativeTerminalBackend()) {
+    localStore = LocalFilesController(backend: PlatformLocalStorage());
     hosts.clear();
     typography.addListener(_typographyChanged);
     appearance.addListener(_appearanceChanged);
@@ -1039,6 +1042,48 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
     );
   }
 
+  /// Lists a remote directory for a picker (the same-host move target)
+  /// without publishing it to the sidebar or changing its path. The read
+  /// uses the session's next directory epoch: the bridge keeps one cursor
+  /// per terminal and refuses older request numbers, so the sidebar's next
+  /// read must still be newer than this one. A cached listing of the
+  /// current connection is returned as is.
+  Future<List<DemoFile>> peekDirectory(
+    LiveTerminalSession session,
+    String path,
+  ) async {
+    if (_disposed || _shutdown != null) {
+      throw StateError('应用正在关闭，不能读取目录');
+    }
+    if (!sessions.contains(session) ||
+        !session.controller.connected ||
+        session.controller.id == null) {
+      throw StateError('SSH 会话已断开，请重新连接后再选择目标目录');
+    }
+    if (session.directoryCacheGeneration == session.connectionGeneration) {
+      final cached = session.directoryCache.files[path];
+      if (cached != null) return cached;
+    }
+    final generation = session.controller.generation;
+    final epoch = ++session.directoryEpoch;
+    session.pendingFileLocation = null;
+    final result = await directoryReader.read(
+      id: session.controller.id!,
+      generation: generation,
+      request: epoch,
+      path: path,
+      isCurrent: () =>
+          !_disposed &&
+          _shutdown == null &&
+          session.directoryEpoch == epoch &&
+          sessions.contains(session) &&
+          session.controller.generation == generation &&
+          session.controller.connected,
+    );
+    if (result == null) throw StateError('目录读取已取消');
+    return result.files;
+  }
+
   VoidCallback _beginSftpActivity(LiveTerminalSession source, String label) {
     final token = Object();
     source.sftpActivities[token] = (source.controller.generation, label);
@@ -1318,6 +1363,20 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
                 ) ||
             ratesChanged;
       }
+      // Cache copies of "本地文件" uploads (documents only reachable by
+      // URI) go once their task stopped for good; a retry still needs them.
+      localStore.uploadsFinished([
+        for (final task in tasks)
+          if (!task.busy)
+            (
+              id: task.id,
+              finished: const {
+                'Complete',
+                'CompleteWithSkips',
+                'Cancelled',
+              }.contains(task.state),
+            ),
+      ]);
       if (!listEquals(transferTasks, tasks)) {
         final previous = transferTasks;
         transferTasks = tasks;

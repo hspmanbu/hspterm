@@ -39,6 +39,7 @@ import '../prototype/app.dart';
 import '../prototype/model.dart' show DemoHost, WorkPage;
 import '../prototype/design.dart';
 import '../prototype/files.dart';
+import '../prototype/local_files.dart';
 import '../prototype/window_chrome.dart';
 import '../src/rust/api.dart' as rust;
 import 'model.dart';
@@ -946,6 +947,15 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
             file,
             opener: widget.fileOpener,
           ),
+          // "打开为": the preview download, then the system handlers of
+          // the chosen MIME group instead of the association.
+          onOpenFileAs: (context, source, file, mimes) => openRemoteFileAs(
+            context,
+            m,
+            source as LiveTerminalSession,
+            file,
+            mimes,
+          ),
           onSearchFiles: showRemoteFileSearch,
           onTransferTo: (context, source, files, move) =>
               showRemoteDestination(context, m, source, files, move),
@@ -960,6 +970,12 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
                 chooseEncoding: true,
               ),
           onEditorDrafts: (context) => showEditorDrafts(context, m),
+        ),
+        // Touch shell "本地文件" pane: the app's storage and the SAF
+        // directory grants, with the live transfer queue behind its button.
+        localFilesBuilder: (_) => LocalFilesSidebar(
+          model: m,
+          queueBuilder: (_) => LiveTransferQueue(model: m),
         ),
         terminalBuilder: (context, session) => LiveTerminalSurface(
           key: ValueKey('live-${session.id}'),

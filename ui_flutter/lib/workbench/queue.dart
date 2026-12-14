@@ -11,6 +11,8 @@ import 'package:collection/collection.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../platform/android_file.dart';
+import '../platform/touch_shell.dart';
 import '../prototype/design.dart';
 
 import '../run_log.dart';
@@ -276,6 +278,9 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
 
   /// Selects the actual file through the runner's Unicode shell API. A failed
   /// selection is reported rather than silently opening an unrelated folder.
+  /// Android: a folder on shared storage opens in the system file manager;
+  /// an app-private one is invisible to every file manager, so the "本地
+  /// 文件" pane shows it instead of a dead error.
   Future<void> _revealFile(File file) async {
     final dir = file.parent.path;
     if (widget.launchLocal != null) {
@@ -289,7 +294,31 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
       ).invokeMethod<void>('reveal', {'path': normalizeLocalPath(file.path)});
       return;
     }
-    await _launchLocal(localFileUri(dir, directory: true));
+    await _openLocalDirectory(dir);
+  }
+
+  /// Opens a local folder with the system; on the touch shell a folder the
+  /// system file manager cannot show (app-private) falls back to the
+  /// "本地文件" pane at that path.
+  Future<void> _openLocalDirectory(String path) async {
+    if (touchShell && androidSafSupported) {
+      bool opened;
+      try {
+        opened = await openLocalUri(
+          localFileUri(path, directory: true),
+          directory: true,
+        );
+      } on StateError catch (error) {
+        opened = false;
+        if (mounted) {
+          notice(context, '${error.message}；改为在“本地文件”中打开');
+        }
+      }
+      if (opened) return;
+      if (mounted && !m.isClosing) m.showLocalFiles(path);
+      return;
+    }
+    await _launchLocal(localFileUri(path, directory: true));
   }
 
   Future<void> _launchLocal(Uri uri) async {
@@ -317,7 +346,7 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
       throw StateError('下载文件或目录已不存在，或已被替换');
     }
     if (task.folder) {
-      await _launchLocal(localFileUri(task.local, directory: true));
+      await _openLocalDirectory(task.local);
     } else if (reveal) {
       await _revealFile(File(task.local));
     } else {

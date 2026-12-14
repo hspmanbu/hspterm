@@ -1,0 +1,545 @@
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
+
+import '../prototype/model.dart' show DemoFile;
+import '../workbench/file_kinds.dart';
+import '../workbench/file_size.dart';
+import '../workbench/local_file_actions.dart';
+import 'android_file.dart';
+
+/// Where the "本地文件" panel may browse on Android 11+ without the
+/// all-files permission: the app's own storage, plus the directories the
+/// user authorized through the Storage Access Framework
+/// (`ACTION_OPEN_DOCUMENT_TREE`, persisted grants).
+enum LocalRootKind { app, tree }
+
+class LocalRoot {
+  const LocalRoot({
+    required this.id,
+    required this.name,
+    required this.kind,
+    this.uri,
+    this.path,
+  });
+  final String id, name;
+  final LocalRootKind kind;
+
+  /// The tree grant (`content://…/tree/…`) for [LocalRootKind.tree].
+  final String? uri;
+
+  /// Filesystem path: always for the app root; for a tree only when the
+  /// provider exposes its volume by path (internal/shared storage).
+  final String? path;
+}
+
+/// One entry of a local directory. [path] is the filesystem path when the
+/// entry maps to one; [uri] the tree-scoped document URI of a SAF entry.
+class LocalEntry {
+  const LocalEntry({
+    required this.name,
+    required this.directory,
+    this.path,
+    this.uri,
+    this.size,
+    this.modifiedMillis,
+    this.mime,
+  });
+  final String name;
+  final bool directory;
+  final String? path, uri, mime;
+  final int? size, modifiedMillis;
+
+  /// Row model of the shared file list (the SFTP panel's `DemoFile`), so
+  /// the local panel reuses its columns, icons and sort semantics.
+  DemoFile toDemoFile() {
+    final modified = modifiedMillis == null
+        ? '—'
+        : DateTime.fromMillisecondsSinceEpoch(modifiedMillis!)
+              .toLocal()
+              .toString()
+              .substring(0, 16);
+    return DemoFile(
+      path ?? uri ?? name,
+      name,
+      folder: directory,
+      size: directory ? '—' : remoteFileSize(size),
+      kind: sftpFileKind(name, folder: directory, symlink: false),
+      modified: modified,
+      byteSize: size,
+      modifiedEpoch: modifiedMillis == null ? null : modifiedMillis! ~/ 1000,
+    );
+  }
+}
+
+/// The directory the panel shows: a root plus the relative path inside it.
+class LocalDirectory {
+  const LocalDirectory(this.root, this.relative, {this.parentUri});
+  final LocalRoot root;
+  final String relative;
+
+  /// Document URI of this directory inside the tree (null at the tree root).
+  final String? parentUri;
+
+  /// Breadcrumb path: `/<root name>/<relative>`.
+  String get displayPath =>
+      relative.isEmpty ? '/${root.name}' : '/${root.name}/$relative';
+
+  /// Filesystem path, when the whole chain maps to one.
+  String? get path {
+    final base = root.path;
+    return base == null ? null : '$base${relative.isEmpty ? '' : '/$relative'}';
+  }
+}
+
+/// What the panel needs from the device. The platform implementation reads
+/// the app directory with `dart:io` and authorized trees through the
+/// `hspterm/android_file` channel; the prototype uses an in-memory one.
+abstract class LocalStorageBackend {
+  /// The app-private root; valid after [prepare].
+  LocalRoot get appRoot;
+  Future<void> prepare();
+  Future<List<LocalRoot>> roots();
+  Future<LocalRoot?> pickRoot();
+  Future<void> releaseRoot(LocalRoot root);
+
+  /// Lists [directory]; its [LocalDirectory.parentUri] names the directory
+  /// document inside a tree (null at the tree root).
+  Future<List<LocalEntry>> list(LocalDirectory directory);
+  Future<LocalEntry?> createDirectory(LocalDirectory parent, String name);
+  Future<LocalEntry?> rename(
+    LocalDirectory parent,
+    LocalEntry entry,
+    String name,
+  );
+  Future<void> delete(LocalEntry entry);
+
+  /// Filesystem path the Rust core reads for an upload: the entry's own
+  /// when readable, else null (the caller copies it to the cache first).
+  String? directPath(LocalEntry entry);
+
+  /// Copies a URI-only document into a private cache file (uploads read
+  /// filesystem paths) and returns that path.
+  Future<String> copyToCache(LocalEntry entry);
+
+  /// Opens a file with the system; a directory in the system file manager.
+  /// False when the folder could not be shown anywhere.
+  Future<bool> open(LocalEntry entry, {List<String>? mimes});
+
+  /// Streams a local file into a new document through the system picker
+  /// ("保存到…"). False when cancelled.
+  Future<bool> saveAs(LocalEntry entry);
+}
+
+/// In-memory prototype storage: no filesystem, no channel.
+class MemoryLocalStorage implements LocalStorageBackend {
+  MemoryLocalStorage() {
+    for (final root in [
+      LocalRoot(id: 'app', name: '应用内部存储', kind: LocalRootKind.app),
+      LocalRoot(id: 'demo', name: '内部存储/Download', kind: LocalRootKind.tree),
+    ]) {
+      _roots.add(root);
+      _entries['${root.id}/'] = [
+        LocalEntry(name: 'Documents', directory: true),
+        LocalEntry(
+          name: 'backup-2026-12-11.tar',
+          directory: false,
+          size: 734003200,
+          modifiedMillis: 1765400000000,
+        ),
+        LocalEntry(
+          name: 'notes.txt',
+          directory: false,
+          size: 1821,
+          modifiedMillis: 1765300000000,
+          mime: 'text/plain',
+        ),
+        LocalEntry(
+          name: 'photo.jpg',
+          directory: false,
+          size: 204800,
+          modifiedMillis: 1765200000000,
+          mime: 'image/jpeg',
+        ),
+      ];
+    }
+  }
+  final _roots = <LocalRoot>[];
+  final _entries = <String, List<LocalEntry>>{};
+  @override
+  LocalRoot get appRoot => _roots.first;
+  @override
+  Future<void> prepare() async {}
+  @override
+  Future<List<LocalRoot>> roots() async => List.unmodifiable(_roots);
+  @override
+  Future<LocalRoot?> pickRoot() async => null;
+  @override
+  Future<void> releaseRoot(LocalRoot root) async =>
+      _roots.removeWhere((r) => r.id == root.id);
+  @override
+  Future<List<LocalEntry>> list(LocalDirectory directory) async =>
+      List.unmodifiable(
+        _entries['${directory.root.id}/${directory.relative}'] ?? const [],
+      );
+  @override
+  Future<LocalEntry?> createDirectory(
+    LocalDirectory parent,
+    String name,
+  ) async {
+    final entry = LocalEntry(name: name, directory: true);
+    (_entries['${parent.root.id}/${parent.relative}'] ??= []).add(entry);
+    _entries['${parent.root.id}/${parent.relative}/$name'] = [];
+    return entry;
+  }
+
+  @override
+  Future<LocalEntry?> rename(
+    LocalDirectory parent,
+    LocalEntry entry,
+    String name,
+  ) async {
+    final list = _entries['${parent.root.id}/${parent.relative}'];
+    if (list == null) return null;
+    final index = list.indexWhere((e) => e.name == entry.name);
+    if (index < 0) return null;
+    final renamed = LocalEntry(
+      name: name,
+      directory: entry.directory,
+      size: entry.size,
+      mime: entry.mime,
+    );
+    list[index] = renamed;
+    final moved = _entries.remove(
+      '${parent.root.id}/${parent.relative}/${entry.name}',
+    );
+    if (moved != null) {
+      _entries['${parent.root.id}/${parent.relative}/$name'] = moved;
+    }
+    return renamed;
+  }
+
+  @override
+  Future<void> delete(LocalEntry entry) async {
+    for (final list in _entries.values) {
+      list.removeWhere((e) => e.name == entry.name);
+    }
+    _entries.removeWhere((key, _) => key.endsWith('/${entry.name}'));
+  }
+
+  /// A pseudo path: the prototype never uploads, it only queues a task.
+  @override
+  String? directPath(LocalEntry entry) => entry.path ?? '/模拟/${entry.name}';
+  @override
+  Future<String> copyToCache(LocalEntry entry) async =>
+      throw UnsupportedError('原型没有本机文件');
+  @override
+  Future<bool> open(LocalEntry entry, {List<String>? mimes}) async => true;
+  @override
+  Future<bool> saveAs(LocalEntry entry) async => false;
+}
+
+/// The device: the app's own directory through `dart:io`, authorized
+/// trees through the Storage Access Framework.
+class PlatformLocalStorage implements LocalStorageBackend {
+  PlatformLocalStorage();
+  LocalRoot? _appRoot;
+  @override
+  LocalRoot get appRoot => _appRoot ?? (throw StateError('本地存储尚未初始化'));
+
+  /// `<app support>/HSPTerm`: where "下载到本地文件" lands and what the
+  /// app root shows. Created by [prepare].
+  static const appDirectoryName = 'HSPTerm';
+
+  /// Name of the cache subdirectory uploads of URI-only documents copy
+  /// through (`<cache>/local-upload`); cleared at every start.
+  static const uploadCacheName = 'local-upload';
+
+  /// path_provider's application support directory; without the plugin
+  /// (host tests) the system temp directory stands in.
+  static Future<Directory> _supportDirectory() async {
+    try {
+      return await getApplicationSupportDirectory();
+    } on MissingPluginException {
+      return Directory.systemTemp;
+    }
+  }
+
+  /// The upload cache of the running device (the Kotlin side copies into
+  /// `<cacheDir>/local-upload` as well).
+  static Future<Directory?> uploadCacheDirectory() async {
+    try {
+      return Directory(
+        '${(await getTemporaryDirectory()).path}/$uploadCacheName',
+      );
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> prepare() async {
+    final support = await _supportDirectory();
+    final directory = Directory('${support.path}/$appDirectoryName')
+      ..createSync(recursive: true);
+    _appRoot = LocalRoot(
+      id: 'app',
+      name: '应用内部存储',
+      kind: LocalRootKind.app,
+      path: directory.path,
+    );
+    // Cache copies of last run's uploads: their tasks are gone or ended.
+    final cache = await uploadCacheDirectory();
+    if (cache != null && cache.existsSync()) {
+      for (final stale in cache.listSync()) {
+        try {
+          stale.deleteSync(recursive: true);
+        } on FileSystemException {
+          // The system may already have reclaimed it.
+        }
+      }
+    }
+  }
+
+  @override
+  Future<List<LocalRoot>> roots() async {
+    if (_appRoot == null) await prepare();
+    if (!androidSafSupported) return [appRoot];
+    final result = <LocalRoot>[appRoot];
+    for (final tree in await listAndroidTreeRoots()) {
+      result.add(
+        LocalRoot(
+          id: tree.uri,
+          name: tree.name,
+          kind: LocalRootKind.tree,
+          uri: tree.uri,
+          path: tree.path,
+        ),
+      );
+    }
+    return result;
+  }
+
+  @override
+  Future<LocalRoot?> pickRoot() async {
+    if (!androidSafSupported) return null;
+    final tree = await pickAndroidTree();
+    if (tree == null) return null;
+    return LocalRoot(
+      id: tree.uri,
+      name: tree.name,
+      kind: LocalRootKind.tree,
+      uri: tree.uri,
+      path: tree.path,
+    );
+  }
+
+  @override
+  Future<void> releaseRoot(LocalRoot root) async {
+    final uri = root.uri;
+    if (uri != null && androidSafSupported) await releaseAndroidTree(uri);
+  }
+
+  @override
+  Future<List<LocalEntry>> list(LocalDirectory directory) async {
+    final tree = directory.root.uri;
+    if (tree != null && androidSafSupported) {
+      final entries = await listAndroidTree(tree, parent: directory.parentUri);
+      return [
+        for (final e in entries)
+          LocalEntry(
+            name: e.name,
+            directory: e.directory,
+            uri: e.uri,
+            path: e.path,
+            size: e.size,
+            modifiedMillis: e.modifiedMillis,
+            mime: e.mime,
+          ),
+      ];
+    }
+    final path = directory.path;
+    if (path == null) throw StateError('此目录只能通过已授权的目录浏览');
+    if (!Directory(path).existsSync()) throw StateError('目录已不存在');
+    final result = <LocalEntry>[];
+    for (final entity in Directory(path).listSync(followLinks: false)) {
+      final name = entity.uri.pathSegments.where((s) => s.isNotEmpty).last;
+      try {
+        if (entity is Directory) {
+          result.add(
+            LocalEntry(name: name, directory: true, path: entity.path),
+          );
+        } else if (entity is File) {
+          final stat = entity.statSync();
+          result.add(
+            LocalEntry(
+              name: name,
+              directory: false,
+              path: entity.path,
+              size: stat.size,
+              modifiedMillis: stat.modified.millisecondsSinceEpoch,
+            ),
+          );
+        }
+      } on FileSystemException {
+        // Vanished between listing and stat: not shown this round.
+      }
+    }
+    return result;
+  }
+
+  @override
+  Future<LocalEntry?> createDirectory(
+    LocalDirectory parent,
+    String name,
+  ) async {
+    final tree = parent.root.uri;
+    if (tree != null && androidSafSupported) {
+      final uri = await createAndroidTreeDirectory(
+        tree,
+        parent: parent.parentUri,
+        name: name,
+      );
+      return uri == null
+          ? null
+          : LocalEntry(name: name, directory: true, uri: uri);
+    }
+    final path = parent.path;
+    if (path == null) return null;
+    final directory = Directory('$path/$name')..createSync();
+    return LocalEntry(name: name, directory: true, path: directory.path);
+  }
+
+  @override
+  Future<LocalEntry?> rename(
+    LocalDirectory parent,
+    LocalEntry entry,
+    String name,
+  ) async {
+    final tree = parent.root.uri, uri = entry.uri;
+    if (tree != null && uri != null && androidSafSupported) {
+      final renamed = await renameAndroidTreeDocument(
+        tree,
+        uri: uri,
+        name: name,
+      );
+      return renamed == null
+          ? null
+          : LocalEntry(name: name, directory: entry.directory, uri: renamed);
+    }
+    final path = entry.path;
+    if (path == null) return null;
+    final target = '${File(path).parent.path}/$name';
+    entry.directory
+        ? Directory(path).renameSync(target)
+        : File(path).renameSync(target);
+    return LocalEntry(name: name, directory: entry.directory, path: target);
+  }
+
+  @override
+  Future<void> delete(LocalEntry entry) async {
+    final uri = entry.uri;
+    if (uri != null && androidSafSupported) {
+      await deleteAndroidTreeDocument(treeOf(uri), uri);
+      return;
+    }
+    final path = entry.path;
+    if (path == null) throw StateError('此项目无法删除');
+    if (entry.directory) {
+      Directory(path).deleteSync(recursive: true);
+    } else {
+      File(path).deleteSync();
+    }
+  }
+
+  /// The tree grant a tree-scoped document URI belongs to
+  /// (`content://…/tree/<id>/document/<id>` → `content://…/tree/<id>`).
+  static String treeOf(String documentUri) {
+    // Cut by text: re-encoding through Uri would spell `primary%3ADownload`
+    // as `primary:Download`; the provider accepts both, the grant list
+    // only ever shows the former.
+    final tree = documentUri.indexOf('/tree/');
+    final cut = documentUri.indexOf('/document/');
+    return tree >= 0 && cut > tree
+        ? documentUri.substring(0, cut)
+        : documentUri;
+  }
+
+  @override
+  String? directPath(LocalEntry entry) {
+    final path = entry.path;
+    if (path == null) return null;
+    try {
+      if (entry.directory) {
+        Directory(path).listSync();
+      } else {
+        File(path).openSync().closeSync();
+      }
+      return path;
+    } on FileSystemException {
+      // Scoped storage: a grant on the tree does not always open the file
+      // by path; the cache copy then reads the document URI instead.
+      return null;
+    }
+  }
+
+  @override
+  Future<String> copyToCache(LocalEntry entry) async {
+    final uri = entry.uri;
+    if (uri == null) throw StateError('无法读取此文件');
+    return (await copyAndroidDocumentToCache(uri)).path;
+  }
+
+  @override
+  Future<bool> open(LocalEntry entry, {List<String>? mimes}) async {
+    if (!androidSafSupported) return openWithSystemLauncher(entry);
+    try {
+      if (entry.directory) {
+        final uri = entry.uri;
+        if (uri != null) {
+          await viewAndroidDocument(
+            uri,
+            name: entry.name,
+            mime: 'vnd.android.document/directory',
+          );
+          return true;
+        }
+        final path = entry.path;
+        return path != null && await viewAndroidDirectory(path);
+      }
+      final uri = entry.uri;
+      if (uri != null) {
+        await viewAndroidDocument(uri, name: entry.name, mimes: mimes);
+      } else {
+        await viewAndroidFile(entry.path!, mimes: mimes);
+      }
+      return true;
+    } on PlatformException catch (error) {
+      throw StateError(androidFileError(error));
+    }
+  }
+
+  @override
+  Future<bool> saveAs(LocalEntry entry) async {
+    if (!androidSafSupported) return false;
+    final path = entry.path ?? await copyToCache(entry);
+    try {
+      final uri = await createAndroidDocument(
+        suggestedName: entry.name,
+        mimeType: entry.mime ?? 'application/octet-stream',
+      );
+      if (uri == null) return false;
+      await copyAndroidDocument(uri, path);
+      return true;
+    } on PlatformException catch (error) {
+      throw StateError(androidFileError(error));
+    }
+  }
+
+  static Future<bool> openWithSystemLauncher(LocalEntry entry) async {
+    final path = entry.path;
+    if (path == null) return false;
+    return openLocalUri(localFileUri(path, directory: entry.directory));
+  }
+}

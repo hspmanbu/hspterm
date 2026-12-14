@@ -4,6 +4,8 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:url_launcher/url_launcher.dart';
 
+import '../platform/android_file.dart';
+
 /// Filesystem paths stay paths until the platform boundary. In particular,
 /// Windows shell APIs must never receive file:/// URLs as lpFile.
 String normalizeLocalPath(String path, {bool? windows}) {
@@ -20,7 +22,10 @@ Uri localFileUri(String path, {bool directory = false, bool? windows}) {
       : Uri.file(normalized, windows: win);
 }
 
-Future<bool> openLocalUri(Uri uri) async {
+/// Opens a local file or folder with the system. Android has no `file://`
+/// launches at all (rejected since API 24): [openAndroidLocalPath] routes a
+/// file through the FileProvider and a folder to the system file manager.
+Future<bool> openLocalUri(Uri uri, {bool? directory}) async {
   if (Platform.isWindows && uri.scheme == 'file') {
     // url_launcher_windows versions differ in file-URL handling. Use the
     // runner's Unicode filesystem path API for files and directories alike.
@@ -30,5 +35,37 @@ Future<bool> openLocalUri(Uri uri) async {
     );
     return true;
   }
+  if (androidSafSupported && uri.scheme == 'file') {
+    return openAndroidLocalPath(
+      uri.toFilePath(),
+      directory: directory ?? _looksLikeDirectory(uri),
+    );
+  }
   return launchUrl(uri, mode: LaunchMode.externalApplication);
+}
+
+/// A `Uri.directory` keeps its trailing slash; a plain file URI has none.
+bool _looksLikeDirectory(Uri uri) => uri.path.endsWith('/');
+
+/// Android: a file is shared through the FileProvider `content://` URI and
+/// opened with `ACTION_VIEW` ([mimes] for "打开为"; guessed from the name
+/// otherwise). A folder opens in the system file manager when it is on
+/// shared storage; an app-private folder is invisible to every file manager,
+/// so false comes back and the caller shows it in "本地文件" instead.
+Future<bool> openAndroidLocalPath(
+  String path, {
+  bool? directory,
+  List<String>? mimes,
+}) async {
+  // A Uri.directory keeps its trailing slash; the native side compares
+  // and maps plain paths.
+  path = normalizeLocalPath(path);
+  final isDirectory = directory ?? FileSystemEntity.isDirectorySync(path);
+  try {
+    if (isDirectory) return await viewAndroidDirectory(path);
+    await viewAndroidFile(path, mimes: mimes);
+    return true;
+  } on PlatformException catch (error) {
+    throw StateError(androidFileError(error));
+  }
 }

@@ -1,6 +1,8 @@
 import 'package:flutter/foundation.dart';
 
+import '../platform/local_storage.dart';
 import '../run_log.dart';
+import '../workbench/local_files_model.dart';
 
 enum WorkPage { workspace, hosts, settings }
 
@@ -470,7 +472,40 @@ class WorkbenchModel extends ChangeNotifier {
       sidebar = true,
       filesMaximized = false,
       queueMaximized = false,
-      allTasks = false;
+      allTasks = false,
+          // Touch shell: the open sidebar shows "本地文件" instead of the SFTP
+          // panel (the bottom tab's choice; the terminal tab keeps it).
+          localFiles =
+          false;
+
+  /// A filesystem path the "本地文件" panel reveals when it next shows (a
+  /// download's folder the system file manager cannot open). Consumed by
+  /// the panel.
+  String? localFilesRequest;
+
+  /// Browsing state of the "本地文件" panel. The prototype keeps an
+  /// in-memory store; the live model replaces it with the device storage.
+  LocalFilesController localStore = LocalFilesController(
+    backend: MemoryLocalStorage(),
+  );
+
+  /// Opens the "本地文件" pane (sidebar in front, queue closed), optionally
+  /// asking it to reveal a filesystem path.
+  void showLocalFiles([String? path]) {
+    sidebar = true;
+    localFiles = true;
+    queueMaximized = false;
+    filesMaximized = false;
+    if (path != null) localFilesRequest = path;
+    changed();
+  }
+
+  @override
+  void dispose() {
+    localStore.dispose();
+    super.dispose();
+  }
+
   bool get themeAvailable => true;
   void chooseTheme(bool value) {
     light = value;
