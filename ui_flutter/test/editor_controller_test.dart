@@ -159,6 +159,39 @@ TerminalController source() => TerminalController(FakeBackend())
   ..phase = 'Connected';
 void main() {
   testWidgets(
+    'the inline editor declares plain multiline text, never a password',
+    (tester) async {
+      // Android turns enableSuggestions:false into the visible-password input
+      // type, which the system 安全键盘 answers with a keyboard that cannot
+      // type Chinese; see terminalInputConfiguration.
+      final editor = RemoteEditorController(
+        'plain-widget',
+        backend: EditorFake(),
+        source: source(),
+      );
+      await tester.pumpWidget(
+        MaterialApp(home: RemoteEditorDialog(controller: editor)),
+      );
+      await tester.pumpAndSettle();
+      final editable = tester.state<EditableTextState>(
+        find.descendant(
+          of: find.byKey(const ValueKey('editor-content')),
+          matching: find.byType(EditableText),
+        ),
+      );
+      final config = editable.textInputConfiguration.toJson();
+      expect(config['inputType']['name'], 'TextInputType.multiline');
+      expect(config['inputAction'], 'TextInputAction.newline');
+      expect(config['obscureText'], isFalse);
+      expect(config['autocorrect'], isFalse);
+      expect(config['enableSuggestions'], isTrue);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      await editor.close(keepDraft: true);
+      editor.dispose();
+    },
+  );
+  testWidgets(
     'raw mode shows an explicit external file view and cannot persist inline edits',
     (tester) async {
       final fake = EditorFake()

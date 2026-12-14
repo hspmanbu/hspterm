@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hspterm/workbench/google_drive_account.dart';
+import 'package:hspterm/workbench/google_drive_account_panel.dart';
 
 const clientId = 'synthetic-desktop.apps.googleusercontent.com';
 String metadata({bool authorized = false, String scope = 'synthetic-vault'}) =>
@@ -92,6 +94,48 @@ Future<void> authorize(
 );
 
 void main() {
+  testWidgets(
+    'the client secret stays a password field; the client id is text',
+    (t) async {
+      final g = Gateway();
+      final c = GoogleDriveAccountController(
+        gateway: g,
+        browser: (_) async => true,
+      );
+      Map<String, dynamic> declared(String label) => t
+          .state<EditableTextState>(
+            find.descendant(
+              of: find.byWidgetPredicate(
+                (w) => w is TextField && w.decoration?.labelText == label,
+              ),
+              matching: find.byType(EditableText),
+            ),
+          )
+          .textInputConfiguration
+          .toJson();
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: GoogleDriveAccountPanel(controller: c)),
+        ),
+      );
+      await t.pumpAndSettle();
+      // A real secret keeps the password declaration: the secure keyboard is
+      // the correct behaviour there.
+      final secret = declared('Client secret（注册客户端需要时填写）');
+      expect(secret['obscureText'], isTrue);
+      expect(secret['enableSuggestions'], isFalse);
+      expect(secret['autocorrect'], isFalse);
+      // The client id is not a secret and must not be declared as one.
+      final id = declared('桌面 OAuth Client ID');
+      expect(id['obscureText'], isFalse);
+      expect(id['enableSuggestions'], isTrue);
+      expect(id['autocorrect'], isFalse);
+      expect(t.takeException(), isNull);
+      await t.pumpWidget(const SizedBox());
+      await c.shutdown();
+      c.dispose();
+    },
+  );
   testWidgets('panel metadata load and idle do not reserve or open a browser', (
     t,
   ) async {

@@ -2,6 +2,7 @@
 //! and source-Vault-bound all-or-nothing restore plans. No network operations.
 pub mod cloud_sync;
 mod crypto;
+mod plaintext;
 mod restore;
 #[cfg(test)]
 mod tests;
@@ -9,6 +10,7 @@ use crate::{
     RecordChange, Repository, StorageError, Vault,
     repository::{Catalog, HostRecord, valid_id},
 };
+pub use plaintext::{PlaintextSummary, summary as plaintext_summary};
 use rand::{RngCore, rngs::OsRng};
 pub(crate) use restore::record_class;
 pub use restore::{DiffItem, PreparedRestore, Preview, prepare_restore, preview};

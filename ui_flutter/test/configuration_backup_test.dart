@@ -41,10 +41,11 @@ ConfigurationRestore restoreFixture({String mode = 'merge'}) =>
     );
 
 class _Gateway implements ConfigurationBackupGateway {
-  int applies = 0, exports = 0;
+  int applies = 0, exports = 0, plaintextExports = 0, plaintextPrepares = 0;
   final cancelled = <String>[];
   List<String>? chosen;
-  Object? loadError;
+  String? plaintextMode;
+  Object? loadError, plaintextError;
   Completer<ConfigurationRestore>? preparing;
   @override
   Future<ConfigurationPreview> summary() async {
@@ -85,11 +86,54 @@ class _Gateway implements ConfigurationBackupGateway {
   Future<void> cancel(String ticket) async {
     cancelled.add(ticket);
   }
+
+  @override
+  Future<void> exportPlaintext(ConfigurationPreview source, String path) async {
+    if (plaintextError != null) throw plaintextError!;
+    plaintextExports++;
+  }
+
+  @override
+  Future<PlaintextBackupSummary> plaintextSummary(String path) async {
+    if (plaintextError != null) throw plaintextError!;
+    return PlaintextBackupSummary({
+      'hosts': 3,
+      'groups': 2,
+      'private_keys': 2,
+      'passwords': 1,
+      'trust': 4,
+      'bookmarks': true,
+      'history': false,
+      'fonts': 0,
+      'sync_settings': false,
+    });
+  }
+
+  @override
+  Future<ConfigurationRestore> preparePlaintext(
+    String path,
+    String mode,
+  ) async {
+    plaintextPrepares++;
+    plaintextMode = mode;
+    return restoreFixture(mode: mode);
+  }
 }
 
 class _Files implements ConfigurationBackupFiles {
   @override
   Future<String?> open() async => 'synthetic-selected-backup.hspbackup';
+  @override
+  Future<String?> openPlaintext() async => 'synthetic-selected-backup.hspplain';
+  @override
+  Future<bool> producePlaintext(
+    Future<void> Function(String path) write,
+  ) async {
+    produced.add(path);
+    await write(path);
+    return true;
+  }
+
   @override
   Future<String?> save() async => 'synthetic-output-backup.hspbackup';
   @override
@@ -98,6 +142,8 @@ class _Files implements ConfigurationBackupFiles {
   }
 
   final finished = <String>[];
+  final produced = <String>[];
+  String path = 'synthetic-output-backup.hspplain';
 }
 
 void main() {
@@ -260,6 +306,151 @@ void main() {
       expect(c.preview, isNull);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
+      await c.shutdown();
+      c.dispose();
+    },
+  );
+  testWidgets(
+    'unprotected export needs the explicit risk acknowledgement and reports the produced path',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 1200);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final gateway = _Gateway();
+      final files = _Files();
+      final c = ConfigurationBackupController(
+        gateway: gateway,
+        onRestored: () async {},
+      );
+      await c.load();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ConfigurationBackupPanel(controller: c, files: files),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('backup-export-plaintext')),
+      );
+      await tester.tap(find.byKey(const ValueKey('backup-export-plaintext')));
+      await tester.pumpAndSettle();
+      expect(find.text('导出无密码备份？'), findsOneWidget);
+      expect(find.textContaining('任何拿到该文件的人'), findsOneWidget);
+      final confirm = find.byKey(
+        const ValueKey('backup-plaintext-export-confirm'),
+      );
+      expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+      await tester.tap(find.byKey(const ValueKey('backup-plaintext-ack')));
+      await tester.pumpAndSettle();
+      expect(tester.widget<FilledButton>(confirm).onPressed, isNotNull);
+      await tester.tap(confirm);
+      await tester.pumpAndSettle();
+      expect(gateway.plaintextExports, 1);
+      expect(files.produced, ['synthetic-output-backup.hspplain']);
+      expect(gateway.exports, 0, reason: 'the encrypted export is untouched');
+      expect(c.status, contains('请存放在安全位置'));
+      expect(c.status, contains('恢复后建议删除'));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      await c.shutdown();
+      c.dispose();
+    },
+  );
+  testWidgets(
+    'unprotected restore: validate, counts, replace preview, master password, delete reminder',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 1200);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final gateway = _Gateway();
+      final files = _Files();
+      final c = ConfigurationBackupController(
+        gateway: gateway,
+        onRestored: () async {},
+      );
+      await c.load();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ConfigurationBackupPanel(controller: c, files: files),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('backup-open-plaintext')),
+      );
+      await tester.tap(find.byKey(const ValueKey('backup-open-plaintext')));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('从无密码备份恢复'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('3 个主机（2 个分组）'), findsOneWidget);
+      expect(find.textContaining('2 个私钥、1 个密码凭据'), findsOneWidget);
+      expect(find.textContaining('不包含同步设置'), findsOneWidget);
+      expect(gateway.plaintextPrepares, 0, reason: 'counts before any preview');
+      await tester.tap(find.byKey(const ValueKey('backup-plaintext-continue')));
+      await tester.pumpAndSettle();
+      expect(gateway.plaintextPrepares, 1);
+      expect(gateway.plaintextMode, 'replace');
+      expect(find.byKey(const ValueKey('backup-differences')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('backup-plaintext-source')),
+        findsOneWidget,
+      );
+      expect(c.selectedIncoming.length, 3, reason: 'replace defaults');
+      await tester.ensureVisible(find.byKey(const ValueKey('backup-apply')));
+      await tester.tap(find.byKey(const ValueKey('backup-apply')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('backup-confirm-restore')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('backup-current-password')),
+        'synthetic-master',
+      );
+      await tester.tap(find.byKey(const ValueKey('backup-password-submit')));
+      await tester.pumpAndSettle();
+      expect(gateway.applies, 1);
+      expect(c.committed, true);
+      expect(c.status, contains('请现在删除该明文备份文件'));
+      expect(c.plaintextPreview, false);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      await c.shutdown();
+      c.dispose();
+    },
+  );
+  test(
+    'unreadable unprotected file shows the controller error and no preview',
+    () async {
+      final gateway = _Gateway()
+        ..plaintextError = StateError('synthetic corrupt file');
+      final c = ConfigurationBackupController(
+        gateway: gateway,
+        onRestored: () async {},
+      );
+      final owner = c.attach();
+      await c.inspectPlaintext('synthetic-backup.hspplain');
+      expect(c.plaintext, isNull);
+      expect(c.error, contains('synthetic corrupt file'));
+      await c.preparePlaintext(owner, 'synthetic-backup.hspplain', 'replace');
+      expect(c.plaintextPreview, true);
+      expect(c.preview, isNotNull);
+      await c.closePreview();
+      expect(c.plaintextPreview, false);
+      expect(c.status, contains('无密码备份文件仍保留'));
       await c.shutdown();
       c.dispose();
     },

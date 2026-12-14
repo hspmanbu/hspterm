@@ -26,6 +26,15 @@ class _Files implements ConfigurationBackupFiles {
   Future<String?> save() async => path;
   @override
   Future<void> finish(String location) async {}
+  @override
+  Future<String?> openPlaintext() async => '$path.plain';
+  @override
+  Future<bool> producePlaintext(
+    Future<void> Function(String path) write,
+  ) async {
+    await write('$path.plain');
+    return true;
+  }
 }
 
 void main() {

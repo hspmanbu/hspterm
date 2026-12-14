@@ -1496,8 +1496,10 @@ class HostManagerState extends State<HostManager> {
             controller: proxyUser,
             focusNode: _proxyUserFocus,
             enabled: proxyEnabled,
+            // autocorrect:false only: enableSuggestions:false would declare the
+            // visible-password input type on Android (secure keyboard, no
+            // Chinese input) — see terminalInputConfiguration.
             autocorrect: false,
-            enableSuggestions: false,
             decoration: InputDecoration(
               labelText: '代理用户名',
               hintText: _proxyCredentialSet ? '已设置；修改时重新填写两项' : null,

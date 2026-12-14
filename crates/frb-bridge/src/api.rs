@@ -333,6 +333,69 @@ async fn unlock_vault_inner(
     .await??;
     Ok(())
 }
+/// Close the open Vault (if any) and delete its file plus SQLite sidecars, so
+/// the app returns to the "create vault" screen with a new master password.
+/// Everything in the configuration is gone; only an explicit, confirmed user
+/// action may reach this. Sessions must already have been closed by Dart.
+pub async fn reset_configuration_vault(path: String) -> Result<()> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        let agents = crate::agents::gate().write_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _agents = agents;
+            crate::editors::switch_vault(|| {
+                crate::transfers::switch_vault(|| {
+                    let path = std::path::Path::new(&path);
+                    // Only a regular file is removed: a symlink or directory
+                    // sitting at the vault path is never followed or recursed.
+                    match std::fs::symlink_metadata(path) {
+                        Ok(meta) => {
+                            ensure!(meta.file_type().is_file(), "配置库路径不是普通文件；未删除")
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    let mut guard = vault().lock();
+                    // Dropping the Vault closes its SQLite connection before
+                    // the file is removed (the Windows VFS keeps it locked).
+                    *guard = None;
+                    drop(guard);
+                    for entry in sessions().lock().values() {
+                        entry.agents.invalidate()?;
+                        entry.verification.vault_replaced();
+                        entry.pending_keys.lock().clear();
+                        entry.tmux.invalidate();
+                    }
+                    retire_suggestions();
+                    crate::backups::vault_replaced();
+                    crate::configuration_sync::vault_replaced();
+                    crate::drive_authorization::vault_replaced();
+                    match std::fs::remove_file(path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    // A stale rollback journal from an interrupted write must
+                    // not be replayed into the next Vault created at this path.
+                    let mut sidecar = path.as_os_str().to_owned();
+                    for suffix in ["-journal", "-wal", "-shm"] {
+                        sidecar.push(suffix);
+                        if std::fs::symlink_metadata(&sidecar)
+                            .is_ok_and(|meta| meta.file_type().is_file())
+                        {
+                            std::fs::remove_file(&sidecar)?;
+                        }
+                        sidecar = path.as_os_str().to_owned();
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+            })
+        })
+        .await?
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
 pub async fn list_profiles() -> Result<Vec<Profile>> {
     /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
     let outcome: Result<_> = crate::public_errors::guard(async move {
@@ -7195,6 +7258,42 @@ pub async fn cancel_configuration_restore(ticket: String) -> Result<()> {
         Ok(())
     })
     .await;
+    crate::public_errors::finish(outcome)
+}
+/// Unprotected (plaintext) export for the forgotten-master-password case.
+/// Requires the unlocked state and an unchanged configuration; the file
+/// carries every credential in clear, which the Dart side must have warned
+/// about before picking a destination.
+pub async fn export_plaintext_backup(
+    vault_scope: String,
+    revision: String,
+    path: String,
+) -> Result<()> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        crate::backups::export_plaintext(vault_scope, revision, path).await
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
+/// Validates a plaintext backup file and reports counts of what it would
+/// restore. Never returns host names, credentials or history bodies.
+pub async fn plaintext_backup_summary(path: String) -> Result<String> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> =
+        crate::public_errors::guard(async move { crate::backups::plaintext_summary(path).await })
+            .await;
+    crate::public_errors::finish(outcome)
+}
+/// Same ticket and diff preview as `prepare_configuration_restore`, for a
+/// plaintext file. The later apply still verifies the current master password.
+pub async fn prepare_plaintext_restore(path: String, mode: String) -> Result<String> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> =
+        crate::public_errors::guard(
+            async move { crate::backups::begin_plaintext(path, mode).await },
+        )
+        .await;
     crate::public_errors::finish(outcome)
 }
 

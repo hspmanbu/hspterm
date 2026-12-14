@@ -147,7 +147,11 @@ class _PasteEditorState extends State<PasteEditor> {
                                   keyboardType: TextInputType.multiline,
                                   textInputAction: TextInputAction.newline,
                                   autocorrect: false,
-                                  enableSuggestions: false,
+                                  // No enableSuggestions:false here: Android
+                                  // turns it into the visible-password input
+                                  // type, which the system 安全键盘 replaces
+                                  // with a keyboard that cannot type Chinese
+                                  // (see terminalInputConfiguration).
                                   smartDashesType: SmartDashesType.disabled,
                                   smartQuotesType: SmartQuotesType.disabled,
                                   strutStyle: strut,

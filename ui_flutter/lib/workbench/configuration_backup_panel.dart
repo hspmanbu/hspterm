@@ -20,7 +20,19 @@ abstract interface class ConfigurationBackupFiles {
   /// Called after the export wrote the location [save] returned. Android
   /// only: streams that temporary into the document the user picked.
   Future<void> finish(String location) async {}
+
+  /// Picks an unprotected backup (`.hspplain`) to inspect.
+  Future<String?> openPlaintext();
+
+  /// Picks a destination for an unprotected backup and produces it through
+  /// [write] (a filesystem path). Returns false when the user cancelled;
+  /// a failed [write] propagates. Desktop: the save dialog path. Android:
+  /// a SAF document fed from an app-private temporary that is removed after.
+  Future<bool> producePlaintext(Future<void> Function(String path) write);
 }
+
+/// File name of an unprotected backup on every platform.
+const plaintextBackupName = 'HSPTerm-backup.hspplain';
 
 class NativeConfigurationBackupFiles implements ConfigurationBackupFiles {
   const NativeConfigurationBackupFiles();
@@ -30,6 +42,19 @@ class NativeConfigurationBackupFiles implements ConfigurationBackupFiles {
       const XTypeGroup(label: 'HSPTerm 加密备份', extensions: ['hspbackup']),
     ],
   ))?.path;
+  @override
+  Future<String?> openPlaintext() async => (await openFile(
+    acceptedTypeGroups: [
+      const XTypeGroup(label: 'HSPTerm 无密码备份', extensions: ['hspplain']),
+    ],
+  ))?.path;
+  @override
+  Future<bool> producePlaintext(Future<void> Function(String path) write) =>
+      produceDocument(
+        suggestedName: plaintextBackupName,
+        mimeType: 'application/octet-stream',
+        write: write,
+      );
   @override
   Future<String?> save() async {
     if (!androidSafSupported) {
@@ -73,6 +98,125 @@ class NativeConfigurationBackupFiles implements ConfigurationBackupFiles {
       }
     }
   }
+}
+
+/// Risk warning, destination, unprotected export. Shared by the backup
+/// panel and the reset dialog's "export first" way out. The controller owns
+/// serialization and shows failures in its own error line.
+Future<void> exportPlaintextBackup(
+  BuildContext context,
+  ConfigurationBackupController c,
+  ConfigurationBackupFiles files,
+) async {
+  if (c.busy) return;
+  if (c.summary == null) await c.load();
+  if (c.summary == null || !context.mounted) return;
+  final accepted = await showAppDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => const _PlaintextRiskDialog(),
+  );
+  if (accepted != true || !context.mounted) return;
+  try {
+    // The controller reports through `error`; the producer must see the
+    // failure so an Android document is not filled from a missing temporary.
+    await files.producePlaintext((path) async {
+      await c.exportPlaintext(path);
+      if (c.error != null) throw StateError(c.error!);
+    });
+  } catch (error) {
+    c.reportFailure('无密码备份未能导出：$error');
+  }
+}
+
+class _PlaintextRiskDialog extends StatefulWidget {
+  const _PlaintextRiskDialog();
+  @override
+  State<_PlaintextRiskDialog> createState() => _PlaintextRiskDialogState();
+}
+
+class _PlaintextRiskDialogState extends State<_PlaintextRiskDialog> {
+  bool _acknowledged = false;
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
+    title: const Text('导出无密码备份？'),
+    content: SizedBox(
+      width: 440,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            '警告：无密码备份不加密。任何拿到该文件的人都能读取其中的全部内容：主机地址与用户名、保存的密码、私钥及其口令、服务器信任、SFTP 书签、命令历史和设置——也就是能登录你的服务器。',
+            style: TextStyle(color: Desk.danger),
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            '它只用于忘记主密码、重置配置库之后的恢复。请存放在安全位置，恢复后建议删除该文件。加密备份无法在忘记主密码时解开。',
+          ),
+          CheckboxListTile(
+            key: const ValueKey('backup-plaintext-ack'),
+            contentPadding: EdgeInsets.zero,
+            controlAffinity: ListTileControlAffinity.leading,
+            value: _acknowledged,
+            onChanged: (v) => setState(() => _acknowledged = v == true),
+            title: const Text('我明白：拿到此文件的人都能登录我的服务器'),
+          ),
+        ],
+      ),
+    ),
+    actions: [
+      TextButton(
+        autofocus: true,
+        onPressed: () => Navigator.pop(context, false),
+        child: const Text('取消'),
+      ),
+      FilledButton(
+        key: const ValueKey('backup-plaintext-export-confirm'),
+        style: FilledButton.styleFrom(backgroundColor: Desk.danger),
+        onPressed: _acknowledged ? () => Navigator.pop(context, true) : null,
+        child: const Text('选择保存位置…'),
+      ),
+    ],
+  );
+}
+
+/// Counts of a validated unprotected file, before the full diff preview.
+class _PlaintextSummaryDialog extends StatelessWidget {
+  const _PlaintextSummaryDialog({required this.summary});
+  final PlaintextBackupSummary summary;
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
+    title: const Text('从无密码备份恢复'),
+    content: SizedBox(
+      width: 440,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('备份内容：${summary.describe()}。'),
+          const SizedBox(height: 8),
+          const Text(
+            '下一步预览与当前配置的差异，确认后由当前主密码重新加密写入。不包含草稿、任务、编辑正文、终端画面、滚动历史和布局。导入完成后请删除明文备份文件。',
+          ),
+        ],
+      ),
+    ),
+    actions: [
+      TextButton(
+        autofocus: true,
+        onPressed: () => Navigator.pop(context, false),
+        child: const Text('取消'),
+      ),
+      FilledButton(
+        key: const ValueKey('backup-plaintext-continue'),
+        onPressed: () => Navigator.pop(context, true),
+        child: const Text('继续，预览差异'),
+      ),
+    ],
+  );
 }
 
 class ConfigurationBackupPanel extends StatefulWidget {
@@ -147,6 +291,39 @@ class _ConfigurationBackupPanelState extends State<ConfigurationBackupPanel> {
       await c.prepare(_owner, file, input.backup, 'merge');
     } catch (error) {
       c.reportFailure('无法完成备份选择或密码确认：$error');
+    } finally {
+      if (mounted) setState(() => _dialog = false);
+    }
+  }
+
+  Future<void> _exportPlaintext() async {
+    if (busy) return;
+    setState(() => _dialog = true);
+    try {
+      await exportPlaintextBackup(context, c, widget.files);
+    } finally {
+      if (mounted) setState(() => _dialog = false);
+    }
+  }
+
+  /// Unprotected file → validate → counts → the ordinary diff preview.
+  Future<void> _preparePlaintext() async {
+    if (busy) return;
+    setState(() => _dialog = true);
+    try {
+      final file = await widget.files.openPlaintext();
+      if (!mounted || file == null) return;
+      await c.inspectPlaintext(file);
+      if (!mounted || c.plaintext == null) return;
+      final accepted = await showAppDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => _PlaintextSummaryDialog(summary: c.plaintext!),
+      );
+      if (!mounted || accepted != true) return;
+      await c.preparePlaintext(_owner, file, 'replace');
+    } catch (error) {
+      c.reportFailure('无法读取无密码备份：$error');
     } finally {
       if (mounted) setState(() => _dialog = false);
     }
@@ -257,6 +434,31 @@ class _ConfigurationBackupPanelState extends State<ConfigurationBackupPanel> {
             ),
           ],
         ),
+        const Divider(height: 24),
+        const Text('无密码备份 · 忘记主密码时使用'),
+        const SizedBox(height: 8),
+        const Text(
+          '无密码备份是明文文件，包含全部主机凭据、私钥与设置，任何拿到文件的人都能登录你的服务器；只用于重置主密码后恢复。加密备份在忘记主密码时无法解开。',
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            OutlinedButton.icon(
+              key: const ValueKey('backup-export-plaintext'),
+              onPressed: busy || c.summary == null ? null : _exportPlaintext,
+              icon: const Icon(Icons.warning_amber, size: 16),
+              label: const Text('导出无密码备份'),
+            ),
+            OutlinedButton.icon(
+              key: const ValueKey('backup-open-plaintext'),
+              onPressed: busy ? null : _preparePlaintext,
+              icon: const Icon(Icons.restore_from_trash, size: 16),
+              label: const Text('从无密码备份恢复'),
+            ),
+          ],
+        ),
         if (c.status != null)
           SelectableText(c.status!, key: const ValueKey('backup-status')),
         if (c.error != null)
@@ -276,6 +478,12 @@ class _ConfigurationBackupPanelState extends State<ConfigurationBackupPanel> {
           Text(
             '恢复预览 · 本机 ${preview.preview.localHosts} 主机 / 备份 ${preview.preview.incomingHosts} 主机',
           ),
+          if (c.plaintextPreview)
+            Text(
+              '来源：无密码备份（${c.plaintext?.describe() ?? '内容已校验'}）。确认恢复需验证当前主密码；导入后请删除该明文文件。',
+              key: const ValueKey('backup-plaintext-source'),
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
           const Text(
             '勾选表示使用备份；不勾选保留本机。备份不存在的勾选项会从正式配置中移除。合并默认保留本机冲突；替换默认采用备份。分组、跳板及关联凭据须保持完整，否则整次恢复拒绝提交。',
           ),

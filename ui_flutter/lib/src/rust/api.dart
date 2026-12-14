@@ -65,6 +65,13 @@ Future<void> createConfigurationVault({
   password: password,
 );
 
+/// Close the open Vault (if any) and delete its file plus SQLite sidecars, so
+/// the app returns to the "create vault" screen with a new master password.
+/// Everything in the configuration is gone; only an explicit, confirmed user
+/// action may reach this. Sessions must already have been closed by Dart.
+Future<void> resetConfigurationVault({required String path}) =>
+    RustLib.instance.api.crateApiResetConfigurationVault(path: path);
+
 Future<List<Profile>> listProfiles() =>
     RustLib.instance.api.crateApiListProfiles();
 
@@ -2053,6 +2060,35 @@ Future<String> applyConfigurationRestore({
 
 Future<void> cancelConfigurationRestore({required String ticket}) =>
     RustLib.instance.api.crateApiCancelConfigurationRestore(ticket: ticket);
+
+/// Unprotected (plaintext) export for the forgotten-master-password case.
+/// Requires the unlocked state and an unchanged configuration; the file
+/// carries every credential in clear, which the Dart side must have warned
+/// about before picking a destination.
+Future<void> exportPlaintextBackup({
+  required String vaultScope,
+  required String revision,
+  required String path,
+}) => RustLib.instance.api.crateApiExportPlaintextBackup(
+  vaultScope: vaultScope,
+  revision: revision,
+  path: path,
+);
+
+/// Validates a plaintext backup file and reports counts of what it would
+/// restore. Never returns host names, credentials or history bodies.
+Future<String> plaintextBackupSummary({required String path}) =>
+    RustLib.instance.api.crateApiPlaintextBackupSummary(path: path);
+
+/// Same ticket and diff preview as `prepare_configuration_restore`, for a
+/// plaintext file. The later apply still verifies the current master password.
+Future<String> preparePlaintextRestore({
+  required String path,
+  required String mode,
+}) => RustLib.instance.api.crateApiPreparePlaintextRestore(
+  path: path,
+  mode: mode,
+);
 
 Future<String> loadTerminalTypography() =>
     RustLib.instance.api.crateApiLoadTerminalTypography();

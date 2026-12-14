@@ -96,12 +96,79 @@ pub(crate) async fn export(
     })
     .await?
 }
+/// Unprotected export for master-password-loss recovery. Only the unlocked
+/// state and an unchanged configuration are required; the risk is carried
+/// by the file, so the Dart side must have shown its explicit warning.
+pub(crate) async fn export_plaintext(scope: String, revision: String, path: String) -> Result<()> {
+    let permit = operation()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let snapshot = crate::api::with_vault(|v| {
+            ensure!(v.instance_id() == scope, "原配置库已改变，请重新载入");
+            let snapshot = Snapshot::capture(v)?;
+            ensure!(
+                snapshot.revision(v) == revision,
+                "配置已改变，请重新载入后导出"
+            );
+            Ok(snapshot)
+        })?;
+        snapshot.write_plaintext(std::path::Path::new(&path))?;
+        Ok(())
+    })
+    .await?
+}
+/// Validates a plaintext backup and reports what it would restore. Counts
+/// only; no host name, address, credential or history body leaves Rust.
+pub(crate) async fn plaintext_summary(path: String) -> Result<String> {
+    let permit = operation()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let snapshot = Snapshot::read_plaintext(std::path::Path::new(&path))?;
+        Ok(serde_json::to_string(&backup::plaintext_summary(
+            &snapshot,
+        )?)?)
+    })
+    .await?
+}
+enum Source {
+    Encrypted {
+        path: String,
+        password: Zeroizing<String>,
+    },
+    Plaintext {
+        path: String,
+    },
+}
+impl Source {
+    fn read(&self) -> backup::Result<Snapshot> {
+        match self {
+            Source::Encrypted { path, password } => {
+                Snapshot::read_encrypted(std::path::Path::new(path), password.as_bytes())
+            }
+            Source::Plaintext { path } => Snapshot::read_plaintext(std::path::Path::new(path)),
+        }
+    }
+}
 pub(crate) async fn begin(path: String, password: String, mode: String) -> Result<String> {
+    begin_source(
+        Source::Encrypted {
+            path,
+            password: Zeroizing::new(password),
+        },
+        mode,
+    )
+    .await
+}
+/// Same ticket/preview lifecycle as the encrypted restore; the commit still
+/// re-verifies the current master password.
+pub(crate) async fn begin_plaintext(path: String, mode: String) -> Result<String> {
+    begin_source(Source::Plaintext { path }, mode).await
+}
+async fn begin_source(source: Source, mode: String) -> Result<String> {
     ensure!(
         ["merge", "replace"].contains(&mode.as_str()),
         "恢复方式无效"
     );
-    let password = Zeroizing::new(password);
     let permit = operation()?;
     let scope = crate::api::with_vault(|v| Ok(v.instance_id().to_owned()))?;
     let ticket = format!("backup-preview-{:032x}", rand::random::<u128>());
@@ -112,7 +179,7 @@ pub(crate) async fn begin(path: String, password: String, mode: String) -> Resul
     }
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let incoming = Snapshot::read_encrypted(std::path::Path::new(&path), password.as_bytes())?;
+        let incoming = source.read()?;
         crate::api::with_vault(|v| {
             ensure!(v.instance_id() == scope, "配置库已改变；未保留旧备份预览");
             let preview = backup::preview(v, &incoming, &mode)?;

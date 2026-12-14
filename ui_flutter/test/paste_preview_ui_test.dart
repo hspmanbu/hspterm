@@ -35,7 +35,9 @@ void main() {
       expect(field.style!.letterSpacing, 0);
       expect(field.style!.wordSpacing, 0);
       expect(field.autocorrect, false);
-      expect(field.enableSuggestions, false);
+      // Android maps enableSuggestions:false to the visible-password input
+      // type (secure keyboard, no Chinese input): it must stay on.
+      expect(field.enableSuggestions, isTrue);
       expect(field.textInputAction, TextInputAction.newline);
       expect(TextSelectionTheme.of(inputContext).selectionColor!.a, 1);
 

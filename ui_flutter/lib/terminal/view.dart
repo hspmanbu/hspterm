@@ -3,6 +3,7 @@ import '../prototype/design.dart';
 import 'application_keys.dart';
 import 'backend.dart';
 import 'ime_buffer.dart';
+import 'ime_configuration.dart';
 import '../app_notice.dart';
 
 import 'dart:async';
@@ -529,16 +530,8 @@ class TerminalViewState extends State<TerminalView>
       _preedit.value = '';
       _connection = TextInput.attach(
         this,
-        TextInputConfiguration(
-          // Windows rejects setClient with a null viewId before creating its
-          // text model. Control keys still work, hiding the missing IME client.
-          viewId: View.of(context).viewId,
-          inputType: TextInputType.text,
-          inputAction: TextInputAction.done,
-          autocorrect: false,
-          enableSuggestions: false,
-          enableIMEPersonalizedLearning: false,
-        ),
+        // Plain text, never a password declaration: see terminalInputConfiguration.
+        terminalInputConfiguration(viewId: View.of(context).viewId),
       );
       _connection!.setEditingState(_editing);
       // Android: the system back key can hide the IME while this connection

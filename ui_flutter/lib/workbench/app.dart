@@ -25,6 +25,7 @@ import '../src/rust/tmux.dart' as tmx;
 import 'tmux_choice.dart';
 import 'tmux_restore_settings.dart';
 import 'transfer_settings.dart';
+import 'vault_reset.dart';
 
 import 'dart:async';
 import 'dart:io' show File, Platform;
@@ -70,20 +71,42 @@ class WorkbenchApp extends StatefulWidget {
     this.vaultPath,
     this.fileOpener,
     this.backupFiles = const NativeConfigurationBackupFiles(),
+    this.resetGateway = const NativeVaultResetGateway(),
+    this.onVaultReset,
+    this.initialNotice,
+    this.modelFactory,
   });
   final LiveWorkbenchModel? model;
+
+  /// Builds the model when [model] is null (the real lock screen). Tests
+  /// substitute a model whose preview-cache shutdown needs no native library.
+  final LiveWorkbenchModel Function()? modelFactory;
   final bool frameInitialized;
   final String? vaultPath;
   final Future<void> Function(String)? fileOpener;
   final ConfigurationBackupFiles backupFiles;
+  final VaultResetGateway resetGateway;
+
+  /// Called after a reset from the unlocked workbench: the model is already
+  /// shut down, so the owner rebuilds this widget (a fresh lock/create
+  /// screen). [failure] is non-null when the vault file could not be deleted.
+  final void Function(String? failure)? onVaultReset;
+
+  /// Message shown on the lock screen of a freshly rebuilt app.
+  final String? initialNotice;
   @override
   State<WorkbenchApp> createState() => _WorkbenchAppState();
 }
 
 class _WorkbenchAppState extends State<WorkbenchApp> {
-  late final m = widget.model ?? LiveWorkbenchModel();
+  late final m =
+      widget.model ?? (widget.modelFactory ?? LiveWorkbenchModel.new)();
   final _navigator = GlobalKey<NavigatorState>();
   final _workbench = GlobalKey<PrototypeAppState>();
+
+  /// Navigator of the lock/create screen, whose dialogs (reset) need a
+  /// context below the lock `MaterialApp`.
+  final _lockNavigator = GlobalKey<NavigatorState>();
   final _password = TextEditingController(),
       _confirmation = TextEditingController();
   Future<void> _confirmTail = Future.value();
@@ -100,6 +123,9 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
   bool _unlocked = false, _busy = false;
   bool? _vaultExists;
   String? _vaultInspectionError;
+  String? _notice;
+  bool _createdVault = false;
+  bool _resetting = false;
   bool _lockedClosing = false;
   Future<void>? _openingVault;
   String? _error;
@@ -247,6 +273,7 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     };
     m.requestTmuxChoice ??= _tmuxRequest;
     _unlocked = widget.model != null;
+    _notice = widget.initialNotice;
     if (!_unlocked) unawaited(_inspectVault());
     if (_unlocked) {
       _loadTouchKeybarPreference();
@@ -551,6 +578,7 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
       final password = withWindows ? '' : _password.text;
       _password.clear();
       _confirmation.clear();
+      _createdVault = false;
       if (withWindows) {
         await openWindowsProtectedVault(path);
       } else if (exists) {
@@ -563,6 +591,7 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
       } else {
         await directory.create(recursive: true);
         await rust.createConfigurationVault(path: path, password: password);
+        _createdVault = true;
       }
       AppRunLog.instance.event(AppLogEvent.vaultOpened);
       await m.load();
@@ -589,11 +618,123 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
           // Launched from a notification while the vault was locked: open
           // what it was about now that the workbench is up.
           unawaited(_systemNotices?.launchFromNotification() ?? Future.value());
+          if (_createdVault) unawaited(_offerPlaintextRestore());
         });
       }
     } catch (error) {
       if (mounted) setState(() => _error = '无法打开加密配置：$error');
     } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// A new vault is empty. If the user reset because the master password
+  /// was lost, the unprotected backup taken earlier is the way back; point
+  /// at it once, right where the restore button lives.
+  Future<void> _offerPlaintextRestore() async {
+    if (!mounted || !_unlocked) return;
+    final context = _navigator.currentContext;
+    if (context == null || !context.mounted) return;
+    final accepted = await showAppDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        scrollable: true,
+        title: const Text('配置库已创建'),
+        content: const Text(
+          '新配置库是空的。如果之前导出过无密码备份（HSPTerm-backup.hspplain），现在可以恢复主机、凭据与设置；重置前的配置无法找回。\n\n入口在 设置 → 加密与同步 → 从无密码备份恢复。',
+        ),
+        actions: [
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('以后再说'),
+          ),
+          FilledButton(
+            key: const ValueKey('vault-created-restore'),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('打开设置中的恢复入口'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || accepted != true) return;
+    unawaited(_workbench.currentState?.openSettingsCategory('加密与同步'));
+  }
+
+  /// Unlocked reset: close every session first, then delete the vault. From
+  /// the moment shutdown succeeds the workbench is closed, so the owner is
+  /// told to rebuild regardless of how the deletion went.
+  Future<void> _resetVault() async {
+    if (_busy || _resetting || m.isClosing) {
+      throw StateError('应用正在关闭，无法重置配置库');
+    }
+    if (widget.onVaultReset == null) {
+      throw StateError('此入口没有创建配置库界面的重建钩子，未删除配置库');
+    }
+    _resetting = true;
+    setState(() => _busy = true);
+    final file = await _vaultFile();
+    try {
+      await widget.resetGateway.forgetUnlockCache(file.path);
+    } catch (_) {
+      // Only an orphaned OS unlock cache; the deletion below still matters.
+    }
+    try {
+      await m.shutdown();
+    } catch (error) {
+      // The model resumed itself; nothing was deleted.
+      _resetting = false;
+      if (mounted) setState(() => _busy = false);
+      throw StateError('关闭会话失败，未删除配置库：$error');
+    }
+    String? failure;
+    try {
+      await widget.resetGateway.reset(file.path);
+    } catch (error) {
+      failure = '删除配置库失败：$error。原配置库仍在，请重新启动应用后再试。';
+    }
+    widget.onVaultReset?.call(failure);
+  }
+
+  /// Locked reset: nothing is open, so the file is simply removed and the
+  /// form turns into "set a master password".
+  Future<void> _resetFromLock() async {
+    if (_busy || _lockedClosing || _resetting || _vaultExists != true) return;
+    _resetting = true;
+    setState(() {
+      _busy = true;
+      _error = null;
+      _notice = null;
+    });
+    try {
+      // The lock screen has its own navigator below its MaterialApp; this
+      // state's context sits above it and cannot push a route.
+      final lockContext = _lockNavigator.currentContext;
+      if (lockContext == null || !lockContext.mounted) return;
+      final choice = await showVaultResetWarning(lockContext, unlocked: false);
+      if (!mounted || !lockContext.mounted) return;
+      if (choice != VaultResetChoice.confirm) return;
+      if (!await showVaultResetTypedConfirmation(lockContext)) return;
+      if (!mounted) return;
+      final file = await _vaultFile();
+      try {
+        await widget.resetGateway.forgetUnlockCache(file.path);
+      } catch (_) {
+        // Only an orphaned OS unlock cache; the deletion below still matters.
+      }
+      await widget.resetGateway.reset(file.path);
+      if (!mounted) return;
+      setState(() {
+        _vaultExists = false;
+        _password.clear();
+        _confirmation.clear();
+        _notice = '配置库已删除。请设置新的主密码；创建后可从无密码备份恢复。';
+      });
+    } catch (error) {
+      if (mounted) setState(() => _error = '无法删除配置库：$error');
+    } finally {
+      _resetting = false;
       if (mounted) setState(() => _busy = false);
     }
   }
@@ -739,6 +880,14 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
               files: widget.backupFiles,
             ),
             const SizedBox(height: 24),
+            VaultResetPanel(
+              onReset: _resetVault,
+              onExportPlaintext: () => exportPlaintextBackup(
+                _navigator.currentContext ?? context,
+                m.configurationBackups,
+                widget.backupFiles,
+              ),
+            ),
             ConfigurationSyncSettingsPanel(
               gateway: NativeConfigurationSyncSettingsGateway(m),
               schedule: m.configurationSync,
@@ -966,6 +1115,15 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
                   onPressed: _inspectVault,
                   child: Text(_vaultInspectionError!),
                 ),
+              if (_notice != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Text(
+                    _notice!,
+                    key: const ValueKey('vault-notice'),
+                    style: const TextStyle(color: Desk.accent),
+                  ),
+                ),
               if (_error != null)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 10),
@@ -998,6 +1156,13 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
                   icon: const Icon(Icons.lock_open, size: 16),
                   label: const Text('使用 Windows 账户解锁（需先启用）'),
                 ),
+              if (_vaultExists == true)
+                TextButton.icon(
+                  key: const ValueKey('vault-reset-forgotten'),
+                  onPressed: _busy || _lockedClosing ? null : _resetFromLock,
+                  icon: const Icon(Icons.restart_alt, size: 16),
+                  label: const Text('忘记主密码？重置'),
+                ),
             ],
           ),
         ),
@@ -1005,6 +1170,7 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     );
 
     return MaterialApp(
+      navigatorKey: _lockNavigator,
       title: 'HSPTerm',
       debugShowCheckedModeBanner: false,
       theme: Desk.theme(false),
@@ -1060,5 +1226,45 @@ class _VaultCaption extends StatelessWidget implements PreferredSizeWidget {
         ],
       ),
     ),
+  );
+}
+
+/// Root that can return to the create-vault screen after a reset. The
+/// workbench's model is single-use once shut down, so a reset rebuilds the
+/// whole [WorkbenchApp] under a new key instead of trying to revive it.
+class WorkbenchHost extends StatefulWidget {
+  const WorkbenchHost({
+    super.key,
+    this.frameInitialized = false,
+    this.vaultPath,
+    this.fileOpener,
+    this.backupFiles = const NativeConfigurationBackupFiles(),
+    this.resetGateway = const NativeVaultResetGateway(),
+  });
+  final bool frameInitialized;
+  final String? vaultPath;
+  final Future<void> Function(String)? fileOpener;
+  final ConfigurationBackupFiles backupFiles;
+  final VaultResetGateway resetGateway;
+  @override
+  State<WorkbenchHost> createState() => _WorkbenchHostState();
+}
+
+class _WorkbenchHostState extends State<WorkbenchHost> {
+  int _generation = 0;
+  String? _notice;
+  @override
+  Widget build(BuildContext context) => WorkbenchApp(
+    key: ValueKey(_generation),
+    frameInitialized: widget.frameInitialized,
+    vaultPath: widget.vaultPath,
+    fileOpener: widget.fileOpener,
+    backupFiles: widget.backupFiles,
+    resetGateway: widget.resetGateway,
+    initialNotice: _notice,
+    onVaultReset: (failure) => setState(() {
+      _generation++;
+      _notice = failure ?? '配置库已删除。请设置新的主密码；创建后可从无密码备份恢复。';
+    }),
   );
 }

@@ -56,6 +56,32 @@ class ConfigurationRestore {
   late final ConfigurationPreview preview;
 }
 
+/// Counts of what a plaintext backup would restore. No names or secrets.
+class PlaintextBackupSummary {
+  PlaintextBackupSummary(Map<String, dynamic> v)
+    : hosts = v['hosts'] as int,
+      groups = v['groups'] as int,
+      privateKeys = v['private_keys'] as int,
+      passwords = v['passwords'] as int,
+      trust = v['trust'] as int,
+      bookmarks = v['bookmarks'] as bool,
+      history = v['history'] as bool,
+      fonts = v['fonts'] as int,
+      syncSettings = v['sync_settings'] as bool;
+  final int hosts, groups, privateKeys, passwords, trust, fonts;
+  final bool bookmarks, history, syncSettings;
+
+  String describe() => [
+    '$hosts 个主机（$groups 个分组）',
+    '$privateKeys 个私钥、$passwords 个密码凭据',
+    if (trust > 0) '$trust 条服务器信任',
+    if (bookmarks) 'SFTP 书签' else '无 SFTP 书签',
+    if (history) '单行命令历史' else '无命令历史',
+    if (fonts > 0) '$fonts 份导入字体',
+    syncSettings ? '包含同步设置' : '不包含同步设置（需重新配置）',
+  ].join('、');
+}
+
 abstract interface class ConfigurationBackupGateway {
   Future<ConfigurationPreview> summary();
   Future<void> export(
@@ -72,6 +98,11 @@ abstract interface class ConfigurationBackupGateway {
   Future<ConfigurationRestore> repreview(String ticket, String mode);
   Future<void> apply(String ticket, List<String> incoming, String password);
   Future<void> cancel(String ticket);
+
+  /// Unprotected export: same records as [export], without any encryption.
+  Future<void> exportPlaintext(ConfigurationPreview source, String path);
+  Future<PlaintextBackupSummary> plaintextSummary(String path);
+  Future<ConfigurationRestore> preparePlaintext(String path, String mode);
 }
 
 class NativeConfigurationBackupGateway implements ConfigurationBackupGateway {
@@ -127,6 +158,27 @@ class NativeConfigurationBackupGateway implements ConfigurationBackupGateway {
   }
 
   @override
+  Future<void> exportPlaintext(ConfigurationPreview source, String path) =>
+      rust.exportPlaintextBackup(
+        vaultScope: source.scope,
+        revision: source.revision,
+        path: path,
+      );
+  @override
+  Future<PlaintextBackupSummary> plaintextSummary(String path) async =>
+      PlaintextBackupSummary(
+        jsonDecode(await rust.plaintextBackupSummary(path: path))
+            as Map<String, dynamic>,
+      );
+  @override
+  Future<ConfigurationRestore> preparePlaintext(
+    String path,
+    String mode,
+  ) async => ConfigurationRestore(
+    await rust.preparePlaintextRestore(path: path, mode: mode),
+  );
+
+  @override
   Future<void> cancel(String ticket) =>
       rust.cancelConfigurationRestore(ticket: ticket);
 }
@@ -142,6 +194,12 @@ class ConfigurationBackupController extends ChangeNotifier {
   final Future<void> Function() onRestored;
   ConfigurationPreview? summary;
   ConfigurationRestore? preview;
+
+  /// Counts of the last validated plaintext backup, shown before its diff.
+  PlaintextBackupSummary? plaintext;
+
+  /// Whether the current preview came from an unprotected file.
+  bool plaintextPreview = false;
   Set<String> selectedIncoming = {};
   String? error, status;
   bool committed = false, _disposed = false, _closing = false;
@@ -160,6 +218,7 @@ class ConfigurationBackupController extends ChangeNotifier {
     _owner = null;
     final old = preview;
     preview = null;
+    plaintextPreview = false;
     selectedIncoming = {};
     if (old != null) _retired.add(old.ticket);
     if (!busy && !_disposed && !_closing && _retired.isNotEmpty) {
@@ -219,32 +278,69 @@ class ConfigurationBackupController extends ChangeNotifier {
         await gateway.export(source, path, password, backupPassword);
         status = '完整加密备份已创建；原有同名文件不会被覆盖。';
       });
+
+  /// Unprotected export. The destination is already chosen; the warning
+  /// was the caller's responsibility.
+  Future<void> exportPlaintext(String path) => _run(() async {
+    final source = summary ?? (throw StateError('请先成功读取原配置，再导出备份'));
+    await gateway.exportPlaintext(source, path);
+    status =
+        '无密码备份已导出：文件未加密，包含全部主机凭据与私钥。'
+        '请存放在安全位置，恢复后建议删除。';
+  });
+
+  /// Validates an unprotected file and keeps its counts for the preview step.
+  Future<void> inspectPlaintext(String path) => _run(() async {
+    plaintext = null;
+    plaintext = await gateway.plaintextSummary(path);
+    status = '无密码备份已校验；尚未改动配置。';
+  });
   Future<void> prepare(
     Object owner,
     String path,
     String password,
     String mode,
-  ) => _run(() async {
+  ) => _prepare(
+    owner,
+    () => gateway.prepare(path, password, mode),
+    plaintext: false,
+    status: '备份已解密并验证；当前只预览，没有改动配置。',
+  );
+  Future<void> preparePlaintext(Object owner, String path, String mode) =>
+      _prepare(
+        owner,
+        () => gateway.preparePlaintext(path, mode),
+        plaintext: true,
+        status: '无密码备份已验证；当前只预览，没有改动配置。',
+      );
+  Future<void> _prepare(
+    Object owner,
+    Future<ConfigurationRestore> Function() load, {
+    required bool plaintext,
+    required String status,
+  }) => _run(() async {
     if (!identical(_owner, owner)) return;
     final old = preview;
     preview = null;
     selectedIncoming = {};
+    plaintextPreview = false;
     if (old != null) {
       _retired.add(old.ticket);
       await _retire();
     }
-    final result = await gateway.prepare(path, password, mode);
+    final result = await load();
     if (!identical(_owner, owner) || _closing || _disposed) {
       _retired.add(result.ticket);
       return;
     }
     preview = result;
+    plaintextPreview = plaintext;
     selectedIncoming = {
       for (final i in result.preview.items)
         if (i.useIncoming) i.id,
     };
     committed = false;
-    status = '备份已解密并验证；当前只预览，没有改动配置。';
+    this.status = status;
   });
   Future<void> mode(Object owner, String mode) => _run(() async {
     final original = preview;
@@ -300,10 +396,14 @@ class ConfigurationBackupController extends ChangeNotifier {
       password,
     );
     committed = true;
+    final fromPlaintext = plaintextPreview;
     preview = null;
+    plaintextPreview = false;
     selectedIncoming = {};
     summary = null;
-    status = '恢复已原子提交。已有 SSH 连接保持，旧确认及 Agent 授权已撤销。';
+    status =
+        '恢复已原子提交。已有 SSH 连接保持，旧确认及 Agent 授权已撤销。'
+        '${fromPlaintext ? '本次来自无密码备份：请现在删除该明文备份文件。' : ''}';
     try {
       await onRestored();
       summary = await gateway.summary();
@@ -318,10 +418,14 @@ class ConfigurationBackupController extends ChangeNotifier {
   });
   Future<void> closePreview() => _run(() async {
     final old = preview;
+    final fromPlaintext = plaintextPreview;
     preview = null;
+    plaintextPreview = false;
     selectedIncoming = {};
     if (old != null) _retired.add(old.ticket);
-    status = '已关闭恢复预览；没有提交恢复。';
+    status =
+        '已关闭恢复预览；没有提交恢复。'
+        '${fromPlaintext ? '无密码备份文件仍保留在你选择的位置。' : ''}';
   });
   Future<void> shutdown() async {
     _closing = true;

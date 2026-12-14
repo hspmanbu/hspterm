@@ -693,7 +693,11 @@ class _RemoteEditorDialogState extends State<RemoteEditorDialog> {
                                             TextAlignVertical.top,
                                         keyboardType: TextInputType.multiline,
                                         autocorrect: false,
-                                        enableSuggestions: false,
+                                        // No enableSuggestions:false here:
+                                        // Android maps it to the visible-
+                                        // password input type and the system
+                                        // 安全键盘 takes over (see
+                                        // terminalInputConfiguration).
                                         style: plainEditorStyle(context),
                                         strutStyle: StrutStyle.fromTextStyle(
                                           plainEditorStyle(context),

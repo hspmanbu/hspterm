@@ -22,7 +22,7 @@ Future<void> main() async {
     // Set the final client area before Flutter draws the lock screen. Changing
     // the native caption after unlock forces the GPU to resize its surfaces.
     final frameInitialized = windows && await initializeWindowFrame();
-    runApp(WorkbenchApp(frameInitialized: frameInitialized));
+    runApp(WorkbenchHost(frameInitialized: frameInitialized));
   } catch (error, stack) {
     AppRunLog.instance.event(
       AppLogEvent.nativeStartupFailed,

@@ -141,6 +141,13 @@ class PrototypeAppState extends State<PrototypeApp> {
     if (p == m.page || await leave()) m.show(p);
   }
 
+  /// Opens the settings page at [category] (one of the `categories` keys),
+  /// honoring the leave guards of the current page.
+  Future<void> openSettingsCategory(String category) async {
+    _settingsCategory = category;
+    await navigate(WorkPage.settings);
+  }
+
   /// Shared by local tabs and external notification activation. Capture an ID,
   /// never navigate directly around draft guards or resurrect a closed target.
   Future<bool> activateTab(String id) async {
