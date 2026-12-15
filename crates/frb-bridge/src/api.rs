@@ -61,6 +61,10 @@ pub struct BridgeEvent {
     pub text: Option<String>,
     pub detail: Option<String>,
     pub rtt_micros: Option<u64>,
+    /// Only on a changed-host-key confirmation: the fingerprint that was
+    /// trusted before and that the presented key (`text`) differs from. The UI
+    /// must show both before asking for an explicit decision.
+    pub previous_fingerprint: Option<String>,
 }
 #[derive(Clone)]
 pub struct RenderCell {
@@ -216,6 +220,7 @@ fn event(kind: &str, generation: u64, text: Option<String>) -> BridgeEvent {
         text,
         detail: None,
         rtt_micros: None,
+        previous_fingerprint: None,
     }
 }
 pub(crate) fn trust_id(address: &str, port: u16) -> String {
@@ -239,6 +244,28 @@ pub(crate) fn remember_host_key(
         && existing.as_slice() != fingerprint.as_bytes()
     {
         bail!("另一连接已确认不同主机密钥，本次连接已阻止；请核对服务器身份");
+    }
+    store.put(identity, fingerprint.as_bytes())?;
+    Ok(())
+}
+/// Replace a stored pin only after the user explicitly confirmed a changed
+/// key. The record must still hold exactly `previous`: a pin another connection
+/// already replaced meanwhile is never overwritten by an older prompt.
+pub(crate) fn replace_host_key(
+    store: &mut Vault,
+    identity: &str,
+    previous: &str,
+    fingerprint: &str,
+) -> Result<()> {
+    let current = store
+        .get(identity)?
+        .map(|raw| String::from_utf8(raw.to_vec()))
+        .transpose()?;
+    if current.as_deref() == Some(fingerprint) {
+        return Ok(());
+    }
+    if current.as_deref() != Some(previous) {
+        bail!("主机信任记录已变化，本次确认未写入；请重新连接并核对指纹");
     }
     store.put(identity, fingerprint.as_bytes())?;
     Ok(())
@@ -1385,16 +1412,19 @@ pub async fn answer_host_key(id: u32, request_id: u32, accept: bool) -> Result<(
             .lock()
             .remove(&request_id)
             .context("指纹请求已失效")?;
+        // A changed key gets its own audit trail: accepting it replaced a pin.
+        let changed = request.previous.is_some();
         let result = tokio::task::spawn_blocking(move || {
             with_vault(|v| entry.verification.answer(v, request, accept))
         })
         .await?;
         if result.is_ok() {
             diagnostics::record(
-                if accept {
-                    DiagnosticCode::HostKeyAccepted
-                } else {
-                    DiagnosticCode::HostKeyRejected
+                match (changed, accept) {
+                    (false, true) => DiagnosticCode::HostKeyAccepted,
+                    (false, false) => DiagnosticCode::HostKeyRejected,
+                    (true, true) => DiagnosticCode::HostKeyChangedAccepted,
+                    (true, false) => DiagnosticCode::HostKeyChangedRejected,
                 },
                 Some(id),
                 Some(generation),
@@ -2380,8 +2410,13 @@ pub async fn watch_events(id: u32, sink: StreamSink<BridgeEvent>) -> Result<()> 
             }
             r=keys.recv()=>{if let Some(request)=r {
                 let Some(jump)=entry.verification.is_jump(&request) else { continue; };
-                let request_id=next_id();let mut message=event(if jump {"jumpHostKey"} else {"hostKey"},entry.session.status().generation,Some(request.key.sha256.clone()));
+                // A changed key is a distinct event carrying both fingerprints;
+                // the UI must not present it as a first-time trust.
+                let changed=request.previous.is_some();
+                let request_id=next_id();
+                let mut message=event(if changed { if jump {"jumpHostKeyChanged"} else {"hostKeyChanged"} } else if jump {"jumpHostKey"} else {"hostKey"},entry.session.status().generation,Some(request.key.sha256.clone()));
                 message.request_id=request_id;message.detail=Some(format!("{}:{} · {}",request.key.address,request.key.port,request.key.algorithm));
+                message.previous_fingerprint=request.previous.clone();
                 {
                     let mut pending=entry.pending_keys.lock();
                     pending.retain(|_,r| entry.verification.is_jump(r).is_some());
@@ -3444,6 +3479,61 @@ pub async fn copy_host_to_draft(id: String) -> Result<HostConfig> {
             })
         })
         .await?
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
+/// Which host-key trust records exist for one saved host: `direct` is the pin
+/// of a direct connection to it, `routes` counts the pins of routes that reach
+/// it through saved jump hosts. Counts only; fingerprints never cross here.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HostTrustRecords {
+    pub direct: bool,
+    pub routes: u32,
+}
+impl From<crate::connections::TrustRecords> for HostTrustRecords {
+    fn from(records: crate::connections::TrustRecords) -> Self {
+        Self {
+            direct: records.direct,
+            routes: records.routes,
+        }
+    }
+}
+/// Read-only preview for the "forget trust" confirmation dialog.
+pub async fn host_trust_records(host_id: String) -> Result<HostTrustRecords> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        tokio::task::spawn_blocking(move || {
+            with_vault(|v| {
+                let host = hspterm_storage_sync::Repository::new(v)
+                    .host(&host_id)?
+                    .context("主机配置缺失")?;
+                Ok(crate::connections::trust_records(v, &host)?.into())
+            })
+        })
+        .await?
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
+/// Delete every host-key trust record about one saved host: its direct pin and
+/// the pins of routes that reach it through saved jump hosts. The next
+/// connection through those routes asks for a first-trust confirmation again.
+/// Running connections, credentials and other hosts' records are untouched.
+pub async fn forget_host_trust(host_id: String) -> Result<HostTrustRecords> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        let records = tokio::task::spawn_blocking(move || {
+            with_vault(|v| {
+                let host = hspterm_storage_sync::Repository::new(v)
+                    .host(&host_id)?
+                    .context("主机配置缺失")?;
+                crate::connections::forget_trust(v, &host)
+            })
+        })
+        .await??;
+        diagnostics::record(DiagnosticCode::HostTrustForgotten, None, None);
+        Ok(HostTrustRecords::from(records))
     })
     .await;
     crate::public_errors::finish(outcome)
@@ -5491,11 +5581,14 @@ pub async fn batch_hosts_metadata(
     crate::public_errors::finish(outcome)
 }
 
-/// Non-secret result only. Private key material never crosses the bridge on export/generation.
+/// Public parts of a stored key plus, only from the generate/import calls, the
+/// private text that was just stored so the host form can show it once.
+/// `host_public_key` and both exports never return private material.
 pub struct HostKeyInfo {
     pub public_key: String,
     pub fingerprint: String,
     pub algorithm: String,
+    pub private_key: Option<String>,
 }
 impl From<hspterm_ssh_core::identity::PublicIdentity> for HostKeyInfo {
     fn from(identity: hspterm_ssh_core::identity::PublicIdentity) -> Self {
@@ -5503,6 +5596,7 @@ impl From<hspterm_ssh_core::identity::PublicIdentity> for HostKeyInfo {
             public_key: identity.public,
             fingerprint: identity.fingerprint,
             algorithm: identity.algorithm,
+            private_key: None,
         }
     }
 }
@@ -5526,6 +5620,7 @@ fn key_credential(v: &mut Vault, id: &str) -> Result<hspterm_storage_sync::Crede
 pub async fn generate_host_key(
     host: HostConfig,
     passphrase: Option<String>,
+    comment: Option<String>,
 ) -> Result<HostKeyInfo> {
     /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
     let outcome: Result<_> = crate::public_errors::guard(async move {
@@ -5537,11 +5632,14 @@ pub async fn generate_host_key(
                 }
                 let mut key = hspterm_ssh_core::identity::generate_ed25519(
                     passphrase.as_ref().map(|s| s.as_str()),
+                    comment.as_deref(),
                 )?;
                 let credential = hspterm_storage_sync::Credential {
                     secret: std::mem::take(&mut *key.private),
                     passphrase: passphrase.as_ref().map(|s| s.to_string()),
                 };
+                // Returned once for the form; the vault keeps the credential.
+                let stored = credential.secret.clone();
                 hspterm_storage_sync::Repository::new(v).save_draft(
                     &hspterm_storage_sync::HostDraft {
                         host: host.record(),
@@ -5550,6 +5648,7 @@ pub async fn generate_host_key(
                     },
                 )?;
                 Ok(HostKeyInfo {
+                    private_key: Some(stored),
                     public_key: key.public,
                     fingerprint: key.fingerprint,
                     algorithm: key.algorithm,
@@ -5597,10 +5696,12 @@ pub async fn import_host_key(
                 credential.secret = std::str::from_utf8(&raw)
                     .context("私钥文件编码无效")?
                     .to_owned();
-                let identity = hspterm_ssh_core::identity::public_identity(
+                let mut info = HostKeyInfo::from(hspterm_ssh_core::identity::public_identity(
                     &credential.secret,
                     credential.passphrase.as_deref(),
-                )?;
+                )?);
+                // Returned once for the form; the vault keeps the credential.
+                info.private_key = Some(credential.secret.clone());
                 hspterm_storage_sync::Repository::new(v).save_draft(
                     &hspterm_storage_sync::HostDraft {
                         host: host.record(),
@@ -5608,7 +5709,7 @@ pub async fn import_host_key(
                         proxy_credential: None,
                     },
                 )?;
-                Ok(identity.into())
+                Ok(info)
             })
         })
         .await?
@@ -7302,6 +7403,9 @@ pub async fn load_terminal_typography() -> Result<String> {
     let outcome: Result<_> = crate::public_errors::guard(async move {
         tokio::task::spawn_blocking(|| {
             with_vault(|v| {
+                // Idempotent handover of the legacy shared geometry (desktop
+                // only) before the first read; no-op once done or on Android.
+                hspterm_storage_sync::typography::migrate(v)?;
                 Ok(serde_json::to_string(
                     &hspterm_storage_sync::typography::load(v)?,
                 )?)
@@ -7728,6 +7832,64 @@ mod trust_tests {
         assert_eq!(
             store.get(&id).unwrap().unwrap().as_slice(),
             b"SHA256:fixture-first"
+        );
+        // A changed-key confirmation replaces exactly the pin it was shown with.
+        replace_host_key(
+            &mut store,
+            &id,
+            "SHA256:fixture-first",
+            "SHA256:fixture-second",
+        )
+        .unwrap();
+        assert_eq!(
+            store.get(&id).unwrap().unwrap().as_slice(),
+            b"SHA256:fixture-second"
+        );
+        // Idempotent when another connection already stored the same new key.
+        replace_host_key(
+            &mut store,
+            &id,
+            "SHA256:fixture-first",
+            "SHA256:fixture-second",
+        )
+        .unwrap();
+        // A prompt prepared against the old pin cannot overwrite a newer one,
+        // cannot write to a missing record.
+        assert!(
+            replace_host_key(
+                &mut store,
+                &id,
+                "SHA256:fixture-first",
+                "SHA256:fixture-third"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            store.get(&id).unwrap().unwrap().as_slice(),
+            b"SHA256:fixture-second"
+        );
+        let missing = trust_id("other.example.test", 22);
+        assert!(
+            replace_host_key(
+                &mut store,
+                &missing,
+                "SHA256:fixture-first",
+                "SHA256:fixture-x"
+            )
+            .is_err()
+        );
+        assert!(store.get(&missing).unwrap().is_none());
+        // Asking to store the value that is already stored changes nothing.
+        replace_host_key(
+            &mut store,
+            &id,
+            "SHA256:fixture-second",
+            "SHA256:fixture-second",
+        )
+        .unwrap();
+        assert_eq!(
+            store.get(&id).unwrap().unwrap().as_slice(),
+            b"SHA256:fixture-second"
         );
     }
 }

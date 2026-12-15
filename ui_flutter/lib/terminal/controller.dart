@@ -553,12 +553,17 @@ class TerminalController extends ChangeNotifier {
         await _chooseTmux(value, event);
       case 'hostKey':
       case 'jumpHostKey':
+      // A changed host key: the same explicit decision channel, but the event
+      // also carries the previously trusted fingerprint (previousFingerprint).
+      case 'hostKeyChanged':
+      case 'jumpHostKeyChanged':
         var accepted = false;
         try {
           accepted = await confirmHostKey?.call(event) ?? false;
         } finally {
           // A failed UI confirmation must reject, not leave the remote handshake
-          // waiting forever with its security-confirmation timeout paused.
+          // waiting forever with its security-confirmation timeout paused. A
+          // changed key without a visible confirmation is therefore blocked.
           if (!_disposed) {
             await backend.hostKey(value, event.requestId, accepted);
           }

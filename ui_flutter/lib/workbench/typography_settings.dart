@@ -255,7 +255,7 @@ class _TypographySettingsPanelState extends State<TypographySettingsPanel> {
     try {
       if (!await _confirm(
         '删除本机导入字体？',
-        '${font.label}\n原始字体文件不会删除。全局和所有主机覆盖中使用此字体的设置将恢复内置 JetBrains Mono，其他排版参数保持。若全局正在使用此字体，通用内置字体预设也会恢复 JetBrains Mono，并参加已配置的加密同步。',
+        '${font.label}\n原始字体文件不会删除。全局和所有主机覆盖中使用此字体的设置将恢复内置 JetBrains Mono，其他排版参数保持。若全局正在使用此字体，内置字体预设也会恢复 JetBrains Mono；只改本机，不影响其他设备。',
       )) {
         return;
       }
@@ -339,7 +339,8 @@ class _TypographySettingsPanelState extends State<TypographySettingsPanel> {
         ],
         const SizedBox(height: 8),
         const Text('支持内置、系统和 TTF / OTF 字体。非等宽字体可能裁切。'),
-        if (!_host) const Text('通用排版参与加密同步；字体文件、本机映射和主机覆盖不同步。'),
+        if (!_host)
+          const Text('字体与排版按设备分别记忆：桌面和安卓互不同步，云同步不携带；完整加密备份包含本机字体文件、映射和主机覆盖。'),
         const Text('Nerd 预设含 1111 个已许可符号；更多符号可导入字体。'),
         Align(
           alignment: Alignment.centerLeft,

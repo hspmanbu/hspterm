@@ -18,6 +18,10 @@ struct Slot {
     port: u16,
     identity: String,
     jump: bool,
+    /// The trusted record this slot was prepared from. `Some` means the route
+    /// already had a pin: only a changed-key confirmation may replace it, and
+    /// only with the fingerprint the policy was prepared with.
+    pinned: Option<String>,
 }
 struct Active {
     id: u64,
@@ -117,7 +121,20 @@ impl Verification {
         );
         let slot = Self::slot(&guard, &request).context("原连接指纹请求已取消或失效")?;
         if accept {
-            crate::api::remember_host_key(v, &slot.identity, &request.key.sha256)?;
+            match (&slot.pinned, &request.previous) {
+                // First trust of this route: a different key confirmed by another
+                // connection in the meantime still wins.
+                (None, None) => {
+                    crate::api::remember_host_key(v, &slot.identity, &request.key.sha256)?
+                }
+                // Changed key: only this slot's own stored pin may be replaced,
+                // and only if the record still holds exactly that pin.
+                (Some(stored), Some(previous)) => {
+                    anyhow::ensure!(stored == previous, "主机指纹请求与原连接的信任记录不匹配");
+                    crate::api::replace_host_key(v, &slot.identity, previous, &request.key.sha256)?
+                }
+                _ => anyhow::bail!("主机指纹请求与原连接的信任记录不匹配"),
+            }
         }
         request
             .decision
@@ -178,9 +195,6 @@ impl Scope {
         } else {
             active.vault_scope = Some(v.instance_id().to_owned());
         }
-        if let Some(sha256) = pinned {
-            return Ok(HostKeyPolicy::Pinned { sha256 });
-        }
         anyhow::ensure!(active.slots.len() < 2, "主机指纹验证槽已用完");
         let tag = NEXT.fetch_add(1, Ordering::Relaxed);
         active.slots.push(Slot {
@@ -189,10 +203,21 @@ impl Scope {
             port,
             identity,
             jump,
+            pinned: pinned.clone(),
         });
-        Ok(HostKeyPolicy::ConfirmTagged {
-            requests,
-            context: tag,
+        Ok(match pinned {
+            // A trusted route keeps its slot: a changed key must reach the same
+            // record for an explicit decision, exactly like a first trust. The
+            // core never accepts the change on its own.
+            Some(sha256) => HostKeyPolicy::PinnedConfirm {
+                sha256,
+                requests,
+                context: tag,
+            },
+            None => HostKeyPolicy::ConfirmTagged {
+                requests,
+                context: tag,
+            },
         })
     }
 }
@@ -238,6 +263,7 @@ mod tests {
                 algorithm: "ssh-ed25519".into(),
                 sha256: "SHA256:synthetic-old".into(),
             },
+            previous: None,
             decision,
         };
         assert_eq!(state.is_jump(&request), Some(false));
@@ -294,6 +320,7 @@ mod tests {
                     algorithm: "ssh-ed25519".into(),
                     sha256: "SHA256:synthetic-key".into(),
                 },
+                previous: None,
                 decision,
             };
             assert_eq!(state.is_jump(&request), Some(jump));
@@ -365,6 +392,7 @@ mod tests {
                     algorithm: "ssh-ed25519".into(),
                     sha256: "SHA256:synthetic".into(),
                 },
+                previous: None,
                 decision,
             };
             assert!(state.answer(vault, request, true).is_err());
@@ -386,6 +414,7 @@ mod tests {
                             algorithm: "ssh-ed25519".into(),
                             sha256: "SHA256:synthetic".into()
                         },
+                        previous: None,
                         decision
                     },
                     true
@@ -394,6 +423,155 @@ mod tests {
         );
         assert!(response.await.is_err());
         assert!(first.get("trust-original").unwrap().is_none());
+        drop(attempt);
+        session.shutdown();
+        session.wait_closed().await;
+    }
+
+    fn request(
+        context: u64,
+        sha256: &str,
+        previous: Option<&str>,
+    ) -> (HostKeyRequest, oneshot::Receiver<bool>) {
+        let (decision, response) = oneshot::channel();
+        (
+            HostKeyRequest {
+                context: Some(context),
+                key: HostKey {
+                    address: "10.0.0.1".into(),
+                    port: 22,
+                    algorithm: "ssh-ed25519".into(),
+                    sha256: sha256.into(),
+                },
+                previous: previous.map(str::to_owned),
+                decision,
+            },
+            response,
+        )
+    }
+    #[tokio::test]
+    async fn changed_key_replaces_exactly_the_pinned_route_record_after_explicit_confirmation_only()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = hspterm_storage_sync::Vault::create(&dir.path().join("v"), b"synthetic-master")
+            .unwrap();
+        v.put("trust-jump-route", b"SHA256:stored-old").unwrap();
+        v.put("trust-unrelated", b"SHA256:stored-old").unwrap();
+        let (session, _) = ManagedSession::new(Size::new(80, 24).unwrap(), 0).unwrap();
+        let session = Arc::new(session);
+        let state = Arc::new(Verification::default());
+        let (tx, _) = mpsc::channel(4);
+        let attempt = state.begin(session.clone()).unwrap();
+        let scope = attempt.scope();
+        // A trusted route is offered as a confirmable pin, not a hard block, and
+        // the fingerprint is the one the record held when preparation ran.
+        let HostKeyPolicy::PinnedConfirm {
+            sha256, context, ..
+        } = scope
+            .policy(
+                &mut v,
+                "10.0.0.1",
+                22,
+                "trust-jump-route".into(),
+                true,
+                tx.clone(),
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(sha256, "SHA256:stored-old");
+        // Rejection leaves the stored pin untouched: the next attempt is blocked
+        // again and asks again; the change is never trusted on its own.
+        let (rejected, response) = request(context, "SHA256:changed", Some("SHA256:stored-old"));
+        assert_eq!(state.is_jump(&rejected), Some(true));
+        state.answer(&mut v, rejected, false).unwrap();
+        assert!(!response.await.unwrap());
+        assert_eq!(
+            v.get("trust-jump-route").unwrap().unwrap().as_slice(),
+            b"SHA256:stored-old"
+        );
+        // A changed-key answer must name the pin this slot was prepared with.
+        for (previous, accept) in [(Some("SHA256:other-pin"), true), (None, true)] {
+            let (mismatch, response) = request(context, "SHA256:changed", previous);
+            assert!(state.answer(&mut v, mismatch, accept).is_err());
+            assert!(response.await.is_err());
+        }
+        assert_eq!(
+            v.get("trust-jump-route").unwrap().unwrap().as_slice(),
+            b"SHA256:stored-old"
+        );
+        // Explicit confirmation replaces that one record; nothing else moves.
+        let (accepted, response) = request(context, "SHA256:changed", Some("SHA256:stored-old"));
+        state.answer(&mut v, accepted, true).unwrap();
+        assert!(response.await.unwrap());
+        assert_eq!(
+            v.get("trust-jump-route").unwrap().unwrap().as_slice(),
+            b"SHA256:changed"
+        );
+        assert_eq!(
+            v.get("trust-unrelated").unwrap().unwrap().as_slice(),
+            b"SHA256:stored-old"
+        );
+        drop(attempt);
+        // The next attempt through the same route no longer blocks or asks.
+        let attempt = state.begin(session.clone()).unwrap();
+        let HostKeyPolicy::PinnedConfirm { sha256, .. } = attempt
+            .scope()
+            .policy(&mut v, "10.0.0.1", 22, "trust-jump-route".into(), true, tx)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(sha256, "SHA256:changed");
+        drop(attempt);
+        session.shutdown();
+        session.wait_closed().await;
+    }
+    #[tokio::test]
+    async fn trusted_jump_and_target_both_keep_slots_and_a_third_route_is_still_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = hspterm_storage_sync::Vault::create(&dir.path().join("v"), b"synthetic-master")
+            .unwrap();
+        v.put("trust-jump-host", b"SHA256:jump").unwrap();
+        let (session, _) = ManagedSession::new(Size::new(80, 24).unwrap(), 0).unwrap();
+        let session = Arc::new(session);
+        let state = Arc::new(Verification::default());
+        let (tx, _) = mpsc::channel(2);
+        let attempt = state.begin(session.clone()).unwrap();
+        let scope = attempt.scope();
+        assert!(matches!(
+            scope
+                .policy(
+                    &mut v,
+                    "bastion.invalid",
+                    22,
+                    "trust-jump-host".into(),
+                    true,
+                    tx.clone()
+                )
+                .unwrap(),
+            HostKeyPolicy::PinnedConfirm { .. }
+        ));
+        assert!(matches!(
+            scope
+                .policy(
+                    &mut v,
+                    "10.0.0.1",
+                    22,
+                    "trust-jump-target".into(),
+                    false,
+                    tx.clone()
+                )
+                .unwrap(),
+            HostKeyPolicy::ConfirmTagged { .. }
+        ));
+        assert!(
+            scope
+                .policy(&mut v, "third.invalid", 22, "trust-third".into(), false, tx)
+                .is_err(),
+            "two trusted/untrusted routes still consume the two slots"
+        );
         drop(attempt);
         session.shutdown();
         session.wait_closed().await;

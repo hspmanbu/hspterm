@@ -4,6 +4,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hspterm/app_notice.dart';
+import 'package:hspterm/platform/android_file.dart';
 import 'package:hspterm/platform/local_storage.dart';
 import 'package:hspterm/platform/touch_shell.dart';
 import 'package:hspterm/prototype/app.dart';
@@ -424,6 +425,181 @@ void main() {
       m.dispose();
     },
   );
+
+  testWidgets(
+    'Android 11+: first use offers 去设置 plus the directory fallback; back from settings with the grant, the root and a first-level folder browse',
+    (tester) => onAndroid(() async {
+      androidSafOverride = true;
+      addTearDown(() => androidSafOverride = null);
+      final backend = _AllFilesMemory();
+      addTearDown(() => backend.storage.deleteSync(recursive: true));
+      final m = WorkbenchModel()..demo();
+      m.localStore = LocalFilesController(backend: backend);
+      await mount(tester, m);
+      // Nothing granted yet: the settings page is the primary offer, the
+      // SAF picker (which cannot pick the root) the fallback.
+      expect(
+        find.byKey(const ValueKey('local-files-grant-hint')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('所有文件访问权限'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('local-files-all-files-access')),
+        findsOneWidget,
+      );
+      expect(find.text('授权单个目录'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const ValueKey('local-files-all-files-access')),
+      );
+      await tester.pumpAndSettle();
+      expect(backend.requested, 1);
+      // Back without the grant: the offer stays, nothing changed.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('local-files-grant-hint')),
+        findsOneWidget,
+      );
+      // The user turned it on in the settings page and came back.
+      backend.access = AllFilesAccess(
+        supported: true,
+        granted: true,
+        root: backend.storage.path,
+      );
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('local-files-grant-hint')),
+        findsNothing,
+      );
+      expect(m.localStore.directory?.root.kind, LocalRootKind.storage);
+      expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('local-current-root')))
+            .data,
+        '内部存储',
+      );
+      expect(row('Download'), findsOneWidget);
+      expect(row('notes.txt'), findsOneWidget);
+      // A first-level folder opens like any other.
+      await tester.tapAt(
+        rowPoint(tester, row('Download')),
+        kind: PointerDeviceKind.touch,
+      );
+      await tester.pumpAndSettle();
+      expect(m.localStore.directory?.relative, 'Download');
+      expect(m.localStore.directory?.path, '${backend.storage.path}/Download');
+      expect(
+        find.byKey(const ValueKey('local-parent-directory')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('local-up')));
+      await tester.pumpAndSettle();
+      expect(m.localStore.directory?.relative, isEmpty);
+      // The roots menu names both locations (the header shows the current
+      // one too); switching back to the app root is one tap.
+      await tester.tap(find.byKey(const ValueKey('local-roots')));
+      await tester.pumpAndSettle();
+      expect(find.text('应用内部存储'), findsWidgets);
+      expect(find.text('内部存储'), findsNWidgets(2));
+      await tester.tap(find.text('应用内部存储').last);
+      await tester.pumpAndSettle();
+      expect(m.localStore.directory?.root.kind, LocalRootKind.app);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android 10 and below: first use offers only the directory picker',
+    (tester) => onAndroid(() async {
+      androidSafOverride = true;
+      addTearDown(() => androidSafOverride = null);
+      final backend = _AllFilesMemory()
+        ..access = const AllFilesAccess(supported: false, granted: false);
+      addTearDown(() => backend.storage.deleteSync(recursive: true));
+      final m = WorkbenchModel()..demo();
+      m.localStore = LocalFilesController(backend: backend);
+      await mount(tester, m);
+      expect(
+        find.byKey(const ValueKey('local-files-grant-hint')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('请授权一个目录'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('local-files-all-files-access')),
+        findsNothing,
+      );
+      expect(find.text('授权目录'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('local-roots')));
+      await tester.pumpAndSettle();
+      expect(find.text('内部存储'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+}
+
+/// A phone whose "所有文件访问权限" the test flips; the shared-storage
+/// root maps to a real host directory so the panel lists real files.
+class _AllFilesMemory extends MemoryLocalStorage {
+  final storage = Directory.systemTemp.createTempSync('hspterm-all-files-');
+  AllFilesAccess access = const AllFilesAccess(supported: true, granted: false);
+  int requested = 0;
+  _AllFilesMemory() {
+    Directory('${storage.path}/Download').createSync();
+    File('${storage.path}/notes.txt').writeAsStringSync('n');
+  }
+  @override
+  LocalRoot get appRoot => LocalRoot(
+    id: 'app',
+    name: '应用内部存储',
+    kind: LocalRootKind.app,
+    path: storage.path,
+  );
+  @override
+  Future<AllFilesAccess> allFilesAccess() async => access;
+  @override
+  Future<bool> requestAllFilesAccess() async {
+    requested++;
+    return true;
+  }
+
+  @override
+  Future<List<LocalRoot>> roots() async => [
+    appRoot,
+    if (access.granted)
+      LocalRoot(
+        id: 'storage',
+        name: '内部存储',
+        kind: LocalRootKind.storage,
+        path: access.root,
+      ),
+  ];
+
+  /// Like the phone with the grant: the directories are read by path.
+  @override
+  Future<List<LocalEntry>> list(LocalDirectory directory) async {
+    final path = directory.path;
+    if (path == null) return super.list(directory);
+    return [
+      for (final entity in Directory(path).listSync(followLinks: false))
+        if (entity is Directory)
+          LocalEntry(
+            name: entity.uri.pathSegments.where((s) => s.isNotEmpty).last,
+            directory: true,
+            path: entity.path,
+          )
+        else if (entity is File)
+          LocalEntry(
+            name: entity.uri.pathSegments.where((s) => s.isNotEmpty).last,
+            directory: false,
+            path: entity.path,
+          ),
+    ];
+  }
 }
 
 /// Memory store whose roots map to real host directories, like the phone's

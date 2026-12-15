@@ -89,30 +89,42 @@ class _TerminalPageState extends State<TerminalPage> {
     unawaited(terminal.start().catchError(terminal.report));
   }
 
-  Future<bool> _hostKey(rust.BridgeEvent event) async =>
-      mounted &&
-      (await showAppDialog<bool>(
-            context: context,
-            barrierDismissible: false,
-            builder: (context) => AlertDialog(
-              scrollable: true,
-              title: const Text('首次连接：确认 SSH 主机指纹'),
-              content: SelectableText(
-                '${event.detail}\n\n${event.text}\n\n请通过可信途径核对。确认后加密保存，后续指纹变化将阻止连接。',
+  Future<bool> _hostKey(rust.BridgeEvent event) async {
+    // A changed key arrives with the fingerprint that was trusted before; it is
+    // shown beside the presented one and is never trusted without a choice.
+    final changed =
+        event.previousFingerprint != null ||
+        event.kind == 'hostKeyChanged' ||
+        event.kind == 'jumpHostKeyChanged';
+    final previous = event.previousFingerprint ?? '（原信任记录不可用）';
+    return mounted &&
+        (await showAppDialog<bool>(
+              context: context,
+              barrierDismissible: false,
+              builder: (context) => AlertDialog(
+                scrollable: true,
+                title: Text(changed ? '主机密钥已变化：确认新指纹' : '首次连接：确认 SSH 主机指纹'),
+                content: SelectableText(
+                  changed
+                      ? '${event.detail}\n\n此前信任的指纹：\n$previous\n现在呈现的指纹：\n${event.text}\n\n两次指纹不同。可能是服务器重装或更换了主机密钥，也可能是中间人攻击。请通过可信途径核对后再决定。确认后新指纹将替换原信任记录并继续本次连接；拒绝则保持阻止，原记录不变。'
+                      : '${event.detail}\n\n${event.text}\n\n请通过可信途径核对。确认后加密保存，后续指纹变化将阻止连接。',
+                ),
+                actions: [
+                  TextButton(
+                    autofocus: true,
+                    onPressed: () => Navigator.pop(context, false),
+                    child: Text(changed ? '阻止连接' : '拒绝'),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(context, true),
+                    child: Text(changed ? '已核对，信任新密钥' : '信任并保存'),
+                  ),
+                ],
               ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(context, false),
-                  child: const Text('拒绝'),
-                ),
-                FilledButton(
-                  onPressed: () => Navigator.pop(context, true),
-                  child: const Text('信任并保存'),
-                ),
-              ],
-            ),
-          )) ==
-          true;
+            )) ==
+            true;
+  }
+
   Future<void> _unlock() async {
     final directory = await getApplicationSupportDirectory();
     final path = '${directory.path}${Platform.pathSeparator}hspterm.vault';

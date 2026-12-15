@@ -251,6 +251,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   HostProxyConfig dco_decode_host_proxy_config(dynamic raw);
 
   @protected
+  HostTrustRecords dco_decode_host_trust_records(dynamic raw);
+
+  @protected
   int dco_decode_i_32(dynamic raw);
 
   @protected
@@ -861,6 +864,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   HostProxyConfig sse_decode_host_proxy_config(SseDeserializer deserializer);
+
+  @protected
+  HostTrustRecords sse_decode_host_trust_records(SseDeserializer deserializer);
 
   @protected
   int sse_decode_i_32(SseDeserializer deserializer);
@@ -1656,6 +1662,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_host_proxy_config(
     HostProxyConfig self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_host_trust_records(
+    HostTrustRecords self,
     SseSerializer serializer,
   );
 

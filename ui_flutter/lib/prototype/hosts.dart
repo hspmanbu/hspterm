@@ -73,6 +73,10 @@ class HostManagerState extends State<HostManager> {
   Timer? _draftTimer;
   Future<void> _draftTail = Future.value();
   bool _saving = false, _secretEdited = false, _credentialSet = false;
+
+  /// Mask toggle for the private-key box; the stored text is shown by default
+  /// after generate/import so the user sees it landed.
+  bool _hideSecret = false;
   bool _preparingSave = false, _importOpen = false, _orderingOpen = false;
   bool _bulkOpen = false;
   bool _directDropping = false;
@@ -171,6 +175,7 @@ class HostManagerState extends State<HostManager> {
     saveError = null;
     secret.clear();
     passphrase.clear();
+    _hideSecret = false;
     name.text = h?.name ?? '';
     address.text = h?.address ?? '';
     user.text = h?.user ?? '';
@@ -261,6 +266,7 @@ class HostManagerState extends State<HostManager> {
     secret.clear();
     passphrase.clear();
     _secretEdited = false;
+    _hideSecret = false;
     final previous =
         m.recoveredDraft(editingId!) ??
         m.hosts.where((h) => h.id == editingId).firstOrNull;
@@ -339,11 +345,14 @@ class HostManagerState extends State<HostManager> {
       }
       if (!mounted) return false;
     }
+    // Only a newly provided secret is sent; the stored copy displayed after
+    // generate/import is kept as is, so a passphrase alone still needs the key.
+    final outgoingSecret = _secret;
     if (!m.isMock &&
         auth == '私钥' &&
         passphrase.text.isNotEmpty &&
-        secret.text.isEmpty) {
-      setState(() => saveError = '修改私钥口令时请重新提供私钥内容；原有凭据尚未修改。');
+        (outgoingSecret == null || outgoingSecret.isEmpty)) {
+      setState(() => saveError = '修改私钥口令时请重新提供私钥内容（重新粘贴或修改上方内容）；原有凭据尚未修改。');
       return false;
     }
     if (!(_form.currentState?.validate() ?? false)) {
@@ -702,6 +711,62 @@ class HostManagerState extends State<HostManager> {
     }
   }
 
+  /// Forgets every stored host-key trust record of the current saved host: its
+  /// direct pin and the pins of routes that reach it through jump hosts. The
+  /// next connection goes through the first-trust confirmation again.
+  Future<void> forgetTrust() async {
+    final model = m;
+    if (model is! LiveWorkbenchModel || !mounted) return;
+    final host = model.hosts.where((h) => h.id == editingId).firstOrNull;
+    if (host == null) return;
+    rust.HostTrustRecords records;
+    try {
+      records = await model.hostTrust(host);
+    } catch (error) {
+      if (mounted) {
+        notice(context, '读取信任记录失败：$error', level: AppNoticeLevel.error);
+      }
+      return;
+    }
+    if (!mounted) return;
+    if (!records.direct && records.routes == 0) {
+      notice(context, '该主机没有已保存的信任记录', level: AppNoticeLevel.warning);
+      return;
+    }
+    final scope = [
+      if (records.direct) '直连信任记录',
+      if (records.routes > 0) '经跳板连接它的 ${records.routes} 条路线信任记录',
+    ].join('和');
+    if (!await confirm(
+          context,
+          '忘记此主机的信任记录？',
+          '${host.user}@${host.address}:${host.port}\n\n将删除该主机的$scope。下次连接（直连或经跳板）会重新进入首次信任流程，需要重新核对并确认服务器指纹；服务器密钥未变化时提示的指纹应与此前一致。已有连接不受影响，主机配置和凭据保留。',
+          accept: '删除信任记录',
+          danger: true,
+        ) ||
+        !mounted) {
+      return;
+    }
+    try {
+      final removed = await model.forgetHostTrust(host);
+      if (mounted) {
+        final text = [
+          if (removed.direct) '直连记录',
+          if (removed.routes > 0) '${removed.routes} 条路线记录',
+        ].join('、');
+        notice(
+          context,
+          text.isEmpty ? '没有可删除的信任记录' : '已忘记：$text',
+          level: AppNoticeLevel.success,
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        notice(context, '删除信任记录失败：$error', level: AppNoticeLevel.error);
+      }
+    }
+  }
+
   Future<void> delete() async {
     if (selected.isEmpty || !await canLeave() || !mounted) return;
     if (await confirm(
@@ -993,7 +1058,7 @@ class HostManagerState extends State<HostManager> {
             ),
             const SizedBox(height: 12),
             const Text(
-              '将公钥配置到目标服务器后才可用于认证。私钥保存在本机加密库；本窗口不显示私钥。',
+              '整行公钥（含末尾注释）可直接复制到服务器的 authorized_keys。私钥保存在本机加密库；主机表单里显示的是刚存入的那份内容。',
               style: TextStyle(fontSize: 11),
             ),
           ],
@@ -1002,9 +1067,13 @@ class HostManagerState extends State<HostManager> {
       actions: [
         TextButton(onPressed: () => Navigator.pop(c), child: const Text('关闭')),
         FilledButton(
+          key: const ValueKey('copy-public-key'),
+          // The bridge returns the whole line, comment included; copy it as is.
           onPressed: () async {
-            await Clipboard.setData(ClipboardData(text: key.publicKey));
-            if (c.mounted) notice(c, '公钥已复制');
+            final line = key.publicKey;
+            await Clipboard.setData(ClipboardData(text: line));
+            if (!c.mounted) return;
+            notice(c, line.split(' ').length > 2 ? '公钥已复制（含末尾注释）' : '公钥已复制');
           },
           child: const Text('复制公钥'),
         ),
@@ -1058,7 +1127,7 @@ class HostManagerState extends State<HostManager> {
       return;
     }
     if (!mounted) return;
-    String? path;
+    String? path, comment;
     if (!generate) {
       XFile? selected;
       try {
@@ -1071,6 +1140,9 @@ class HostManagerState extends State<HostManager> {
       }
       if (selected == null || !mounted) return;
       path = selected.path;
+    } else {
+      comment = await _askKeyComment();
+      if (comment == null || !mounted) return;
     }
     setState(() {
       _saving = true;
@@ -1084,6 +1156,7 @@ class HostManagerState extends State<HostManager> {
           snapshot(),
           path: path,
           passphrase: passphrase.text.isEmpty ? null : passphrase.text,
+          comment: comment,
         );
       } on KeyPreparationRefreshFailure catch (error) {
         result = error.saved;
@@ -1093,8 +1166,12 @@ class HostManagerState extends State<HostManager> {
         setState(() {
           _credentialSet = true;
           _secretEdited = false;
-          secret.clear();
+          // Show the private text that was just stored instead of a blank
+          // box. It is display only: `_secret` stays null until the user
+          // edits, so save/draft keep the vault copy rather than re-sending.
+          secret.text = result?.privateKey ?? '';
           passphrase.clear();
+          _hideSecret = false;
           dirty = true;
         });
       }
@@ -1104,6 +1181,17 @@ class HostManagerState extends State<HostManager> {
       if (mounted) setState(() => _saving = false);
     }
     if (mounted && result != null) await _showPublicKey(result);
+  }
+
+  /// Asks for the comment written at the end of the public key before a key
+  /// is generated. The host's login name is the suggestion (never a fixed
+  /// "root"); blank means no comment, null cancels the generation.
+  Future<String?> _askKeyComment() {
+    final suggestion = user.text.trim();
+    return showAppDialog<String>(
+      context: context,
+      builder: (_) => _KeyCommentDialog(initial: suggestion),
+    );
   }
 
   Future<void> _publicKey() async {
@@ -1158,17 +1246,28 @@ class HostManagerState extends State<HostManager> {
   List<Widget> credentialFields() => [
     const SizedBox(height: 12),
     Text(
-      _credentialSet ? '已保存加密凭据；留空保留。输入新内容可替换。' : '凭据将仅保存到加密配置库。',
+      auth == '私钥' && _credentialSet && secret.text.isNotEmpty
+          ? '凭据已写入加密库；框内是刚生成或导入的私钥内容，可点“隐藏”遮罩。未改动则保存时保留原凭据。'
+          : _credentialSet
+          ? '已保存加密凭据；留空保留。输入新内容可替换。'
+          : '凭据将仅保存到加密配置库。',
       style: const TextStyle(fontSize: 11),
     ),
     const SizedBox(height: 10),
     TextField(
       key: const ValueKey('host-secret'),
       controller: secret,
-      obscureText: auth != '私钥',
-      maxLines: auth == '私钥' ? 5 : 1,
+      obscureText: auth != '私钥' || _hideSecret,
+      maxLines: auth == '私钥' && !_hideSecret ? 5 : 1,
       decoration: InputDecoration(
         labelText: auth == '私钥' ? 'OpenSSH 私钥内容' : '密码',
+        suffixIcon: auth == '私钥'
+            ? TextButton(
+                key: const ValueKey('host-secret-visibility'),
+                onPressed: () => setState(() => _hideSecret = !_hideSecret),
+                child: Text(_hideSecret ? '显示' : '隐藏'),
+              )
+            : null,
       ),
       onChanged: (_) {
         _secretEdited = true;
@@ -2312,6 +2411,13 @@ class HostManagerState extends State<HostManager> {
                                   if (dirty)
                                     const DeskBadge('未保存', color: Desk.warning),
                                   const SizedBox(width: 6),
+                                  if (!m.isMock && !_newRecord)
+                                    Tool(
+                                      Icons.shield_outlined,
+                                      '忘记此主机的信任记录',
+                                      forgetTrust,
+                                      key: const ValueKey('forget-host-trust'),
+                                    ),
                                   Tool(
                                     Icons.copy_outlined,
                                     '复制主机',
@@ -2486,6 +2592,62 @@ class _KeyExportPasswordDialogState extends State<_KeyExportPasswordDialog> {
           Navigator.pop(context, password);
         },
         child: const Text('选择文件并导出'),
+      ),
+    ],
+  );
+}
+
+/// Asks for the comment appended to a public key before it is generated.
+/// Returns the trimmed text (blank = no comment); null cancels. The route owns
+/// the controller through its closing animation, like the export dialog.
+class _KeyCommentDialog extends StatefulWidget {
+  const _KeyCommentDialog({required this.initial});
+  final String initial;
+  @override
+  State<_KeyCommentDialog> createState() => _KeyCommentDialogState();
+}
+
+class _KeyCommentDialogState extends State<_KeyCommentDialog> {
+  late final comment = TextEditingController(text: widget.initial);
+  @override
+  void dispose() {
+    comment.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
+    title: const Text('生成 Ed25519 密钥：公钥注释'),
+    content: SizedBox(
+      width: 420,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            '注释写在公钥一行末尾（如 用户名@主机），只是备注，方便在服务器 authorized_keys 里辨认，不影响认证；可以留空。',
+          ),
+          const SizedBox(height: 14),
+          TextField(
+            key: const ValueKey('key-comment'),
+            controller: comment,
+            autofocus: true,
+            decoration: const InputDecoration(labelText: '公钥注释（可空）'),
+            onSubmitted: (value) => Navigator.pop(context, value.trim()),
+          ),
+        ],
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('取消'),
+      ),
+      FilledButton(
+        key: const ValueKey('key-comment-accept'),
+        onPressed: () => Navigator.pop(context, comment.text.trim()),
+        child: const Text('生成密钥'),
       ),
     ],
   );

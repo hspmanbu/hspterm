@@ -19,10 +19,13 @@ import 'touch_downloads.dart';
 
 /// The "本地文件" pane: the SFTP panel's list (columns, sort, filter,
 /// long-press multi-select with an action bar) over the phone's own storage
-/// — the app's directory and the folders authorized through the Storage
-/// Access Framework — plus the transfer queue page and the download line
-/// the SFTP pane has. Nothing here connects anything: "发送到 SFTP" hands
-/// the resolved local paths to the focused session's queue.
+/// — the app's directory, the whole shared storage under Android 11+
+/// "所有文件访问权限" (the panel sends the user to the system settings page
+/// for it on first use), and the folders authorized through the Storage
+/// Access Framework as the fallback — plus the transfer queue page and the
+/// download line the SFTP pane has. Nothing here connects anything:
+/// "发送到 SFTP" hands the resolved local paths to the focused session's
+/// queue.
 class LocalFilesSidebar extends StatelessWidget {
   const LocalFilesSidebar({super.key, required this.model, this.queueBuilder});
   final WorkbenchModel model;
@@ -98,7 +101,11 @@ class LocalFilesPanel extends StatefulWidget {
   State<LocalFilesPanel> createState() => _LocalFilesPanelState();
 }
 
-class _LocalFilesPanelState extends State<LocalFilesPanel> {
+/// The panel watches the app lifecycle on Android: "去设置" opens the
+/// permission page as another activity, and the grant is picked up when
+/// the user comes back.
+class _LocalFilesPanelState extends State<LocalFilesPanel>
+    with WidgetsBindingObserver {
   WorkbenchModel get m => widget.model;
   LocalFilesController get store => m.localStore;
   final _fileMenu = MenuController();
@@ -125,7 +132,15 @@ class _LocalFilesPanelState extends State<LocalFilesPanel> {
   @override
   void initState() {
     super.initState();
+    // Desktop has no settings page to return from; only Android resumes
+    // with a permission that may have changed.
+    if (androidSafSupported) WidgetsBinding.instance.addObserver(this);
     _start();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) run(store.resumed());
   }
 
   Future<void> _start() async {
@@ -140,6 +155,7 @@ class _LocalFilesPanelState extends State<LocalFilesPanel> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _filter.dispose();
     _horizontal.dispose();
     _vertical.dispose();
@@ -722,8 +738,16 @@ class _LocalFilesPanelState extends State<LocalFilesPanel> {
     final parts =
         directory?.relative.split('/').where((s) => s.isNotEmpty).toList() ??
         const <String>[];
-    final grantHint =
+    // First use on a phone: only the app's own storage is visible until
+    // the user opens the rest. Android 11+ has the settings page for
+    // "所有文件访问权限" (the shared-storage root and its first-level
+    // folders; the SAF picker refuses both); the directory picker stays as
+    // the fallback there and is the only way on Android 10 and below.
+    final firstUse =
         androidSafSupported && store.ready && store.roots.length <= 1;
+    final accessHint =
+        firstUse && store.access.supported && !store.access.granted;
+    final grantHint = firstUse && !accessHint;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -770,12 +794,13 @@ class _LocalFilesPanelState extends State<LocalFilesPanel> {
                         value: root,
                         child: Row(
                           children: [
-                            Icon(
-                              root.kind == LocalRootKind.app
-                                  ? Icons.phone_android_outlined
-                                  : Icons.folder_shared_outlined,
-                              size: 15,
-                            ),
+                            Icon(switch (root.kind) {
+                              LocalRootKind.app => Icons.phone_android_outlined,
+                              LocalRootKind.storage =>
+                                Icons.sd_storage_outlined,
+                              LocalRootKind.tree =>
+                                Icons.folder_shared_outlined,
+                            }, size: 15),
                             const SizedBox(width: 8),
                             Expanded(
                               child: Text(
@@ -853,39 +878,70 @@ class _LocalFilesPanelState extends State<LocalFilesPanel> {
             ),
           ),
         // First use on a phone: only the app's own storage is visible
-        // until a folder is authorized. Offer the system picker; the
-        // grant persists and the folder becomes a root.
-        if (grantHint)
+        // until more is opened. Android 11+: "去设置" sends the user to the
+        // system page for "所有文件访问权限" (the panel re-checks on resume);
+        // "授权单个目录" is the fallback. Android 10 and below: the SAF
+        // directory picker only.
+        if (accessHint || grantHint)
           Container(
             key: const ValueKey('local-files-grant-hint'),
             margin: const EdgeInsets.fromLTRB(8, 4, 8, 2),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            padding: const EdgeInsets.fromLTRB(10, 6, 4, 0),
             decoration: BoxDecoration(
               color: Theme.of(context).colorScheme.surfaceContainerHighest
                   .withValues(alpha: .5),
               borderRadius: BorderRadius.circular(6),
             ),
-            child: Row(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Icon(
-                  Icons.folder_shared_outlined,
-                  size: 16,
-                  color: Theme.of(context).colorScheme.primary,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    '要浏览手机存储（如 Download），请授权一个目录；授权长期有效，可随时取消。',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                Row(
+                  children: [
+                    Icon(
+                      accessHint
+                          ? Icons.sd_storage_outlined
+                          : Icons.folder_shared_outlined,
+                      size: 16,
+                      color: Theme.of(context).colorScheme.primary,
                     ),
-                  ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        accessHint
+                            ? '要浏览手机存储的根目录和 Download 等一级目录，请在系统设置中开启"所有文件访问权限"。'
+                            : '要浏览手机存储（如 Download），请授权一个目录；授权长期有效，可随时取消。',
+                        key: const ValueKey('local-files-grant-text'),
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-                TextButton(
-                  key: const ValueKey('local-files-grant'),
-                  onPressed: () => run(store.addRoot()),
-                  child: const Text('授权目录', style: TextStyle(fontSize: 11)),
+                Wrap(
+                  spacing: 4,
+                  children: [
+                    if (accessHint)
+                      TextButton(
+                        key: const ValueKey('local-files-all-files-access'),
+                        onPressed: store.loading
+                            ? null
+                            : () => run(store.requestAllFilesAccess()),
+                        child: const Text(
+                          '去设置',
+                          style: TextStyle(fontSize: 11),
+                        ),
+                      ),
+                    TextButton(
+                      key: const ValueKey('local-files-grant'),
+                      onPressed: () => run(store.addRoot()),
+                      child: Text(
+                        accessHint ? '授权单个目录' : '授权目录',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -992,6 +1048,9 @@ class _LocalFilesPanelState extends State<LocalFilesPanel> {
                   if (s == 'release' && directory != null) {
                     run(_releaseRoot(directory.root));
                   }
+                  if (s == 'all-files-access') {
+                    run(store.requestAllFilesAccess());
+                  }
                   setState(() {
                     if (s == 'hidden') hidden = !hidden;
                     if (s == 'compact') compact = !compact;
@@ -999,6 +1058,17 @@ class _LocalFilesPanelState extends State<LocalFilesPanel> {
                   });
                 },
                 itemBuilder: (_) => [
+                  // Android 11+ without the grant (after first use, or
+                  // after the user declined it): the way back to the
+                  // settings page, which the panel re-checks on resume.
+                  if (androidSafSupported &&
+                      store.access.supported &&
+                      !store.access.granted)
+                    DeskMenuItem(
+                      value: 'all-files-access',
+                      key: const ValueKey('local-all-files-access'),
+                      child: const Text('开启"所有文件访问权限"…'),
+                    ),
                   if (androidSafSupported &&
                       directory != null &&
                       directory.root.kind == LocalRootKind.tree)

@@ -1721,6 +1721,14 @@ void main() {
           find.byKey(const ValueKey('generate-host-key')),
         );
         await tester.tap(find.byKey(const ValueKey('generate-host-key')));
+        // The comment prompt precedes generation; the typed text ends the
+        // public line. Nothing from the key itself is ever typed.
+        await pumpUntil(find.byKey(const ValueKey('key-comment-accept')));
+        await tester.enterText(
+          find.byKey(const ValueKey('key-comment')),
+          'gui-fixture',
+        );
+        await tester.tap(find.byKey(const ValueKey('key-comment-accept')));
         await pumpUntil(find.text('ssh-ed25519 公钥'));
         expect(
           (await rust.listHosts()).length,
@@ -1728,16 +1736,36 @@ void main() {
           reason: 'key generation only saves a draft',
         );
         expect((await rust.hostDrafts()).single.credentialSet, true);
-        expect(find.textContaining('-----BEGIN'), findsNothing);
+        expect(find.textContaining(' gui-fixture'), findsOneWidget);
+        // The form behind the dialog shows the stored private text, visibly;
+        // the dialog itself only carries the public line.
+        expect(
+          find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.textContaining('-----BEGIN'),
+          ),
+          findsNothing,
+        );
         await tester.tap(find.text('关闭').last);
+        await tester.pumpAndSettle();
+        final shownKey = tester.widget<TextField>(
+          find.byKey(const ValueKey('host-secret')),
+        );
+        expect(
+          shownKey.controller!.text,
+          startsWith('-----BEGIN OPENSSH PRIVATE KEY-----'),
+        );
+        expect(shownKey.obscureText, isFalse);
+        await tester.tap(find.byKey(const ValueKey('host-secret-visibility')));
         await tester.pumpAndSettle();
         expect(
           tester
               .widget<TextField>(find.byKey(const ValueKey('host-secret')))
-              .controller!
-              .text,
-          isEmpty,
+              .obscureText,
+          isTrue,
         );
+        await tester.tap(find.byKey(const ValueKey('host-secret-visibility')));
+        await tester.pumpAndSettle();
         // Drive the actual native GTK save/open dialogs in the private Xvfb
         // display. Only fixture paths are typed; key contents never enter UI.
         Future<Process> picker(String mode, String path) => Process.start(

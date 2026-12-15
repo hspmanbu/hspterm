@@ -9,10 +9,11 @@ import '../prototype/model.dart';
 /// cleanup: [finished] tasks never read their local source again.
 typedef TransferEnded = ({String id, bool finished});
 
-/// Browsing state of the "本地文件" panel: roots (the app's own storage plus
-/// the SAF directory grants), the current directory and its listing, the
-/// navigation history, and the cache copies uploads of URI-only documents go
-/// through. The panel renders it with the SFTP list's own row model.
+/// Browsing state of the "本地文件" panel: roots (the app's own storage, the
+/// shared storage under Android 11+ "所有文件访问权限", and the SAF directory
+/// grants), the current directory and its listing, the navigation history,
+/// and the cache copies uploads of URI-only documents go through. The panel
+/// renders it with the SFTP list's own row model.
 ///
 /// Nothing here connects anything or touches a remote; the panel feeds the
 /// resolved local paths to the workbench's transfer queue.
@@ -27,6 +28,10 @@ class LocalFilesController extends ChangeNotifier {
   String? error;
   final back = <LocalDirectory>[];
   final forward = <LocalDirectory>[];
+
+  /// Android 11+ "所有文件访问权限" as last queried; [AllFilesAccess.none]
+  /// until [refreshRoots] ran and wherever the setting does not exist.
+  AllFilesAccess access = AllFilesAccess.none;
 
   /// Document URI of every tree directory visited (by root and relative
   /// path): a SAF child query needs the parent's document, not its path.
@@ -72,10 +77,52 @@ class LocalFilesController extends ChangeNotifier {
   Future<void> refreshRoots() async {
     await _ensurePrepared();
     try {
+      access = await backend.allFilesAccess();
       roots = List.unmodifiable(await backend.roots());
       _notify();
     } catch (error) {
       _fail('无法读取本地存储位置：${describe(error)}');
+    }
+  }
+
+  /// The shared-storage root "所有文件访问权限" added to [roots], if any.
+  LocalRoot? get storageRoot {
+    for (final root in roots) {
+      if (root.kind == LocalRootKind.storage) return root;
+    }
+    return null;
+  }
+
+  /// "去设置": opens the system page for Android 11+ "所有文件访问权限".
+  /// The page is another activity, so the grant is picked up by [resumed]
+  /// when the user comes back. False when the device has no such page.
+  Future<bool> requestAllFilesAccess() async {
+    await _ensurePrepared();
+    try {
+      final opened = await backend.requestAllFilesAccess();
+      if (!opened) _fail('此设备没有"所有文件访问权限"的设置页');
+      return opened;
+    } catch (error) {
+      _fail('打开设置失败：${describe(error)}');
+      return false;
+    }
+  }
+
+  /// The app returned to the foreground: the user may have turned
+  /// "所有文件访问权限" on (or off) in the system settings since. A new
+  /// grant opens the shared-storage root at once; a revoked one leaves
+  /// no trace of it in the roots and returns a panel inside it to the app
+  /// root. Nothing happens where the setting does not exist.
+  Future<void> resumed() async {
+    if (!ready || !access.supported) return;
+    final current = await backend.allFilesAccess();
+    if (current.granted == access.granted) return;
+    await refreshRoots();
+    if (current.granted) {
+      final storage = storageRoot;
+      if (storage != null) await navigate(LocalDirectory(storage, ''));
+    } else if (directory?.root.kind == LocalRootKind.storage) {
+      await navigate(LocalDirectory(backend.appRoot, ''), remember: false);
     }
   }
 
@@ -254,8 +301,11 @@ class LocalFilesController extends ChangeNotifier {
     await navigate(current, remember: false);
   }
 
-  /// The system directory picker (`ACTION_OPEN_DOCUMENT_TREE`); the grant
-  /// is persisted by the native side, so the root survives restarts.
+  /// "授权目录": the system directory picker (`ACTION_OPEN_DOCUMENT_TREE`),
+  /// the fallback for a phone without "所有文件访问权限" (and the only way
+  /// on Android 10 and below). The grant is persisted by the native side, so
+  /// the root survives restarts — but the picker refuses the shared-storage
+  /// root and its first-level folders.
   Future<bool> addRoot() async {
     await _ensurePrepared();
     try {
@@ -270,8 +320,11 @@ class LocalFilesController extends ChangeNotifier {
     }
   }
 
+  /// Releases a SAF directory grant. The app root is the app's own; the
+  /// shared-storage root follows the system permission (revoke it in the
+  /// system settings, the panel notices on resume).
   Future<void> removeRoot(LocalRoot root) async {
-    if (root.kind == LocalRootKind.app) return;
+    if (root.kind != LocalRootKind.tree) return;
     try {
       await backend.releaseRoot(root);
     } catch (error) {

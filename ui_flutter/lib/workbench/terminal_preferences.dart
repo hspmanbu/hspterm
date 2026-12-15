@@ -29,18 +29,13 @@ class TerminalPreferencesValue {
     required this.cursor,
     required List<int> ansi,
     this.notifications = const TerminalNotificationSettings(),
-    Map<String, dynamic>? typography,
-  }) : ansi = List.unmodifiable(ansi),
-       typography = typography == null ? null : Map.unmodifiable(typography);
+  }) : ansi = List.unmodifiable(ansi);
   final int historyLines, foreground, background, cursor;
   final String shape;
   final bool blink, osc52, rightPaste, copySelection, pastePaths;
   final ImagePasteBinding imagePaste;
   final List<int> ansi;
   final TerminalNotificationSettings notifications;
-
-  /// Portable layout/bundled preset; device font names/files never enter this map.
-  final Map<String, dynamic>? typography;
   static const dark = [
     0x262b36,
     0xff6b6e,
@@ -115,7 +110,6 @@ class TerminalPreferencesValue {
       'ansi': ansi,
     },
     'notifications': notifications.toJson(),
-    if (typography != null) 'typography': typography,
   };
   factory TerminalPreferencesValue.parse(Map<String, dynamic> value) {
     bool exact(Map<String, dynamic> v, Set<String> keys) =>
@@ -132,6 +126,9 @@ class TerminalPreferencesValue {
           if (value.containsKey('image_paste_shortcut')) 'image_paste_shortcut',
           'colors',
           if (value.containsKey('notifications')) 'notifications',
+          // Legacy shared geometry from older records: validated so a corrupt
+          // value still fails closed, then dropped. Font/size are device-local
+          // (`typography_store.dart`) and never travel with these settings.
           if (value.containsKey('typography')) 'typography',
         }) ||
         value['version'] != 1) {
@@ -175,7 +172,6 @@ class TerminalPreferencesValue {
       background: colors['background'] as int,
       cursor: colors['cursor'] as int,
       ansi: (colors['ansi'] as List).cast<int>(),
-      typography: geometry,
       notifications: !value.containsKey('notifications')
           ? const TerminalNotificationSettings()
           : TerminalNotificationSettings.parse(
@@ -374,7 +370,6 @@ class _TerminalPreferencesPanelState extends State<TerminalPreferencesPanel> {
       background: colors[1],
       cursor: colors[2],
       ansi: colors.sublist(3),
-      typography: _source!.value.typography,
       notifications:
           _notificationEditor.currentState?.read() ??
           _source!.value.notifications,
@@ -414,10 +409,9 @@ class _TerminalPreferencesPanelState extends State<TerminalPreferencesPanel> {
       final original = source;
       final fresh = await widget.gateway.load();
       if (!mounted) return;
-      Map<String, Object?> editable(TerminalPreferencesSnapshot s) =>
-          Map<String, Object?>.from(s.value.toJson())..remove('typography');
       if (fresh.scope != original.scope ||
-          jsonEncode(editable(fresh)) != jsonEncode(editable(original))) {
+          jsonEncode(fresh.value.toJson()) !=
+              jsonEncode(original.value.toJson())) {
         setState(() => _error = '终端设置已由其他操作修改，请重新载入');
         return;
       }

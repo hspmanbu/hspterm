@@ -2570,16 +2570,21 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
     changed();
   }
 
-  KeyDetails _keyDetails(rust.HostKeyInfo key) =>
-      KeyDetails(key.publicKey, key.fingerprint, key.algorithm);
+  KeyDetails _keyDetails(rust.HostKeyInfo key) => KeyDetails(
+    key.publicKey,
+    key.fingerprint,
+    key.algorithm,
+    privateKey: key.privateKey,
+  );
   @override
   Future<KeyDetails> prepareKey(
     DemoHost host, {
     String? path,
     String? passphrase,
+    String? comment,
   }) async {
     final key = path == null
-        ? await store.generate(_record(host), passphrase)
+        ? await store.generate(_record(host), passphrase, comment: comment)
         : await store.importKey(_record(host), path, passphrase);
     final saved = _keyDetails(key);
     try {
@@ -2632,6 +2637,16 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
     }
     await super.deleteHosts(ids);
   }
+
+  /// Counts of host-key trust records about one saved host: its direct pin and
+  /// the pins of routes that reach it through saved jump hosts.
+  Future<rust.HostTrustRecords> hostTrust(DemoHost host) =>
+      store.hostTrust(host.id);
+
+  /// Deletes every host-key trust record about one saved host. The next
+  /// connection through those routes asks for a first-trust confirmation again.
+  Future<rust.HostTrustRecords> forgetHostTrust(DemoHost host) =>
+      store.forgetTrust(host.id);
 
   LiveTerminalSession _connected(TerminalSession session) {
     final s = session as LiveTerminalSession;

@@ -280,6 +280,261 @@ void main() {
     expect(store.directory?.parentUri, 'content://t/document/b');
     expect(backend.listed, ['a', 'a/b']);
   });
+
+  test('Android 11+: with 所有文件访问权限 the shared-storage root is browsed by path and SAF trees step aside', () async {
+    androidSafOverride = true;
+    final storage = Directory.systemTemp.createTempSync('hspterm-storage-');
+    addTearDown(() => storage.deleteSync(recursive: true));
+    Directory('${storage.path}/Download').createSync();
+    File('${storage.path}/Download/a.txt').writeAsStringSync('a');
+    final backend = PlatformLocalStorage();
+    addTearDown(
+      () => Directory(
+        '${Directory.systemTemp.path}/${PlatformLocalStorage.appDirectoryName}',
+      ).deleteSync(recursive: true),
+    );
+    final calls = mock((call) async {
+      switch (call.method) {
+        case 'allFilesAccess':
+          return {'supported': true, 'granted': true, 'root': storage.path};
+        case 'listRoots':
+          // A tree the user authorized before the grant: still on record.
+          return [
+            {
+              'uri': 'content://com.android.externalstorage.documents/tree/primary%3ADownload',
+              'name': '内部存储/Download',
+              'path': '/storage/emulated/0/Download',
+            },
+          ];
+        case 'viewFile':
+        case 'viewDirectory':
+          return true;
+        default:
+          return null;
+      }
+    });
+    final access = await backend.allFilesAccess();
+    expect(access.supported, isTrue);
+    expect(access.granted, isTrue);
+    final roots = await backend.roots();
+    expect(calls.map((c) => c.method), ['allFilesAccess', 'allFilesAccess']);
+    expect(roots.map((r) => r.name), ['应用内部存储', '内部存储']);
+    final root = roots[1];
+    expect(root.kind, LocalRootKind.storage);
+    expect(root.uri, isNull, reason: 'dart:io, no document tree');
+    expect(root.path, storage.path);
+    // The root and its first-level folders list through the filesystem.
+    final entries = await backend.list(LocalDirectory(root, ''));
+    expect(entries.map((e) => e.name), ['Download']);
+    expect(entries.single.uri, isNull);
+    expect(entries.single.path, '${storage.path}/Download');
+    final download = LocalDirectory(root, 'Download');
+    final inside = await backend.list(download);
+    expect(inside.single.name, 'a.txt');
+    expect(inside.single.size, 1);
+    expect(
+      backend.directPath(inside.single),
+      '${storage.path}/Download/a.txt',
+      reason: 'uploads read the path directly',
+    );
+    // Mutations are plain file operations; no channel call.
+    calls.clear();
+    final created = await backend.createDirectory(
+      LocalDirectory(root, ''),
+      'New',
+    );
+    expect(created?.path, '${storage.path}/New');
+    expect(Directory('${storage.path}/New').existsSync(), isTrue);
+    final renamed = await backend.rename(
+      LocalDirectory(root, ''),
+      created!,
+      'Renamed',
+    );
+    expect(renamed?.path, '${storage.path}/Renamed');
+    await backend.delete(renamed!);
+    expect(Directory('${storage.path}/Renamed').existsSync(), isFalse);
+    expect(calls, isEmpty);
+    // Opening: a file through the FileProvider, a folder in DocumentsUI.
+    await backend.open(inside.single);
+    expect(calls.last.method, 'viewFile');
+    expect(calls.last.arguments['path'], '${storage.path}/Download/a.txt');
+    await backend.open(entries.single);
+    expect(calls.last.method, 'viewDirectory');
+    expect(calls.last.arguments['path'], '${storage.path}/Download');
+  });
+
+  test('Android 11+: without the grant the SAF trees remain and 去设置 opens the settings page', () async {
+    androidSafOverride = true;
+    final backend = PlatformLocalStorage();
+    addTearDown(
+      () => Directory(
+        '${Directory.systemTemp.path}/${PlatformLocalStorage.appDirectoryName}',
+      ).deleteSync(recursive: true),
+    );
+    final calls = mock((call) async {
+      switch (call.method) {
+        case 'allFilesAccess':
+          return {
+            'supported': true,
+            'granted': false,
+            'root': '/storage/emulated/0',
+          };
+        case 'requestAllFilesAccess':
+          return true;
+        case 'listRoots':
+          return [
+            {
+              'uri': 'content://com.android.externalstorage.documents/tree/primary%3ADownload',
+              'name': '内部存储/Download',
+              'path': '/storage/emulated/0/Download',
+            },
+          ];
+        default:
+          return null;
+      }
+    });
+    final access = await backend.allFilesAccess();
+    expect(access.supported, isTrue);
+    expect(access.granted, isFalse);
+    expect(access.root, '/storage/emulated/0');
+    final roots = await backend.roots();
+    expect(roots.map((r) => r.name), ['应用内部存储', '内部存储/Download']);
+    expect(roots.where((r) => r.kind == LocalRootKind.storage), isEmpty);
+    expect(await backend.requestAllFilesAccess(), isTrue);
+    expect(calls.last.method, 'requestAllFilesAccess');
+  });
+
+  test('Android 10 and below: no settings page is offered; the directory trees stay the way in', () async {
+    androidSafOverride = true;
+    final backend = PlatformLocalStorage();
+    addTearDown(
+      () => Directory(
+        '${Directory.systemTemp.path}/${PlatformLocalStorage.appDirectoryName}',
+      ).deleteSync(recursive: true),
+    );
+    mock((call) async {
+      switch (call.method) {
+        case 'allFilesAccess':
+          return {
+            'supported': false,
+            'granted': false,
+            'root': '/storage/emulated/0',
+          };
+        case 'requestAllFilesAccess':
+          return false;
+        case 'listRoots':
+          return [];
+        default:
+          return null;
+      }
+    });
+    final access = await backend.allFilesAccess();
+    expect(access.supported, isFalse);
+    expect((await backend.roots()).map((r) => r.name), ['应用内部存储']);
+    final store = LocalFilesController(backend: backend);
+    await store.start();
+    expect(store.access.supported, isFalse);
+    expect(await store.requestAllFilesAccess(), isFalse);
+    expect(store.error, '此设备没有"所有文件访问权限"的设置页');
+  });
+
+  test('controller: coming back from the settings page picks the grant up — the storage root opens; a revoked grant returns to the app root', () async {
+    final backend = _AccessBackend();
+    addTearDown(() => backend.storage.deleteSync(recursive: true));
+    final store = LocalFilesController(backend: backend);
+    await store.start();
+    expect(store.access.supported, isTrue);
+    expect(store.access.granted, isFalse);
+    expect(store.roots.map((r) => r.name), ['应用内部存储']);
+    expect(store.directory?.root.kind, LocalRootKind.app);
+    expect(await store.requestAllFilesAccess(), isTrue);
+    expect(backend.requested, 1);
+    // Resumed without a change: nothing re-lists.
+    final listed = backend.listed.length;
+    await store.resumed();
+    expect(backend.listed.length, listed);
+    expect(store.roots.length, 1);
+    // The user turned it on in the settings page.
+    backend.access = AllFilesAccess(
+      supported: true,
+      granted: true,
+      root: backend.storage.path,
+    );
+    await store.resumed();
+    expect(store.access.granted, isTrue);
+    expect(store.roots.map((r) => r.name), ['应用内部存储', '内部存储']);
+    expect(store.directory?.root.kind, LocalRootKind.storage);
+    expect(store.directory?.displayPath, '/内部存储');
+    expect(store.entries.map((e) => e.name), ['Download']);
+    // Turned off again (or the panel is inside it when the grant goes):
+    // the root disappears and the panel is back in the app's own storage.
+    await store.openEntry(store.entries.single);
+    expect(store.directory?.relative, 'Download');
+    backend.access = const AllFilesAccess(supported: true, granted: false);
+    await store.resumed();
+    expect(store.roots.map((r) => r.name), ['应用内部存储']);
+    expect(store.directory?.root.kind, LocalRootKind.app);
+    // Android 10 and below: a resume never even asks.
+    final plain = _AccessBackend()..access = AllFilesAccess.none;
+    final oldStore = LocalFilesController(backend: plain);
+    await oldStore.start();
+    plain.access = AllFilesAccess(
+      supported: true,
+      granted: true,
+      root: plain.storage.path,
+    );
+    await oldStore.resumed();
+    expect(oldStore.roots.length, 1, reason: 'unsupported: nothing to pick up');
+  });
+}
+
+/// A phone whose "所有文件访问权限" the test flips; the shared-storage
+/// root maps to a real host directory so dart:io listing works.
+class _AccessBackend extends MemoryLocalStorage {
+  final storage = Directory.systemTemp.createTempSync('hspterm-access-');
+  AllFilesAccess access = const AllFilesAccess(supported: true, granted: false);
+  int requested = 0;
+  final listed = <String>[];
+  @override
+  LocalRoot get appRoot => LocalRoot(
+    id: 'app',
+    name: '应用内部存储',
+    kind: LocalRootKind.app,
+    path: storage.path,
+  );
+  @override
+  Future<AllFilesAccess> allFilesAccess() async => access;
+  @override
+  Future<bool> requestAllFilesAccess() async {
+    requested++;
+    return true;
+  }
+
+  @override
+  Future<List<LocalRoot>> roots() async => [
+    appRoot,
+    if (access.granted)
+      LocalRoot(
+        id: 'storage',
+        name: '内部存储',
+        kind: LocalRootKind.storage,
+        path: access.root,
+      ),
+  ];
+  @override
+  Future<List<LocalEntry>> list(LocalDirectory directory) async {
+    listed.add(directory.displayPath);
+    if (directory.relative.isEmpty) {
+      return [
+        LocalEntry(
+          name: 'Download',
+          directory: true,
+          path: '${directory.path}/Download',
+        ),
+      ];
+    }
+    return [];
+  }
 }
 
 DemoFile demoFile(String name) => DemoFile(

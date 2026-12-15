@@ -103,7 +103,9 @@ void main() {
           await rust.loadTerminalPreferences(),
         );
         expect(preferences.value.historyLines, 12345);
-        expect(preferences.value.typography!['size'], 18);
+        // Font/size live in the device-local typography record only.
+        expect(preferences.value.toJson().containsKey('typography'), false);
+        expect(model.typography.snapshot!.settings.size, 18);
         expect(
           await tester
               .state<SettingsPageState>(find.byType(SettingsPage))

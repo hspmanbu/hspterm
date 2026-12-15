@@ -41,7 +41,7 @@ fn sftp_view_defaults_are_allowlisted_for_backup_and_encrypted_configuration_uni
     );
 }
 #[test]
-fn portable_typography_syncs_geometry_without_local_family_or_font_bytes() {
+fn typography_never_syncs_geometry_family_or_font_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let mut v = vault(dir.path(), "geometry-sync.vault");
     let original = crate::typography::load(&v).unwrap();
@@ -82,28 +82,153 @@ fn portable_typography_syncs_geometry_without_local_family_or_font_bytes() {
             .items
             .iter()
             .any(|item| item.id == "local-terminal-typography-v1"
-                || item.id.starts_with("device-terminal-font-"))
+                || item.id.starts_with("device-terminal-font-")
+                || item.id == crate::terminal_preferences::RECORD)
     );
-    let item = document
-        .items
-        .iter()
-        .find(|item| item.id == crate::terminal_preferences::RECORD)
-        .unwrap();
-    let bundle = item.value.as_ref().unwrap();
-    assert_eq!(bundle.records.len(), 1);
-    let raw = &bundle.records[crate::terminal_preferences::RECORD];
-    let value: serde_json::Value = serde_json::from_slice(raw).unwrap();
-    assert_eq!(value["typography"]["size"].as_f64(), Some(19.));
-    assert_eq!(value["typography"].as_object().unwrap().len(), 4);
-    let text = std::str::from_utf8(raw).unwrap();
+    // Nothing font/size related is on the wire, not even inside another unit.
+    let text = String::from_utf8(encoded(&document).to_vec()).unwrap();
+    assert!(!text.contains("typography"), "{text}");
     assert!(!text.contains(&id));
     assert!(!text.contains("Synthetic device-only family"));
+    // The complete encrypted backup still carries the device record and the
+    // imported font body.
     let full = Snapshot::capture(&v).unwrap();
     assert!(full.records.contains_key("local-terminal-typography-v1"));
     assert!(
         full.records
             .contains_key(&format!("device-terminal-font-v1-{id}"))
     );
+    assert!(
+        !full
+            .records
+            .contains_key(crate::terminal_preferences::RECORD)
+    );
+}
+#[test]
+fn two_devices_keep_independent_typography_across_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = vault(dir.path(), "font-a.vault");
+    let mut b = vault(dir.path(), "font-b.vault");
+    let first = crate::typography::load(&a).unwrap();
+    crate::typography::save(
+        &mut a,
+        crate::typography::Proposal {
+            vault_scope: first.vault_scope,
+            revision: first.revision,
+            settings: crate::typography::Settings {
+                family: "JetBrainsMonoNerd".into(),
+                size: 21.,
+                ..crate::typography::Settings::default()
+            },
+        },
+    )
+    .unwrap();
+    let sync = |from: &Vault, to: &mut Vault, now: u64| {
+        let document = Document::empty(COLLECTION)
+            .unwrap()
+            .capture(from, ACTOR_A, now)
+            .unwrap();
+        let baseline = Baseline::load(to, COLLECTION, now + 1).unwrap();
+        let proposal = baseline.capture_local(to, now + 2).unwrap();
+        baseline
+            .prepare_apply(to, &proposal, &document, None, now + 3)
+            .unwrap()
+            .commit(to)
+            .unwrap();
+    };
+    // Desktop -> phone: the phone starts from the documented defaults.
+    sync(&a, &mut b, NOW);
+    assert_eq!(
+        crate::typography::load(&b).unwrap().settings,
+        crate::typography::Settings::default()
+    );
+    assert!(b.get("local-terminal-typography-v1").unwrap().is_none());
+    assert!(
+        b.get(crate::terminal_preferences::RECORD)
+            .unwrap()
+            .is_none()
+    );
+    // Phone -> desktop: the small phone font never shrinks the desktop.
+    let second = crate::typography::load(&b).unwrap();
+    crate::typography::save(
+        &mut b,
+        crate::typography::Proposal {
+            vault_scope: second.vault_scope,
+            revision: second.revision,
+            settings: crate::typography::Settings {
+                kind: "system".into(),
+                family: "Synthetic phone mono".into(),
+                size: 11.,
+                ..crate::typography::Settings::default()
+            },
+        },
+    )
+    .unwrap();
+    sync(&b, &mut a, NOW + 10);
+    let desktop = crate::typography::load(&a).unwrap();
+    assert_eq!(desktop.settings.size, 21.);
+    assert_eq!(desktop.settings.family, "JetBrainsMonoNerd");
+    sync(&a, &mut b, NOW + 20);
+    let phone = crate::typography::load(&b).unwrap();
+    assert_eq!(phone.settings.size, 11.);
+    assert_eq!(phone.settings.family, "Synthetic phone mono");
+    // Terminal preferences themselves still synchronize as before.
+    let preferences = crate::terminal_preferences::load(&a).unwrap();
+    let mut value = preferences.value.clone();
+    value.cursor_shape = "beam".into();
+    crate::terminal_preferences::save(
+        &mut a,
+        &preferences.vault_scope,
+        &preferences.revision,
+        value,
+    )
+    .unwrap();
+    sync(&a, &mut b, NOW + 30);
+    assert_eq!(
+        crate::terminal_preferences::load(&b)
+            .unwrap()
+            .value
+            .cursor_shape,
+        "beam"
+    );
+    assert_eq!(crate::typography::load(&b).unwrap().settings.size, 11.);
+    assert_eq!(crate::typography::load(&a).unwrap().settings.size, 21.);
+    // A legacy record from an older install carries the old shared field; it
+    // is applied like any preferences unit and never overlays a font.
+    let mut legacy =
+        serde_json::to_value(crate::terminal_preferences::load(&a).unwrap().value).unwrap();
+    legacy.as_object_mut().unwrap().insert(
+        "typography".into(),
+        serde_json::json!({"size": 9.0, "line_height": 1.4, "padding": 8.0, "ligatures": false}),
+    );
+    a.put(
+        crate::terminal_preferences::RECORD,
+        &serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    sync(&a, &mut b, NOW + 40);
+    assert_eq!(crate::typography::load(&b).unwrap().settings.size, 11.);
+    assert_eq!(crate::typography::load(&a).unwrap().settings.size, 21.);
+    // The legacy field disappears from the wire after the owning desktop's
+    // migration and the next phone save.
+    assert!(crate::typography::migrate_on(&mut a, crate::typography::Platform::Desktop).unwrap());
+    let fresh = crate::terminal_preferences::load(&b).unwrap();
+    crate::terminal_preferences::save(&mut b, &fresh.vault_scope, &fresh.revision, fresh.value)
+        .unwrap();
+    let from_a = Document::empty(COLLECTION)
+        .unwrap()
+        .capture(&a, ACTOR_A, NOW + 50)
+        .unwrap();
+    let from_b = Document::empty(COLLECTION)
+        .unwrap()
+        .capture(&b, ACTOR_B, NOW + 50)
+        .unwrap();
+    for document in [&from_a, &from_b] {
+        let text = String::from_utf8(encoded(document).to_vec()).unwrap();
+        assert!(!text.contains("typography"), "{text}");
+    }
+    assert_eq!(crate::typography::load(&a).unwrap().settings.size, 21.);
+    assert_eq!(crate::typography::load(&b).unwrap().settings.size, 11.);
 }
 #[test]
 fn appearance_is_sync_and_backup_eligible_and_unknown_versions_fail_validation() {

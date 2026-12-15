@@ -179,6 +179,61 @@ pub(crate) fn configuration(repo: &Repository<'_>, host: &HostRecord) -> Result<
     })
 }
 
+/// Trust records about one saved host: `direct` is its own pin, `routes`
+/// counts the pins of routes that reach it through saved jump hosts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrustRecords {
+    pub direct: bool,
+    pub routes: u32,
+}
+/// Route pins are hashes of the jump/target endpoint tuple (see
+/// `target_identity`), so they are located by recomputing that tuple for every
+/// other saved host. Records whose jump host was deleted cannot be located.
+fn route_identities(v: &mut hspterm_storage_sync::Vault, host: &HostRecord) -> Result<Vec<String>> {
+    let target = ConnectConfig::new(host.address.clone(), host.port, host.username.clone());
+    Ok(Repository::new(v)
+        .list()?
+        .into_iter()
+        .filter(|jump| jump.id != host.id)
+        .map(|jump| target_identity(&target, Some(&jump)))
+        .collect())
+}
+pub(crate) fn trust_records(
+    v: &mut hspterm_storage_sync::Vault,
+    host: &HostRecord,
+) -> Result<TrustRecords> {
+    let mut records = TrustRecords {
+        direct: v
+            .get(&crate::api::trust_id(&host.address, host.port))?
+            .is_some(),
+        routes: 0,
+    };
+    for identity in route_identities(v, host)? {
+        if v.get(&identity)?.is_some() {
+            records.routes += 1;
+        }
+    }
+    Ok(records)
+}
+/// Remove every trust record about one saved host. The next connection through
+/// any of these routes goes through the first-trust confirmation again; no
+/// running transport is touched.
+pub(crate) fn forget_trust(
+    v: &mut hspterm_storage_sync::Vault,
+    host: &HostRecord,
+) -> Result<TrustRecords> {
+    let mut records = TrustRecords::default();
+    if v.delete(&crate::api::trust_id(&host.address, host.port))? {
+        records.direct = true;
+    }
+    for identity in route_identities(v, host)? {
+        if v.delete(&identity)? {
+            records.routes += 1;
+        }
+    }
+    Ok(records)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -271,5 +326,130 @@ mod tests {
         assert_ne!(target_identity(&config, Some(&j)), first);
         j.address = "BASTION.invalid".into();
         assert_eq!(target_identity(&config, Some(&j)), first);
+        // The tuple names the jump by endpoint, not by record: deleting and
+        // recreating the jump entry does not escape an existing route pin.
+        let recreated = HostRecord::new(
+            "renamed".into(),
+            "bastion.invalid".into(),
+            "jump-user".into(),
+            hspterm_storage_sync::AuthMethod::PrivateKey,
+        );
+        assert_ne!(recreated.id, j.id);
+        assert_eq!(target_identity(&config, Some(&recreated)), first);
+    }
+    #[tokio::test]
+    async fn forgetting_a_host_removes_its_direct_and_route_pins_only_and_restores_first_trust() {
+        use hspterm_storage_sync::{AuthMethod, Credential, Vault};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vault =
+            Vault::create(&tmp.path().join("trust.vault"), b"synthetic-master").unwrap();
+        let save = |vault: &mut Vault, name: &str, address: &str, jump: Option<&HostRecord>| {
+            let mut record = HostRecord::new(
+                name.into(),
+                address.into(),
+                "fixture".into(),
+                AuthMethod::Password,
+            );
+            record.jump_host_id = jump.map(|j| j.id.clone());
+            Repository::new(vault)
+                .save(
+                    record,
+                    Some(Credential {
+                        secret: "synthetic-only".into(),
+                        passphrase: None,
+                    }),
+                )
+                .unwrap()
+        };
+        let jump = save(&mut vault, "jump", "bastion.invalid", None);
+        let other_jump = save(&mut vault, "other jump", "other-bastion.invalid", None);
+        let target = save(&mut vault, "target", "target.invalid", Some(&jump));
+        let _unrelated = save(&mut vault, "unrelated", "unrelated.invalid", None);
+        let direct = crate::api::trust_id("target.invalid", 22);
+        let via_jump = target_identity(
+            &ConnectConfig::new("target.invalid".into(), 22, "t".into()),
+            Some(&jump),
+        );
+        let via_other = target_identity(
+            &ConnectConfig::new("target.invalid".into(), 22, "t".into()),
+            Some(&other_jump),
+        );
+        let unrelated_via_jump = target_identity(
+            &ConnectConfig::new("unrelated.invalid".into(), 22, "u".into()),
+            Some(&jump),
+        );
+        let jump_pin = crate::api::trust_id("bastion.invalid", 22);
+        for identity in [
+            direct.as_str(),
+            via_jump.as_str(),
+            via_other.as_str(),
+            unrelated_via_jump.as_str(),
+            jump_pin.as_str(),
+            "trust-untouched",
+        ] {
+            vault.put(identity, b"SHA256:synthetic").unwrap();
+        }
+        assert_eq!(
+            trust_records(&mut vault, &target).unwrap(),
+            TrustRecords {
+                direct: true,
+                routes: 2
+            }
+        );
+        // Pins about other hosts, including the jump's own pin and routes that
+        // merely use the same jump, are not this host's trust.
+        assert_eq!(
+            forget_trust(&mut vault, &target).unwrap(),
+            TrustRecords {
+                direct: true,
+                routes: 2
+            }
+        );
+        for gone in [&direct, &via_jump, &via_other] {
+            assert!(vault.get(gone).unwrap().is_none(), "{gone}");
+        }
+        for kept in [
+            &unrelated_via_jump,
+            &jump_pin,
+            &"trust-untouched".to_owned(),
+        ] {
+            assert!(vault.get(kept).unwrap().is_some(), "{kept}");
+        }
+        assert_eq!(
+            trust_records(&mut vault, &target).unwrap(),
+            TrustRecords::default()
+        );
+        // Forgetting again is a no-op, and the next route through the same
+        // jump is a first trust again for the target while the jump keeps its
+        // own pin.
+        assert_eq!(
+            forget_trust(&mut vault, &target).unwrap(),
+            TrustRecords::default()
+        );
+        let (session, _) =
+            hspterm_ssh_core::ManagedSession::new(hspterm_term_core::Size::new(80, 24).unwrap(), 0)
+                .unwrap();
+        let session = std::sync::Arc::new(session);
+        let state = std::sync::Arc::new(Verification::default());
+        let attempt = state.begin(session.clone()).unwrap();
+        let route = configuration(&Repository::new(&mut vault), &target).unwrap();
+        let (requests, _) = tokio::sync::mpsc::channel(2);
+        let prepared = route
+            .prepare(&mut vault, &attempt.scope(), requests)
+            .unwrap();
+        assert!(
+            matches!(prepared.policy, HostKeyPolicy::ConfirmTagged { .. }),
+            "the forgotten route is a first trust again"
+        );
+        assert!(
+            matches!(
+                prepared.config.jump.unwrap().host_key,
+                HostKeyPolicy::PinnedConfirm { .. }
+            ),
+            "the jump keeps its own pin; only the route pin was forgotten"
+        );
+        drop(attempt);
+        session.shutdown();
+        session.wait_closed().await;
     }
 }

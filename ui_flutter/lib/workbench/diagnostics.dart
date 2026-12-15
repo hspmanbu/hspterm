@@ -56,6 +56,9 @@ String diagnosticLabel(DiagnosticCode code) => switch (code) {
   DiagnosticCode.disconnectRequested => '请求断开连接',
   DiagnosticCode.hostKeyAccepted => '已接受本次主机密钥',
   DiagnosticCode.hostKeyRejected => '已拒绝本次主机密钥',
+  DiagnosticCode.hostKeyChangedAccepted => '已确认变化后的主机密钥并替换原信任记录',
+  DiagnosticCode.hostKeyChangedRejected => '已拒绝变化后的主机密钥，连接保持阻止',
+  DiagnosticCode.hostTrustForgotten => '已忘记主机信任记录',
   DiagnosticCode.vaultOpened => '已打开加密配置库',
   DiagnosticCode.configurationRestored => '已原子恢复配置',
   DiagnosticCode.terminalPreferencesSaved => '已保存终端偏好',
@@ -71,6 +74,7 @@ bool diagnosticIsFailure(DiagnosticCode code) => [
   DiagnosticCode.connectionRejected,
   DiagnosticCode.stateFailed,
   DiagnosticCode.hostKeyRejected,
+  DiagnosticCode.hostKeyChangedRejected,
   DiagnosticCode.transferRequestRejected,
   DiagnosticCode.coreWorkerPanicked,
 ].contains(code);

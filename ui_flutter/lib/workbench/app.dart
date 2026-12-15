@@ -16,6 +16,7 @@ import 'windows_unlock.dart';
 import 'terminal_preferences.dart';
 import 'diagnostics.dart';
 import 'connection_status.dart';
+import 'host_key_dialog.dart';
 import '../prototype/command_palette.dart';
 import '../terminal/application_keys.dart' show PaletteBinding;
 import '../terminal/touch_keybar.dart';
@@ -328,27 +329,7 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
             final answer = await showAppDialog<bool>(
               context: context,
               barrierDismissible: false,
-              builder: (context) => AlertDialog(
-                scrollable: true,
-                title: Text(
-                  event.kind == 'jumpHostKey'
-                      ? '首次连接：确认跳板机 SSH 指纹'
-                      : '首次连接：确认 SSH 主机指纹',
-                ),
-                content: SelectableText(
-                  '目标配置：${host.name}\n${event.kind == 'jumpHostKey' ? '当前验证跳板机' : '当前验证目标主机'}\n${event.detail}\n${event.text}\n\n请通过可信途径核对。信任后加密保存；后续指纹变化将阻止连接。',
-                ),
-                actions: [
-                  TextButton(
-                    onPressed: () => Navigator.pop(context, false),
-                    child: const Text('拒绝'),
-                  ),
-                  FilledButton(
-                    onPressed: () => Navigator.pop(context, true),
-                    child: const Text('信任并保存'),
-                  ),
-                ],
-              ),
+              builder: (context) => hostKeyDialog(context, host, event),
             );
             result.complete(answer == true);
           })

@@ -6,11 +6,14 @@ import 'package:flutter/services.dart';
 /// Android storage hooks of the Kotlin side (MainActivity, channel
 /// `hspterm/android_file`).
 ///
-/// Modern Android (API 29+) has no general storage permission to request:
-/// app-private directories need none, and a file the user keeps elsewhere is
-/// created through the Storage Access Framework. `file_selector`'s save and
-/// directory dialogs are unsupported on Android, so exports go through these
-/// calls instead.
+/// App-private directories need no permission, and a file the user keeps
+/// elsewhere is created through the Storage Access Framework. Android 11+
+/// additionally has one general grant the user turns on in the system
+/// settings — "所有文件访问权限" ([androidAllFilesAccess]) — which the
+/// "本地文件" panel uses to browse the shared-storage root by path;
+/// without it (and on Android 10 and below) that panel browses SAF trees.
+/// `file_selector`'s save and directory dialogs are unsupported on Android,
+/// so exports go through these calls instead.
 const androidFileChannel = MethodChannel('hspterm/android_file');
 
 /// Test hook: forces the Android storage-access path on a non-Android host.
@@ -147,6 +150,50 @@ Future<AndroidTreeRoot?> pickAndroidTree() async {
 
 Future<void> releaseAndroidTree(String uri) =>
     androidFileChannel.invokeMethod<void>('releaseTree', {'tree': uri});
+
+/// Android 11+ "所有文件访问权限" (`MANAGE_EXTERNAL_STORAGE`): the setting
+/// the "本地文件" panel sends the user to, which unlocks the shared-storage
+/// root and its first-level folders for direct file access — exactly the
+/// directories the `ACTION_OPEN_DOCUMENT_TREE` picker refuses to grant.
+class AndroidAllFilesAccess {
+  const AndroidAllFilesAccess({
+    required this.supported,
+    required this.granted,
+    this.root,
+  });
+  factory AndroidAllFilesAccess.fromMap(Map<Object?, Object?> map) =>
+      AndroidAllFilesAccess(
+        supported: map['supported'] == true,
+        granted: map['granted'] == true,
+        root: map['root'] as String?,
+      );
+
+  /// False on Android 10 and below: the setting does not exist there and
+  /// the panel keeps the Storage Access Framework.
+  final bool supported;
+
+  /// `Environment.isExternalStorageManager()`.
+  final bool granted;
+
+  /// The shared-storage root the grant unlocks (`/storage/emulated/0`).
+  final String? root;
+}
+
+Future<AndroidAllFilesAccess> androidAllFilesAccess() async =>
+    AndroidAllFilesAccess.fromMap(
+      await androidFileChannel.invokeMapMethod<Object?, Object?>(
+            'allFilesAccess',
+          ) ??
+          const <Object?, Object?>{},
+    );
+
+/// Opens the system settings page for the permission
+/// (`ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION`). The page is a
+/// separate activity: the caller re-checks [androidAllFilesAccess] when the
+/// app resumes. False when the device has no such page.
+Future<bool> requestAndroidAllFilesAccess() async =>
+    await androidFileChannel.invokeMethod<bool>('requestAllFilesAccess') ??
+    false;
 
 /// Lists an authorized directory: its root, or [parent] (a document URI).
 Future<List<AndroidDocumentEntry>> listAndroidTree(

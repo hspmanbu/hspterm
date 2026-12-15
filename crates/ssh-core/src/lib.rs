@@ -264,14 +264,29 @@ pub struct HostKey {
 /// BEFORE sending true. Dropping the responder means reject. There is no accept-all mode.
 pub struct HostKeyRequest {
     pub key: HostKey,
+    /// The stored pin this presented key differs from. `Some` marks a changed
+    /// host key: the application must show both fingerprints and may replace
+    /// the stored pin only after an explicit confirmation. Taken from the local
+    /// policy, never from the peer.
+    pub previous: Option<String>,
     /// Opaque application-owned route/attempt tag. Never provided by the peer.
     pub context: Option<u64>,
     pub decision: oneshot::Sender<bool>,
 }
 #[derive(Clone)]
 pub enum HostKeyPolicy {
-    Pinned {
+    /// Hard pin: a different key fails with `HostKeyChanged` and no prompt.
+    Pinned { sha256: String },
+    /// A stored pin that still allows the application to confirm a change.
+    /// A matching key proceeds without any prompt. A different key is never
+    /// accepted silently: the application receives a `HostKeyRequest` whose
+    /// `previous` is the stored fingerprint, so both can be shown. Only its
+    /// explicit confirmation lets this transport continue; rejection, a closed
+    /// channel or a dropped responder yields `HostKeyChanged`.
+    PinnedConfirm {
         sha256: String,
+        requests: mpsc::Sender<HostKeyRequest>,
+        context: u64,
     },
     Confirm {
         requests: mpsc::Sender<HostKeyRequest>,
@@ -420,37 +435,88 @@ impl client::Handler for Client {
                     })
                 }
             }
-            HostKeyPolicy::Confirm { requests } | HostKeyPolicy::ConfirmTagged { requests, .. } => {
-                self.waiting.send_replace(true);
-                let (decision, response) = oneshot::channel();
-                let request = HostKeyRequest {
-                    context: match &self.policy {
-                        HostKeyPolicy::ConfirmTagged { context, .. } => Some(*context),
-                        _ => None,
-                    },
-                    key: HostKey {
-                        address: self.address.clone(),
-                        port: self.port,
-                        algorithm: public.algorithm().to_string(),
-                        sha256: fingerprint,
-                    },
-                    decision,
-                };
-                let result = tokio::select! {
-                    biased;
-                    _ = self.cancel.cancelled() => Err(SshError::Cancelled),
-                    r = async {
-                        requests.send(request).await.map_err(|_| SshError::HostKeyRejected)?;
-                        if response.await.unwrap_or(false) { Ok(true) } else { Err(SshError::HostKeyRejected) }
-                    } => r,
-                };
-                self.waiting.send_replace(false);
-                result
+            HostKeyPolicy::PinnedConfirm {
+                sha256,
+                requests,
+                context,
+            } => {
+                if *sha256 == fingerprint {
+                    Ok(true)
+                } else {
+                    // The changed key itself decides nothing. The application
+                    // sees the stored and the presented fingerprint and must
+                    // replace its stored pin explicitly; anything else stays
+                    // the same blocked outcome as a hard pin.
+                    let changed = SshError::HostKeyChanged {
+                        expected: sha256.clone(),
+                        received: fingerprint.clone(),
+                    };
+                    match self
+                        .confirm_key(
+                            requests,
+                            Some(*context),
+                            Some(sha256.clone()),
+                            &public,
+                            fingerprint,
+                        )
+                        .await
+                    {
+                        Ok(true) => Ok(true),
+                        Err(SshError::Cancelled) => Err(SshError::Cancelled),
+                        _ => Err(changed),
+                    }
+                }
+            }
+            HostKeyPolicy::Confirm { requests } => {
+                self.confirm_key(requests, None, None, &public, fingerprint)
+                    .await
+            }
+            HostKeyPolicy::ConfirmTagged { requests, context } => {
+                self.confirm_key(requests, Some(*context), None, &public, fingerprint)
+                    .await
             }
         };
         if matches!(result, Ok(true)) {
             *self.verified.lock() = Some(identity);
         }
+        result
+    }
+}
+
+impl Client {
+    /// One application decision about `fingerprint`. `previous` is the stored
+    /// pin a changed key differs from (`None` for a first trust). The network
+    /// budget's security-confirmation wait is paused while the user decides.
+    async fn confirm_key(
+        &self,
+        requests: &mpsc::Sender<HostKeyRequest>,
+        context: Option<u64>,
+        previous: Option<String>,
+        public: &russh::keys::PublicKey,
+        fingerprint: String,
+    ) -> Result<bool, SshError> {
+        self.waiting.send_replace(true);
+        let (decision, response) = oneshot::channel();
+        let request = HostKeyRequest {
+            key: HostKey {
+                address: self.address.clone(),
+                port: self.port,
+                algorithm: public.algorithm().to_string(),
+                sha256: fingerprint,
+            },
+            previous,
+            context,
+            decision,
+        };
+        let result = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Err(SshError::Cancelled),
+            r = async {
+                requests.send(request).await.map_err(|_| SshError::HostKeyRejected)?;
+                if response.await.unwrap_or(false) { Ok(true) } else { Err(SshError::HostKeyRejected) }
+            } => r,
+        };
+        self.waiting.send_replace(false);
         result
     }
 }
@@ -1377,6 +1443,99 @@ mod peer_identity_tests {
         task.await.unwrap();
         assert_eq!(verified.lock().as_ref(), Some(&original));
         assert!(receive.try_recv().is_err());
+    }
+    #[tokio::test]
+    async fn pinned_confirm_shows_both_fingerprints_and_never_accepts_a_changed_key_on_its_own() {
+        use russh::{
+            client::Handler,
+            keys::{Algorithm, PrivateKey},
+        };
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let changed = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let original = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+        let replaced = changed
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+        assert_ne!(original, replaced);
+        let stored_key: PublicKeyOrCertificate = key.public_key().clone().into();
+        let changed_key: PublicKeyOrCertificate = changed.public_key().clone().into();
+        let (waiting, _) = watch::channel(false);
+        let (requests, mut receive) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let client = |policy| Client {
+            address: "fixture.invalid".into(),
+            port: 22,
+            policy,
+            verified: Arc::new(parking_lot::Mutex::new(None)),
+            waiting: waiting.clone(),
+            cancel: cancel.clone(),
+            remote: remote_forward::Router::new(),
+            agent: agent_forward::AgentRouter::new(cancel.clone()),
+        };
+        let pinned = |requests| HostKeyPolicy::PinnedConfirm {
+            sha256: original.clone(),
+            requests,
+            context: 29,
+        };
+        // Matching key: no request at all, exactly like a hard pin.
+        let mut matching = client(pinned(requests.clone()));
+        assert!(matching.check_server_key(&stored_key).await.unwrap());
+        assert!(receive.try_recv().is_err());
+        // Rejection keeps the stored pin blocking: the error still carries both
+        // fingerprints and nothing was verified.
+        let mut rejecting = client(pinned(requests.clone()));
+        let rejecting_verified = rejecting.verified.clone();
+        let rejecting_key: PublicKeyOrCertificate = changed.public_key().clone().into();
+        let task = tokio::spawn(async move { rejecting.check_server_key(&rejecting_key).await });
+        let request = receive.recv().await.unwrap();
+        assert_eq!(request.previous.as_deref(), Some(original.as_str()));
+        assert_eq!(request.key.sha256, replaced);
+        assert_eq!(request.context, Some(29));
+        assert_eq!(request.key.address, "fixture.invalid");
+        request.decision.send(false).unwrap();
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(SshError::HostKeyChanged { expected, received })
+                if expected == original && received == replaced
+        ));
+        assert!(rejecting_verified.lock().is_none());
+        // Closed channel: nobody can confirm, so the key change is blocked.
+        let mut orphaned = client(pinned({
+            let (closed, _) = mpsc::channel(1);
+            closed
+        }));
+        assert!(matches!(
+            orphaned.check_server_key(&changed_key).await,
+            Err(SshError::HostKeyChanged { .. })
+        ));
+        // Explicit acceptance continues this transport and caches the new
+        // identity; a later rekey presenting yet another key cannot re-prompt.
+        let mut accepting = client(pinned(requests));
+        let task = tokio::spawn(async move {
+            let mut results = Vec::new();
+            for presented in [&changed_key, &stored_key, &changed_key] {
+                results.push(accepting.check_server_key(presented).await);
+            }
+            (results, accepting.verified.clone())
+        });
+        let request = receive.recv().await.unwrap();
+        assert_eq!(request.previous.as_deref(), Some(original.as_str()));
+        request.decision.send(true).unwrap();
+        let (results, verified) = task.await.unwrap();
+        assert!(results[0].is_ok());
+        // The stored key presented again inside the same transport is a change
+        // relative to the identity this transport already proved.
+        assert!(matches!(&results[1], Err(SshError::HostKeyChanged { .. })));
+        assert!(results[2].is_ok());
+        assert!(
+            receive.try_recv().is_err(),
+            "a prompt is offered once per transport"
+        );
+        assert_eq!(
+            verified.lock().as_ref().map(|k| k.sha256.as_str()),
+            Some(replaced.as_str())
+        );
     }
 }
 

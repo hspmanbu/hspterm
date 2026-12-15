@@ -27,9 +27,9 @@ import 'transfers.dart';
 import 'transfers/explorer.dart';
 import 'transfers/export_cleanup.dart';
 
-// These functions are ignored because they are not marked as `pub`: `agent_connected`, `agent_scope`, `allowed_integration`, `apply_entry_preferences`, `bind_display`, `check_directory_session`, `check_file_generation`, `close_terminal_owned`, `configuration_restored`, `configuration_synchronized`, `connect_terminal_inner`, `connect_terminal_run`, `credential`, `display_sources`, `ensure_command_source`, `entry`, `event`, `history_version`, `integrated_result`, `integration_guard`, `integration_status`, `invalidate_backup_agents`, `invalidate_synchronized_agents`, `key_credential`, `migrate_legacy_profiles`, `modifiers`, `next_id`, `parse_account_lines`, `persist_key_file`, `property_children`, `publish_terminal_preferences`, `record_integration_commands`, `record`, `remember_host_key`, `remote_sftp`, `replace_display`, `retire_stale_search`, `retire_suggestions_for`, `retire_suggestions`, `sessions`, `suggestion_context`, `terminal_path_context_revision`, `terminal_path_context`, `tmux_event`, `transfer_agent_registry`, `transfer_connection`, `trust_id`, `unlock_vault_inner`, `validate_remote_path`, `vault`, `with_vault`
+// These functions are ignored because they are not marked as `pub`: `agent_connected`, `agent_scope`, `allowed_integration`, `apply_entry_preferences`, `bind_display`, `check_directory_session`, `check_file_generation`, `close_terminal_owned`, `configuration_restored`, `configuration_synchronized`, `connect_terminal_inner`, `connect_terminal_run`, `credential`, `display_sources`, `ensure_command_source`, `entry`, `event`, `history_version`, `integrated_result`, `integration_guard`, `integration_status`, `invalidate_backup_agents`, `invalidate_synchronized_agents`, `key_credential`, `migrate_legacy_profiles`, `modifiers`, `next_id`, `parse_account_lines`, `persist_key_file`, `property_children`, `publish_terminal_preferences`, `record_integration_commands`, `record`, `remember_host_key`, `remote_sftp`, `replace_display`, `replace_host_key`, `retire_stale_search`, `retire_suggestions_for`, `retire_suggestions`, `sessions`, `suggestion_context`, `terminal_path_context_revision`, `terminal_path_context`, `tmux_event`, `transfer_agent_registry`, `transfer_connection`, `trust_id`, `unlock_vault_inner`, `validate_remote_path`, `vault`, `with_vault`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `DirSizeJob`, `Entry`, `SavedProfile`, `SuggestionProposal`, `SuggestionsCache`, `TerminalCloseState`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `fmt`, `from`, `from`, `from`, `from`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`, `default`
 
 Future<void> unlockVault({required String path, required String password}) =>
@@ -512,6 +512,17 @@ Future<void> deleteHosts({required List<String> ids}) =>
 
 Future<HostConfig> copyHostToDraft({required String id}) =>
     RustLib.instance.api.crateApiCopyHostToDraft(id: id);
+
+/// Read-only preview for the "forget trust" confirmation dialog.
+Future<HostTrustRecords> hostTrustRecords({required String hostId}) =>
+    RustLib.instance.api.crateApiHostTrustRecords(hostId: hostId);
+
+/// Delete every host-key trust record about one saved host: its direct pin and
+/// the pins of routes that reach it through saved jump hosts. The next
+/// connection through those routes asks for a first-trust confirmation again.
+/// Running connections, credentials and other hosts' records are untouched.
+Future<HostTrustRecords> forgetHostTrust({required String hostId}) =>
+    RustLib.instance.api.crateApiForgetHostTrust(hostId: hostId);
 
 Future<void> saveHostDraft({
   required HostConfig host,
@@ -1382,9 +1393,11 @@ Future<void> batchHostsMetadata({
 Future<HostKeyInfo> generateHostKey({
   required HostConfig host,
   String? passphrase,
+  String? comment,
 }) => RustLib.instance.api.crateApiGenerateHostKey(
   host: host,
   passphrase: passphrase,
+  comment: comment,
 );
 
 Future<HostKeyInfo> importHostKey({
@@ -2307,6 +2320,11 @@ class BridgeEvent {
   final String? detail;
   final int? rttMicros;
 
+  /// Only on a changed-host-key confirmation: the fingerprint that was
+  /// trusted before and that the presented key (`text`) differs from. The UI
+  /// must show both before asking for an explicit decision.
+  final String? previousFingerprint;
+
   const BridgeEvent({
     required this.kind,
     required this.generation,
@@ -2314,6 +2332,7 @@ class BridgeEvent {
     this.text,
     this.detail,
     this.rttMicros,
+    this.previousFingerprint,
   });
 
   @override
@@ -2323,7 +2342,8 @@ class BridgeEvent {
       requestId.hashCode ^
       text.hashCode ^
       detail.hashCode ^
-      rttMicros.hashCode;
+      rttMicros.hashCode ^
+      previousFingerprint.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -2335,7 +2355,8 @@ class BridgeEvent {
           requestId == other.requestId &&
           text == other.text &&
           detail == other.detail &&
-          rttMicros == other.rttMicros;
+          rttMicros == other.rttMicros &&
+          previousFingerprint == other.previousFingerprint;
 }
 
 /// One decrypted search row for the settings history manager. The command
@@ -2545,21 +2566,28 @@ class HostGroupConfig {
           name == other.name;
 }
 
-/// Non-secret result only. Private key material never crosses the bridge on export/generation.
+/// Public parts of a stored key plus, only from the generate/import calls, the
+/// private text that was just stored so the host form can show it once.
+/// `host_public_key` and both exports never return private material.
 class HostKeyInfo {
   final String publicKey;
   final String fingerprint;
   final String algorithm;
+  final String? privateKey;
 
   const HostKeyInfo({
     required this.publicKey,
     required this.fingerprint,
     required this.algorithm,
+    this.privateKey,
   });
 
   @override
   int get hashCode =>
-      publicKey.hashCode ^ fingerprint.hashCode ^ algorithm.hashCode;
+      publicKey.hashCode ^
+      fingerprint.hashCode ^
+      algorithm.hashCode ^
+      privateKey.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -2568,7 +2596,8 @@ class HostKeyInfo {
           runtimeType == other.runtimeType &&
           publicKey == other.publicKey &&
           fingerprint == other.fingerprint &&
-          algorithm == other.algorithm;
+          algorithm == other.algorithm &&
+          privateKey == other.privateKey;
 }
 
 /// Metadata only. The authentication flag does not contain or retrieve secrets.
@@ -2609,6 +2638,30 @@ class HostProxyConfig {
           authenticate == other.authenticate &&
           credentialSet == other.credentialSet &&
           enabled == other.enabled;
+}
+
+/// Which host-key trust records exist for one saved host: `direct` is the pin
+/// of a direct connection to it, `routes` counts the pins of routes that reach
+/// it through saved jump hosts. Counts only; fingerprints never cross here.
+class HostTrustRecords {
+  final bool direct;
+  final int routes;
+
+  const HostTrustRecords({required this.direct, required this.routes});
+
+  static Future<HostTrustRecords> default_() =>
+      RustLib.instance.api.crateApiHostTrustRecordsDefault();
+
+  @override
+  int get hashCode => direct.hashCode ^ routes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HostTrustRecords &&
+          runtimeType == other.runtimeType &&
+          direct == other.direct &&
+          routes == other.routes;
 }
 
 class KeyboardInput {

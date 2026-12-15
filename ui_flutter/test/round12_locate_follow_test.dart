@@ -79,8 +79,11 @@ class _RecordingStore implements HostStore, HostCatalogStore {
   @override
   Future<void> deleteGroup(String id) => _inner.deleteGroup(id);
   @override
-  Future<rust.HostKeyInfo> generate(rust.HostConfig host, String? passphrase) =>
-      _inner.generate(host, passphrase);
+  Future<rust.HostKeyInfo> generate(
+    rust.HostConfig host,
+    String? passphrase, {
+    String? comment,
+  }) => _inner.generate(host, passphrase, comment: comment);
   @override
   Future<rust.HostKeyInfo> importKey(
     rust.HostConfig host,
@@ -95,6 +98,11 @@ class _RecordingStore implements HostStore, HostCatalogStore {
   @override
   Future<void> exportPublicKey(String id, String path) =>
       _inner.exportPublicKey(id, path);
+  @override
+  Future<rust.HostTrustRecords> hostTrust(String id) => _inner.hostTrust(id);
+  @override
+  Future<rust.HostTrustRecords> forgetTrust(String id) =>
+      _inner.forgetTrust(id);
 }
 
 void main() {

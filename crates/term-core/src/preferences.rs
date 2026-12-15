@@ -67,7 +67,7 @@ pub struct Typography {
     pub line_height: f64,
     pub padding: f64,
     pub ligatures: bool,
-    /// Only bundled families are portable. Device font mappings remain local.
+    /// Only bundled families were portable. Device font mappings remained local.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin_family: Option<String>,
 }
@@ -153,7 +153,11 @@ pub struct Settings {
     pub colors: Colors,
     #[serde(default)]
     pub notifications: crate::notifications::Settings,
-    /// Portable layout and bundled preset. No system/imported font name/path/bytes.
+    /// Legacy field from the era when terminal geometry was shared between
+    /// devices. Typography is device-local now (`storage-sync::typography`):
+    /// loaders ignore this value and saves never write it, so desktop and
+    /// Android keep independent font/size settings. It only remains so that
+    /// records written by older versions still parse (and can be migrated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typography: Option<Typography>,
 }
@@ -246,19 +250,44 @@ mod tests {
         assert!(serde_json::from_value::<Settings>(unknown).is_err());
     }
     #[test]
-    fn portable_geometry_is_finite_bounded_and_validated_with_shared_preferences() {
-        let geometry = Typography {
+    fn legacy_shared_geometry_still_parses_and_is_validated_but_never_defaults_on() {
+        // The shared field is history: new records never carry it, old
+        // records still parse and are validated strictly.
+        assert!(Settings::default().typography.is_none());
+        let legacy = Typography {
             size: 17.,
             line_height: 1.4,
             padding: 8.,
             ligatures: false,
             builtin_family: None,
         };
-        geometry.validate().unwrap();
+        let mut raw = serde_json::to_value(Settings::default()).unwrap();
+        raw.as_object_mut().unwrap().remove("typography");
+        assert!(
+            serde_json::from_value::<Settings>(raw.clone())
+                .unwrap()
+                .typography
+                .is_none()
+        );
+        raw.as_object_mut()
+            .unwrap()
+            .insert("typography".into(), serde_json::to_value(&legacy).unwrap());
+        assert_eq!(
+            serde_json::from_value::<Settings>(raw.clone())
+                .unwrap()
+                .typography,
+            Some(legacy.clone())
+        );
+        assert!(
+            !serde_json::to_string(&Settings::default())
+                .unwrap()
+                .contains("typography")
+        );
+        legacy.validate().unwrap();
         assert!(
             Typography {
                 builtin_family: Some("private-local-font".into()),
-                ..geometry.clone()
+                ..legacy.clone()
             }
             .validate()
             .is_err()
@@ -267,7 +296,7 @@ mod tests {
             assert!(
                 Typography {
                     size: bad,
-                    ..geometry.clone()
+                    ..legacy.clone()
                 }
                 .validate()
                 .is_err()
@@ -275,7 +304,7 @@ mod tests {
         }
         let invalid = Typography {
             line_height: 2.1,
-            ..geometry.clone()
+            ..legacy.clone()
         };
         assert!(
             Settings {
@@ -289,7 +318,7 @@ mod tests {
             assert!(
                 Typography {
                     padding,
-                    ..geometry.clone()
+                    ..legacy.clone()
                 }
                 .validate()
                 .is_err()

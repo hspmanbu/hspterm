@@ -28,6 +28,15 @@ enum DiagnosticCode {
   disconnectRequested,
   hostKeyAccepted,
   hostKeyRejected,
+
+  /// A changed host key was explicitly confirmed and replaced its stored pin.
+  hostKeyChangedAccepted,
+
+  /// A changed host key was declined; the stored pin stays and the route is blocked.
+  hostKeyChangedRejected,
+
+  /// All host-key trust records of one host were deleted on request.
+  hostTrustForgotten,
   vaultOpened,
   configurationRestored,
   terminalPreferencesSaved,

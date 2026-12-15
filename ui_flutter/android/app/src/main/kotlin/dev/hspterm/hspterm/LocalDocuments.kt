@@ -14,7 +14,10 @@ import java.io.IOException
  * downloaded files: persisted directory trees (`ACTION_OPEN_DOCUMENT_TREE`),
  * listing, creating/renaming/deleting documents, and the mapping between the
  * shared-storage filesystem paths a download lands at and the document IDs
- * the system file manager (DocumentsUI) opens.
+ * the system file manager (DocumentsUI) opens. On Android 11+ with
+ * "所有文件访问权限" the Dart side reads the shared storage root by path
+ * instead ([sharedStorageRoot]); the document-ID mapping still serves the
+ * system file manager and the SAF fallback.
  *
  * [UNVERIFIED device]: verified on an x86_64 emulator (API 35) only.
  */
@@ -22,6 +25,12 @@ object LocalDocuments {
     const val EXTERNAL_AUTHORITY = "com.android.externalstorage.documents"
     const val DIRECTORY_MIME = "vnd.android.document/directory"
     const val ROOT_MIME = "vnd.android.document/root"
+
+    /** The primary shared-storage volume (`/storage/emulated/0`): what
+     * "所有文件访问权限" unlocks for direct file access and what the
+     * external storage provider names `primary:`. */
+    @Suppress("DEPRECATION")
+    fun sharedStorageRoot(): String = Environment.getExternalStorageDirectory().path
 
     /** A persisted tree grant. [path] is the filesystem path when the tree is
      * on a storage volume the provider exposes by path (null otherwise). */
@@ -75,11 +84,7 @@ object LocalDocuments {
         val volume = documentId.substringBefore(':', "")
         val relative = documentId.substringAfter(':', "")
         if (volume.isEmpty()) return null
-        val root = if (volume == "primary") {
-            Environment.getExternalStorageDirectory().path
-        } else {
-            "/storage/$volume"
-        }
+        val root = if (volume == "primary") sharedStorageRoot() else "/storage/$volume"
         return if (relative.isEmpty()) root else "$root/$relative"
     }
 
@@ -89,7 +94,7 @@ object LocalDocuments {
      * external-files directory, which DocumentsUI cannot browse) give null.
      */
     fun documentIdForPath(path: String): String? {
-        val external = Environment.getExternalStorageDirectory().path
+        val external = sharedStorageRoot()
         val absolute = File(path).absolutePath
         return when {
             absolute == external -> "primary:"

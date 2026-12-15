@@ -12,6 +12,66 @@ fn jump_host(server: &Server) -> JumpHost {
     }
 }
 
+impl Server {
+    /// A reinstalled server: stop sshd, generate a fresh host key and restart
+    /// on the same port with the same authorized client key. Returns the
+    /// fingerprint that was trusted before.
+    async fn rotate_host_key(&mut self) -> String {
+        let previous = self.fingerprint.clone();
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        let host = self.dir.path().join("host");
+        fs::remove_file(&host).unwrap();
+        generate_key(&host, "");
+        let output = Command::new("ssh-keygen")
+            .args(["-l", "-E", "sha256", "-f"])
+            .arg(&host)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        self.fingerprint = String::from_utf8(output.stdout)
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .to_owned();
+        assert_ne!(
+            self.fingerprint, previous,
+            "the host key must actually change"
+        );
+        let mut child = Command::new("/usr/sbin/sshd")
+            .args(["-D", "-e", "-f"])
+            .arg(self.dir.path().join("sshd_config"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(
+                fs::File::create(self.dir.path().join("sshd-errors-rotated.log")).unwrap(),
+            ))
+            .spawn()
+            .expect("OpenSSH server required");
+        let mut ready = false;
+        for _ in 0..100 {
+            if child.try_wait().unwrap().is_some() {
+                panic!("restarted sshd failed to start; check prerequisites");
+            }
+            if tokio::net::TcpStream::connect(("127.0.0.1", self.config.port))
+                .await
+                .is_ok()
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !ready {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("restarted sshd startup timed out");
+        }
+        self.child = child;
+        previous
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proxy_jump_and_target_handshake_share_one_total_timeout_and_release_sockets() {
     let jump = Server::start().await;
@@ -239,6 +299,240 @@ async fn jump_or_target_key_and_authentication_failures_never_try_a_direct_fallb
             "the concrete failing hop must be preserved without fallback"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reinstalled_target_through_jump_blocks_until_explicit_reconfirmation_and_then_updates_the_route_pin()
+ {
+    let mut jump = Server::start().await;
+    let mut target = Server::start().await;
+    let (requests, mut rx) = mpsc::channel(1);
+    let mut route = target.config.clone();
+    route.jump = Some(jump_host(&jump));
+    // 1. First trust through the jump, as a brand-new route is confirmed.
+    let attempt = tokio::spawn({
+        let route = route.clone();
+        let auth = target.auth();
+        let channel = requests.clone();
+        async move {
+            SshConnection::connect(
+                route,
+                auth,
+                HostKeyPolicy::ConfirmTagged {
+                    requests: channel,
+                    context: 93,
+                },
+                CancellationToken::new(),
+            )
+            .await
+        }
+    });
+    let request = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.previous, None);
+    assert_eq!(request.key.sha256, target.fingerprint);
+    assert_eq!(request.key.port, target.config.port);
+    request.decision.send(true).unwrap();
+    attempt.await.unwrap().unwrap().close().await.unwrap();
+    // What the application stored for this route: the target's old key.
+    let stored = target.fingerprint.clone();
+    // 2. The target is reinstalled: same address, port and authorized client
+    //    key, but a brand-new host key.
+    let old = target.rotate_host_key().await;
+    assert_eq!(old, stored);
+    assert_ne!(target.fingerprint, stored);
+    // 3. The same route with the stored pin is offered the change with both
+    //    fingerprints. Declining keeps the block, and nothing is trusted on
+    //    its own: the next attempt asks again exactly the same way.
+    for context in [7u64, 8] {
+        let attempt = tokio::spawn({
+            let route = route.clone();
+            let auth = target.auth();
+            let channel = requests.clone();
+            let pin = stored.clone();
+            async move {
+                SshConnection::connect(
+                    route,
+                    auth,
+                    HostKeyPolicy::PinnedConfirm {
+                        sha256: pin,
+                        requests: channel,
+                        context,
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+            }
+        });
+        let request = timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.previous.as_deref(), Some(stored.as_str()));
+        assert_eq!(request.key.sha256, target.fingerprint);
+        assert_eq!(request.key.address, target.config.address);
+        assert_eq!(request.key.port, target.config.port);
+        assert_eq!(request.context, Some(context));
+        request.decision.send(false).unwrap();
+        assert!(
+            matches!(
+                attempt.await.unwrap(),
+                Err(SshError::HostKeyChanged { expected, received })
+                    if expected == stored && received == target.fingerprint
+            ),
+            "a declined change is the same blocked outcome as before"
+        );
+    }
+    // 4. A hard pin can still never be confirmed: no request, immediate block.
+    assert!(matches!(
+        SshConnection::connect(
+            route.clone(),
+            target.auth(),
+            HostKeyPolicy::Pinned {
+                sha256: stored.clone()
+            },
+            CancellationToken::new()
+        )
+        .await,
+        Err(SshError::HostKeyChanged { .. })
+    ));
+    assert!(rx.try_recv().is_err());
+    // 5. Explicit confirmation continues this very connection; afterwards the
+    //    updated pin connects silently and the old pin no longer matches.
+    let attempt = tokio::spawn({
+        let route = route.clone();
+        let auth = target.auth();
+        let channel = requests.clone();
+        let pin = stored.clone();
+        async move {
+            SshConnection::connect(
+                route,
+                auth,
+                HostKeyPolicy::PinnedConfirm {
+                    sha256: pin,
+                    requests: channel,
+                    context: 9,
+                },
+                CancellationToken::new(),
+            )
+            .await
+        }
+    });
+    let request = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.previous.as_deref(), Some(stored.as_str()));
+    assert_eq!(request.key.sha256, target.fingerprint);
+    request.decision.send(true).unwrap();
+    let mut ssh = attempt.await.unwrap().unwrap();
+    let mut term = Terminal::new(Size::new(80, 24).unwrap(), 100).unwrap();
+    ssh.write(b"printf '%s%s\\\\n' REINSTALLED_ OK\n")
+        .await
+        .unwrap();
+    until_text(&mut ssh, &mut term, "REINSTALLED_OK").await;
+    ssh.close().await.unwrap();
+    assert!(rx.try_recv().is_err(), "one prompt per connection");
+    let mut ssh = SshConnection::connect(
+        route.clone(),
+        target.auth(),
+        HostKeyPolicy::Pinned {
+            sha256: target.fingerprint.clone(),
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    ssh.close().await.unwrap();
+    assert!(matches!(
+        SshConnection::connect(
+            route,
+            target.auth(),
+            HostKeyPolicy::Pinned { sha256: stored },
+            CancellationToken::new()
+        )
+        .await,
+        Err(SshError::HostKeyChanged { .. })
+    ));
+    // 6. A direct connection to the reinstalled target follows the same flow.
+    let (direct, mut direct_rx) = mpsc::channel(1);
+    let attempt = tokio::spawn({
+        let config = target.config.clone();
+        let auth = target.auth();
+        let channel = direct.clone();
+        let pin = old.clone();
+        async move {
+            SshConnection::connect(
+                config,
+                auth,
+                HostKeyPolicy::PinnedConfirm {
+                    sha256: pin,
+                    requests: channel,
+                    context: 11,
+                },
+                CancellationToken::new(),
+            )
+            .await
+        }
+    });
+    let request = timeout(Duration::from_secs(5), direct_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.previous.as_deref(), Some(old.as_str()));
+    assert_eq!(request.key.sha256, target.fingerprint);
+    request.decision.send(true).unwrap();
+    attempt.await.unwrap().unwrap().close().await.unwrap();
+    // 7. A reinstalled jump host is the jump's own changed key: declined it is
+    //    reported as the jump failure, accepted the route continues.
+    let jump_old = jump.rotate_host_key().await;
+    let mut hop = jump_host(&jump);
+    hop.host_key = HostKeyPolicy::PinnedConfirm {
+        sha256: jump_old.clone(),
+        requests: requests.clone(),
+        context: 12,
+    };
+    let mut via = target.config.clone();
+    via.jump = Some(hop);
+    // The target's key is unchanged here: only the jump's key differs.
+    let target_policy = target.pinned();
+    let attempt = tokio::spawn({
+        let via = via.clone();
+        let auth = target.auth();
+        let policy = target_policy.clone();
+        async move { SshConnection::connect(via, auth, policy, CancellationToken::new()).await }
+    });
+    let request = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.previous.as_deref(), Some(jump_old.as_str()));
+    assert_eq!(request.key.sha256, jump.fingerprint);
+    assert_eq!(request.key.port, jump.config.port);
+    request.decision.send(false).unwrap();
+    assert!(matches!(
+        attempt.await.unwrap(),
+        Err(SshError::Jump(e)) if matches!(e.as_ref(), SshError::HostKeyChanged { .. })
+    ));
+    let attempt = tokio::spawn({
+        let via = via.clone();
+        let auth = target.auth();
+        let policy = target_policy;
+        async move { SshConnection::connect(via, auth, policy, CancellationToken::new()).await }
+    });
+    let request = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.previous.as_deref(), Some(jump_old.as_str()));
+    request.decision.send(true).unwrap();
+    attempt.await.unwrap().unwrap().close().await.unwrap();
+    assert!(
+        rx.try_recv().is_err(),
+        "the unchanged target key needs no prompt"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,5 +1,13 @@
 //! Device-local font bytes and terminal typography. No source paths, terminal
 //! text or credentials are stored here. Font binaries must never enter sync.
+//!
+//! Typography (font family, size, line height, padding, ligatures) is remembered
+//! per device as well: desktop and Android each keep their own record, so a
+//! size chosen on a phone never shrinks the desktop terminal. The record is
+//! not a cloud-sync unit (only the complete encrypted backup carries it, see
+//! `backup`). Older versions also mirrored the geometry into the synced
+//! `config-terminal-preferences-v1`; that field is legacy, ignored by every
+//! loader and removed by [`migrate`] on the device that owns it.
 use crate::{RecordChange, StorageError, Vault};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,6 +18,23 @@ const DOCUMENT_LIMIT: usize = 2 * 1024 * 1024;
 pub const FONT_LIMIT: usize = 32 * 1024 * 1024;
 const TOTAL_LIMIT: u64 = 128 * 1024 * 1024;
 const COUNT_LIMIT: usize = 8;
+
+/// The device class that owns a typography record. Only the platform matters
+/// for the one-time legacy migration; the record itself never leaves the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    Desktop,
+    Android,
+}
+impl Platform {
+    pub fn current() -> Self {
+        if cfg!(target_os = "android") {
+            Self::Android
+        } else {
+            Self::Desktop
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum TypographyError {
@@ -123,7 +148,7 @@ fn host_settings<'de, D: serde::Deserializer<'de>>(
     struct Unique;
     impl<'de> serde::de::Visitor<'de> for Unique {
         type Value = BTreeMap<String, Settings>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("bounded unique host typography")
         }
         fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -145,11 +170,7 @@ fn host_settings<'de, D: serde::Deserializer<'de>>(
     }
     d.deserialize_map(Unique)
 }
-type LoadedDocument = (
-    Document,
-    Option<zeroize::Zeroizing<Vec<u8>>>,
-    Option<zeroize::Zeroizing<Vec<u8>>>,
-);
+type LoadedDocument = (Document, Option<zeroize::Zeroizing<Vec<u8>>>);
 impl Default for Document {
     fn default() -> Self {
         Self {
@@ -201,6 +222,15 @@ impl Document {
         }
         Ok(())
     }
+    fn encode(&self) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        self.validate()?;
+        let bytes =
+            zeroize::Zeroizing::new(serde_json::to_vec(self).map_err(|_| TypographyError::Format)?);
+        if bytes.len() > DOCUMENT_LIMIT {
+            return Err(TypographyError::MetadataCapacity);
+        }
+        Ok(bytes)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -228,91 +258,56 @@ pub struct HostProposal {
     /// None explicitly restores inheritance without deleting the saved host.
     pub settings: Option<Settings>,
 }
-fn revision(vault: &Vault, raw: Option<&[u8]>, preferences: Option<&[u8]>) -> String {
-    let mut token = vault.revision(b"local terminal typography and portable geometry v1");
+/// The revision covers this device's record only. The synced terminal
+/// preferences are not part of it: a cloud sync or another settings page can
+/// no longer invalidate an open font form.
+fn revision(vault: &Vault, raw: Option<&[u8]>) -> String {
+    let mut token = vault.revision(b"device terminal typography v2");
     token.part(raw);
-    token.part(preferences);
     token.finish()
 }
-fn preferences(raw: Option<&[u8]>) -> Result<crate::terminal_preferences::Settings> {
-    let value = match raw {
-        Some(bytes) => serde_json::from_slice(bytes).map_err(|_| TypographyError::Format)?,
-        None => crate::terminal_preferences::Settings {
-            history_lines: crate::terminal_preferences::platform_history_default(),
-            ..Default::default()
-        },
-    };
-    value.validate().map_err(|_| TypographyError::Format)?;
-    Ok(value)
-}
+/// This device's record only. A legacy geometry mirrored into the synced
+/// preferences by an older version is never read here.
 fn document(vault: &Vault) -> Result<LoadedDocument> {
     let raw = vault.get_bounded(RECORD, DOCUMENT_LIMIT)?;
-    let mut doc: Document = match &raw {
+    let doc: Document = match &raw {
         None => Document::default(),
         Some(v) => serde_json::from_slice(v).map_err(|_| TypographyError::Format)?,
     };
     doc.validate()?;
-    let portable_raw = vault.get_bounded(crate::terminal_preferences::RECORD, 16384)?;
-    let portable = preferences(portable_raw.as_deref().map(Vec::as_slice))?;
-    if let Some(geometry) = portable.typography {
-        if doc.settings.kind == "builtin"
-            && let Some(family) = geometry.builtin_family
-        {
-            doc.settings.family = family;
-        }
-        doc.settings.size = geometry.size;
-        doc.settings.line_height = geometry.line_height;
-        doc.settings.padding = geometry.padding;
-        doc.settings.ligatures = geometry.ligatures;
-    }
-    Ok((doc, raw, portable_raw))
+    Ok((doc, raw))
 }
-fn view(vault: &Vault, doc: Document, raw: Option<&[u8]>, preferences: Option<&[u8]>) -> View {
+fn view(vault: &Vault, doc: Document, raw: Option<&[u8]>) -> View {
     View {
         vault_scope: vault.instance_id().into(),
-        revision: revision(vault, raw, preferences),
+        revision: revision(vault, raw),
         settings: doc.settings,
         fonts: doc.fonts,
         hosts: doc.hosts,
     }
 }
 pub fn load(vault: &Vault) -> Result<View> {
-    let (doc, raw, preferences) = document(vault)?;
-    Ok(view(
-        vault,
-        doc,
-        raw.as_deref().map(Vec::as_slice),
-        preferences.as_deref().map(Vec::as_slice),
-    ))
+    let (doc, raw) = document(vault)?;
+    Ok(view(vault, doc, raw.as_deref().map(Vec::as_slice)))
 }
 fn checked(vault: &Vault, scope: &str, expected: &str) -> Result<LoadedDocument> {
     if scope != vault.instance_id() {
         return Err(TypographyError::Changed);
     }
-    let (doc, raw, preferences) = document(vault)?;
-    if revision(
-        vault,
-        raw.as_deref().map(Vec::as_slice),
-        preferences.as_deref().map(Vec::as_slice),
-    ) != expected
-    {
+    let loaded = document(vault)?;
+    if revision(vault, loaded.1.as_deref().map(Vec::as_slice)) != expected {
         return Err(TypographyError::Changed);
     }
-    Ok((doc, raw, preferences))
+    Ok(loaded)
 }
 fn publish(
     vault: &mut Vault,
     doc: Document,
     prior: Option<&[u8]>,
-    preferences_prior: Option<&[u8]>,
     extra: &[RecordChange<'_>],
     checks: &[(&str, Option<&[u8]>)],
 ) -> Result<View> {
-    doc.validate()?;
-    let bytes = serde_json::to_vec(&doc).map_err(|_| TypographyError::Format)?;
-    if bytes.len() > DOCUMENT_LIMIT {
-        return Err(TypographyError::MetadataCapacity);
-    }
+    let bytes = doc.encode()?;
     let mut changes = vec![RecordChange::Put(RECORD, &bytes)];
     for change in extra {
         changes.push(match change {
@@ -320,26 +315,16 @@ fn publish(
             RecordChange::Delete(id) => RecordChange::Delete(id),
         });
     }
-    let mut expected = vec![
-        (RECORD, prior),
-        (crate::terminal_preferences::RECORD, preferences_prior),
-    ];
+    let mut expected = vec![(RECORD, prior)];
     expected.extend_from_slice(checks);
     if !vault.apply_checked(&expected, &changes)? {
         return Err(TypographyError::Changed);
     }
-    let next_preferences = extra
-        .iter()
-        .find_map(|change| match change {
-            RecordChange::Put(id, raw) if *id == crate::terminal_preferences::RECORD => Some(*raw),
-            _ => None,
-        })
-        .or(preferences_prior);
-    Ok(view(vault, doc, Some(&bytes), next_preferences))
+    Ok(view(vault, doc, Some(&bytes)))
 }
 pub fn save(vault: &mut Vault, proposal: Proposal) -> Result<View> {
     proposal.settings.validate()?;
-    let (mut doc, raw, portable_raw) = checked(vault, &proposal.vault_scope, &proposal.revision)?;
+    let (mut doc, raw) = checked(vault, &proposal.vault_scope, &proposal.revision)?;
     let body = if proposal.settings.kind == "imported" {
         // Verify the selected binary before committing its reference.
         Some((
@@ -354,50 +339,19 @@ pub fn save(vault: &mut Vault, proposal: Proposal) -> Result<View> {
     } else {
         None
     };
-    doc.settings = proposal.settings;
-    let mut portable = preferences(portable_raw.as_deref().map(Vec::as_slice))?;
-    let builtin_family = if doc.settings.kind == "builtin" {
-        Some(doc.settings.family.clone())
-    } else {
-        portable
-            .typography
-            .as_ref()
-            .and_then(|value| value.builtin_family.clone())
-    };
-    portable.typography = Some(hspterm_term_core::preferences::Typography {
-        size: doc.settings.size,
-        line_height: doc.settings.line_height,
-        padding: doc.settings.padding,
-        ligatures: doc.settings.ligatures,
-        builtin_family,
-    });
-    portable.validate().map_err(|_| TypographyError::Format)?;
-    let next_portable = serde_json::to_vec(&portable).map_err(|_| TypographyError::Format)?;
-    if next_portable.len() > 16384 {
-        return Err(TypographyError::MetadataCapacity);
-    }
     let checks = body
         .as_ref()
         .map(|(id, bytes)| (id.as_str(), Some(bytes.as_slice())))
         .into_iter()
         .collect::<Vec<_>>();
-    publish(
-        vault,
-        doc,
-        raw.as_deref().map(Vec::as_slice),
-        portable_raw.as_deref().map(Vec::as_slice),
-        &[RecordChange::Put(
-            crate::terminal_preferences::RECORD,
-            &next_portable,
-        )],
-        &checks,
-    )
+    doc.settings = proposal.settings;
+    publish(vault, doc, raw.as_deref().map(Vec::as_slice), &[], &checks)
 }
 pub fn save_host(vault: &mut Vault, proposal: HostProposal) -> Result<View> {
     if !crate::repository::valid_id(&proposal.host_id, "host") {
         return Err(TypographyError::Format);
     }
-    let (mut doc, raw, portable_raw) = checked(vault, &proposal.vault_scope, &proposal.revision)?;
+    let (mut doc, raw) = checked(vault, &proposal.vault_scope, &proposal.revision)?;
     let catalog_raw = vault
         .get_bounded("host-catalog-v1", 2 * 1024 * 1024)?
         .ok_or(TypographyError::Changed)?;
@@ -448,14 +402,87 @@ pub fn save_host(vault: &mut Vault, proposal: HostProposal) -> Result<View> {
     if let Some((id, bytes)) = &body {
         checks.push((id.as_str(), Some(bytes.as_slice())));
     }
-    publish(
-        vault,
-        doc,
-        raw.as_deref().map(Vec::as_slice),
-        portable_raw.as_deref().map(Vec::as_slice),
-        &[],
-        &checks,
-    )
+    publish(vault, doc, raw.as_deref().map(Vec::as_slice), &[], &checks)
+}
+
+/// One-time, idempotent handover of the legacy shared geometry.
+///
+/// Older versions mirrored size/line height/padding/ligatures (and the bundled
+/// family preset) into the synced `config-terminal-preferences-v1`. That
+/// record is treated as the desktop's: a desktop that has no typography of
+/// its own yet adopts the legacy values as its device record, then the field
+/// is removed from the synced preferences in the same transaction so it never
+/// travels again. A desktop that already has its own record keeps it. Android
+/// never adopts: its first use falls back to the documented defaults (or its
+/// own existing record) and the stale field is simply ignored until its next
+/// terminal-preferences save drops it. Returns whether anything was rewritten.
+pub fn migrate(vault: &mut Vault) -> Result<bool> {
+    migrate_on(vault, Platform::current())
+}
+pub fn migrate_on(vault: &mut Vault, platform: Platform) -> Result<bool> {
+    // Android never adopts the shared values, so there is nothing to rewrite:
+    // the stale field is ignored here and disappears with the next
+    // terminal-preferences save or the owner's synchronized migration.
+    if platform != Platform::Desktop {
+        return Ok(false);
+    }
+    let Some(raw) = vault.get_bounded(crate::terminal_preferences::RECORD, 16384)? else {
+        return Ok(false);
+    };
+    // A malformed or future preferences record is that module's concern; it
+    // is left untouched and never blocks this device's typography.
+    let Ok(mut preferences) = serde_json::from_slice::<crate::terminal_preferences::Settings>(&raw)
+    else {
+        return Ok(false);
+    };
+    let Some(legacy) = preferences.typography.take() else {
+        return Ok(false);
+    };
+    if legacy.validate().is_err() {
+        return Ok(false);
+    }
+    let local = vault.get_bounded(RECORD, DOCUMENT_LIMIT)?;
+    let mut changes = Vec::new();
+    let mut expected = vec![(crate::terminal_preferences::RECORD, Some(raw.as_slice()))];
+    let adopted = if let Some(local_raw) = &local {
+        // This desktop already remembers its own font/size: it keeps them.
+        let doc: Document =
+            serde_json::from_slice(local_raw).map_err(|_| TypographyError::Format)?;
+        doc.validate()?;
+        None
+    } else {
+        // No record of its own yet: the legacy geometry becomes this
+        // desktop's record as it was last displayed. Only a bundled preset
+        // can carry a family; a system/imported mapping was never shared.
+        let mut doc = Document::default();
+        if let Some(family) = legacy.builtin_family {
+            doc.settings.family = family;
+        }
+        doc.settings.size = legacy.size;
+        doc.settings.line_height = legacy.line_height;
+        doc.settings.padding = legacy.padding;
+        doc.settings.ligatures = legacy.ligatures;
+        Some(doc.encode()?)
+    };
+    if let Some(bytes) = &adopted {
+        changes.push(RecordChange::Put(RECORD, bytes));
+        expected.push((RECORD, None));
+    }
+    preferences.typography = None;
+    let bytes = zeroize::Zeroizing::new(
+        serde_json::to_vec(&preferences).map_err(|_| TypographyError::Format)?,
+    );
+    if bytes.len() > 16384 {
+        return Err(TypographyError::MetadataCapacity);
+    }
+    changes.push(RecordChange::Put(
+        crate::terminal_preferences::RECORD,
+        &bytes,
+    ));
+    if !vault.apply_checked(&expected, &changes)? {
+        return Err(TypographyError::Changed);
+    }
+    Ok(true)
 }
 
 /// Structural SFNT bounds checking before storage/engine loading, not a claim
@@ -530,16 +557,11 @@ pub fn import(
         return Err(TypographyError::Format);
     }
     validate_font(bytes)?;
-    let (mut doc, raw, portable_raw) = checked(vault, scope, expected)?;
+    let (mut doc, raw) = checked(vault, scope, expected)?;
     let id = hash(bytes);
     if doc.fonts.iter().any(|font| font.id == id) {
         font_bytes(vault, scope, expected, &id)?;
-        return Ok(view(
-            vault,
-            doc,
-            raw.as_deref().map(Vec::as_slice),
-            portable_raw.as_deref().map(Vec::as_slice),
-        ));
+        return Ok(view(vault, doc, raw.as_deref().map(Vec::as_slice)));
     }
     if doc.fonts.len() >= COUNT_LIMIT
         || doc.fonts.iter().map(|f| f.bytes).sum::<u64>() + bytes.len() as u64 > TOTAL_LIMIT
@@ -557,7 +579,6 @@ pub fn import(
         vault,
         doc,
         raw.as_deref().map(Vec::as_slice),
-        portable_raw.as_deref().map(Vec::as_slice),
         &[RecordChange::Put(&key, bytes)],
         &[(&key, None)],
     )
@@ -566,7 +587,7 @@ pub fn font_bytes(vault: &Vault, scope: &str, expected: &str, id: &str) -> Resul
     if !valid_id(id) {
         return Err(TypographyError::Format);
     }
-    let (doc, _, _) = checked(vault, scope, expected)?;
+    let (doc, _) = checked(vault, scope, expected)?;
     let font = doc
         .fonts
         .iter()
@@ -585,15 +606,14 @@ pub fn remove(vault: &mut Vault, scope: &str, expected: &str, id: &str) -> Resul
     if !valid_id(id) {
         return Err(TypographyError::Format);
     }
-    let (mut doc, raw, portable_raw) = checked(vault, scope, expected)?;
+    let (mut doc, raw) = checked(vault, scope, expected)?;
     let position = doc
         .fonts
         .iter()
         .position(|font| font.id == id)
         .ok_or(TypographyError::Missing)?;
     doc.fonts.remove(position);
-    let reset_global = doc.settings.kind == "imported" && doc.settings.family == id;
-    if reset_global {
+    if doc.settings.kind == "imported" && doc.settings.family == id {
         doc.settings.kind = "builtin".into();
         doc.settings.family = "JetBrainsMono".into();
     }
@@ -603,42 +623,13 @@ pub fn remove(vault: &mut Vault, scope: &str, expected: &str, id: &str) -> Resul
             settings.family = "JetBrainsMono".into();
         }
     }
-    // The explicit global fallback must agree with the portable preset after
-    // reload. Otherwise an older shared Nerd/CJK preset silently wins over the
-    // acknowledged JBM fallback. Retire font body/local references/preset in
-    // the same transaction, and never update a preset for host-only deletion.
-    let next_portable = if reset_global {
-        let mut portable = preferences(portable_raw.as_deref().map(Vec::as_slice))?;
-        if let Some(style) = portable.typography.as_mut() {
-            style.builtin_family = Some("JetBrainsMono".into());
-            portable.validate().map_err(|_| TypographyError::Format)?;
-            let bytes = zeroize::Zeroizing::new(
-                serde_json::to_vec(&portable).map_err(|_| TypographyError::Format)?,
-            );
-            if bytes.len() > 16384 {
-                return Err(TypographyError::MetadataCapacity);
-            }
-            Some(bytes)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let body_id = blob_id(id);
-    let mut changes = vec![RecordChange::Delete(&body_id)];
-    if let Some(bytes) = &next_portable {
-        changes.push(RecordChange::Put(
-            crate::terminal_preferences::RECORD,
-            bytes,
-        ));
-    }
+    // The font body, its index entry and every local reference retire in one
+    // transaction; the acknowledged fallback equals what a reload shows.
     publish(
         vault,
         doc,
         raw.as_deref().map(Vec::as_slice),
-        portable_raw.as_deref().map(Vec::as_slice),
-        &changes,
+        &[RecordChange::Delete(&blob_id(id))],
         &[],
     )
 }
@@ -647,7 +638,7 @@ pub fn remove(vault: &mut Vault, scope: &str, expected: &str, id: &str) -> Resul
 mod tests {
     use super::*;
     #[test]
-    fn global_font_removal_fallback_matches_reload_and_rolls_back_with_shared_preset() {
+    fn global_font_removal_fallback_matches_reload_and_never_touches_shared_preferences() {
         let dir = tempfile::tempdir().unwrap();
         let mut v = Vault::create(&dir.path().join("fallback.vault"), b"synthetic-master").unwrap();
         let source = load(&v).unwrap();
@@ -686,32 +677,38 @@ mod tests {
             },
         )
         .unwrap();
-        let local = v.get(RECORD).unwrap().unwrap();
-        let shared = v.get(crate::terminal_preferences::RECORD).unwrap().unwrap();
-        v.db.execute_batch("CREATE TEMP TRIGGER reject_fallback BEFORE INSERT ON records WHEN NEW.id='config-terminal-preferences-v1' BEGIN SELECT RAISE(ABORT,'synthetic fallback failure'); END;").unwrap();
-        assert!(remove(&mut v, &chosen.vault_scope, &chosen.revision, &id).is_err());
-        assert_eq!(v.get(RECORD).unwrap().unwrap().as_slice(), local.as_slice());
-        assert_eq!(
+        // Font/size operations never write the synced preferences record.
+        assert!(
             v.get(crate::terminal_preferences::RECORD)
                 .unwrap()
-                .unwrap()
-                .as_slice(),
-            shared.as_slice()
+                .is_none()
         );
-        assert_eq!(
-            font_bytes(&v, &chosen.vault_scope, &chosen.revision, &id).unwrap(),
-            font()
+        v.db.execute_batch("CREATE TEMP TRIGGER reject_fallback BEFORE INSERT ON records WHEN NEW.id='config-terminal-preferences-v1' BEGIN SELECT RAISE(ABORT,'synthetic fallback failure'); END;").unwrap();
+        v.db.execute_batch("CREATE TEMP TRIGGER reject_font_delete BEFORE DELETE ON records WHEN OLD.id LIKE 'device-terminal-font-v1-%' BEGIN SELECT RAISE(ABORT,'synthetic font failure'); END;").unwrap();
+        let local = v.get(RECORD).unwrap().unwrap();
+        assert!(remove(&mut v, &chosen.vault_scope, &chosen.revision, &id).is_err());
+        assert_eq!(v.get(RECORD).unwrap().unwrap().as_slice(), local.as_slice());
+        assert!(
+            font_bytes(&v, &chosen.vault_scope, &chosen.revision, &id).unwrap() == font(),
+            "a failed removal keeps the body, the index and every reference"
         );
-        v.db.execute_batch("DROP TRIGGER reject_fallback").unwrap();
+        v.db.execute_batch("DROP TRIGGER reject_font_delete")
+            .unwrap();
         let removed = remove(&mut v, &chosen.vault_scope, &chosen.revision, &id).unwrap();
         assert_eq!(removed.settings.family, "JetBrainsMono");
+        assert_eq!(removed.settings.kind, "builtin");
         assert_eq!(removed.settings.size, 20.);
         let fresh = load(&v).unwrap();
         assert_eq!(removed.settings, fresh.settings);
         assert_eq!(removed.revision, fresh.revision);
         assert!(v.get(&blob_id(&id)).unwrap().is_none());
+        assert!(
+            v.get(crate::terminal_preferences::RECORD)
+                .unwrap()
+                .is_none()
+        );
 
-        // A font used only by a host must never change the portable preset.
+        // A font used only by a host never changes the global preset.
         let preset = save(
             &mut v,
             Proposal {
@@ -743,7 +740,6 @@ mod tests {
             }),
         );
         let current = save_host(&mut v, proposal).unwrap();
-        let shared = v.get(crate::terminal_preferences::RECORD).unwrap().unwrap();
         let removed = remove(
             &mut v,
             &current.vault_scope,
@@ -753,83 +749,73 @@ mod tests {
         .unwrap();
         assert_eq!(removed.settings.family, "JetBrainsMonoNerd");
         assert_eq!(removed.hosts[&host].family, "JetBrainsMono");
-        assert_eq!(
+        assert_eq!(removed.settings, load(&v).unwrap().settings);
+        assert!(
             v.get(crate::terminal_preferences::RECORD)
                 .unwrap()
-                .unwrap()
-                .as_slice(),
-            shared.as_slice()
+                .is_none()
         );
-        assert_eq!(removed.settings, load(&v).unwrap().settings);
     }
     #[test]
-    fn bundled_preset_crosses_devices_but_never_overrides_a_local_system_mapping() {
+    fn shared_preferences_never_overlay_device_typography() {
         let dir = tempfile::tempdir().unwrap();
-        let mut source =
-            Vault::create(&dir.path().join("source.vault"), b"synthetic-master").unwrap();
-        let first = load(&source).unwrap();
-        save(
-            &mut source,
-            Proposal {
-                vault_scope: first.vault_scope,
-                revision: first.revision,
-                settings: Settings {
-                    family: "JetBrainsMonoNerd".into(),
-                    size: 21.,
-                    ..Settings::default()
-                },
-            },
-        )
-        .unwrap();
-        let raw = source
-            .get(crate::terminal_preferences::RECORD)
-            .unwrap()
-            .unwrap();
         let mut target =
             Vault::create(&dir.path().join("target.vault"), b"synthetic-master").unwrap();
+        // A record written by a pre-per-device version still carries the old
+        // shared field, as does a device that just synchronized with an older
+        // install: it is received like any other preferences update and never
+        // overlays this device's font settings.
+        let legacy = legacy_record(9.0, "NotoSansCJK");
         target
-            .put(crate::terminal_preferences::RECORD, &raw)
+            .put(crate::terminal_preferences::RECORD, &legacy)
             .unwrap();
-        let shared = load(&target).unwrap();
-        assert_eq!(shared.settings.family, "JetBrainsMonoNerd");
-        assert_eq!(shared.settings.size, 21.);
+        // First use on a device that never chose a font: documented defaults.
+        let first = load(&target).unwrap();
+        assert_eq!(first.settings, Settings::default());
         assert!(target.get(RECORD).unwrap().is_none());
         save(
             &mut target,
             Proposal {
-                vault_scope: shared.vault_scope,
-                revision: shared.revision,
+                vault_scope: first.vault_scope,
+                revision: first.revision,
                 settings: Settings {
                     kind: "system".into(),
                     family: "Synthetic device mono".into(),
-                    size: 17.,
+                    size: 11.,
                     ..Settings::default()
                 },
             },
         )
         .unwrap();
+        let current = load(&target).unwrap();
+        assert_eq!(current.settings.size, 11.);
+        assert_eq!(current.settings.family, "Synthetic device mono");
+        save(
+            &mut target,
+            Proposal {
+                vault_scope: current.vault_scope,
+                revision: current.revision.clone(),
+                settings: Settings {
+                    size: 12.,
+                    ..current.settings.clone()
+                },
+            },
+        )
+        .unwrap();
         assert_eq!(
-            crate::terminal_preferences::load(&target)
+            target
+                .get(crate::terminal_preferences::RECORD)
                 .unwrap()
-                .value
-                .typography
                 .unwrap()
-                .builtin_family
-                .as_deref(),
-            Some("JetBrainsMonoNerd")
+                .as_slice(),
+            legacy,
+            "a font save never rewrites the synced preferences"
         );
-        // A later remote preference update changes geometry but preserves the
-        // explicit device font choice; it also invalidates old font forms.
-        target
-            .put(crate::terminal_preferences::RECORD, &raw)
-            .unwrap();
-        let mapped = load(&target).unwrap();
-        assert_eq!(mapped.settings.family, "Synthetic device mono");
-        assert_eq!(mapped.settings.kind, "system");
-        assert_eq!(mapped.settings.size, 21.);
+        assert_eq!(load(&target).unwrap().settings.size, 12.);
+        assert_eq!(current.settings.size, 11.);
     }
     #[test]
-    fn shared_geometry_overlays_local_mapping_and_changes_invalidate_old_font_proposals() {
+    fn shared_preferences_changes_do_not_invalidate_font_proposals() {
         let dir = tempfile::tempdir().unwrap();
         let mut v =
             Vault::create(&dir.path().join("portable.vault"), b"synthetic-password").unwrap();
@@ -851,45 +837,53 @@ mod tests {
             },
         )
         .unwrap();
-        let source = crate::terminal_preferences::load(&v).unwrap();
-        let geometry = source.value.typography.as_ref().unwrap();
-        assert_eq!(geometry.size, local.size);
-        assert_eq!(geometry.line_height, local.line_height);
-        let raw = v.get(crate::terminal_preferences::RECORD).unwrap().unwrap();
         assert!(
-            !std::str::from_utf8(&raw)
+            v.get(crate::terminal_preferences::RECORD)
                 .unwrap()
-                .contains("Synthetic local mono")
+                .is_none(),
+            "the synced record is not written by a font save"
         );
         let before_local = v.get(RECORD).unwrap().unwrap();
+        // Another page or a cloud sync changes the shared preferences.
+        let source = crate::terminal_preferences::load(&v).unwrap();
         let mut updated = source.value.clone();
-        updated.typography.as_mut().unwrap().size = 22.;
+        updated.osc52 = false;
         crate::terminal_preferences::save(&mut v, &source.vault_scope, &source.revision, updated)
             .unwrap();
         let current = load(&v).unwrap();
+        assert_eq!(current.revision, saved.revision);
         assert_eq!(current.settings.family, local.family);
-        assert_eq!(current.settings.size, 22.);
-        assert_ne!(current.revision, saved.revision);
+        assert_eq!(current.settings.size, local.size);
         assert_eq!(
             v.get(RECORD).unwrap().unwrap().as_slice(),
-            before_local.as_slice(),
-            "read cannot migrate or overwrite local mapping"
+            before_local.as_slice()
         );
+        // The pre-change proposal is still valid: only this device's record
+        // is part of the revision.
+        let next = save(
+            &mut v,
+            Proposal {
+                vault_scope: saved.vault_scope,
+                revision: saved.revision.clone(),
+                settings: Settings { size: 19., ..local },
+            },
+        )
+        .unwrap();
+        assert_eq!(load(&v).unwrap().settings.size, 19.);
+        assert_ne!(next.revision, saved.revision);
         assert!(
-            save(
-                &mut v,
-                Proposal {
-                    vault_scope: saved.vault_scope,
-                    revision: saved.revision,
-                    settings: local
-                }
+            !String::from_utf8(
+                v.get(crate::terminal_preferences::RECORD)
+                    .unwrap()
+                    .unwrap()
+                    .to_vec()
             )
-            .is_err()
+            .unwrap()
+            .contains("typography")
         );
-        assert_eq!(load(&v).unwrap().settings.size, 22.);
     }
     #[test]
-    fn shared_and_local_typography_roll_back_in_one_transaction() {
+    fn typography_save_writes_only_the_device_record() {
         let dir = tempfile::tempdir().unwrap();
         let mut v = Vault::create(
             &dir.path().join("atomic-geometry.vault"),
@@ -898,31 +892,29 @@ mod tests {
         .unwrap();
         let before = load(&v).unwrap();
         v.db.execute_batch("CREATE TEMP TRIGGER reject_portable BEFORE INSERT ON records WHEN NEW.id='config-terminal-preferences-v1' BEGIN SELECT RAISE(ABORT,'synthetic portable failure'); END;").unwrap();
-        assert!(
-            save(
-                &mut v,
-                Proposal {
-                    vault_scope: before.vault_scope,
-                    revision: before.revision.clone(),
-                    settings: Settings {
-                        size: 19.,
-                        ..Settings::default()
-                    }
-                }
-            )
-            .is_err()
-        );
-        assert!(v.get(RECORD).unwrap().is_none());
+        let saved = save(
+            &mut v,
+            Proposal {
+                vault_scope: before.vault_scope,
+                revision: before.revision.clone(),
+                settings: Settings {
+                    size: 19.,
+                    ..Settings::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.settings.size, 19.);
+        assert_eq!(load(&v).unwrap().settings.size, 19.);
         assert!(
             v.get(crate::terminal_preferences::RECORD)
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(load(&v).unwrap().revision, before.revision);
         v.db.execute_batch("DROP TRIGGER reject_portable").unwrap();
     }
     #[test]
-    fn malformed_or_future_shared_settings_cannot_be_ignored_to_overwrite_fonts() {
+    fn malformed_shared_preferences_never_block_device_typography() {
         let dir = tempfile::tempdir().unwrap();
         let mut v = Vault::create(
             &dir.path().join("bad-portable.vault"),
@@ -933,26 +925,203 @@ mod tests {
         let malformed = br#"{"version":99,"typography":{"size":22}}"#;
         v.put(crate::terminal_preferences::RECORD, malformed)
             .unwrap();
-        assert!(load(&v).is_err());
-        assert!(
-            save(
-                &mut v,
-                Proposal {
-                    vault_scope: original.vault_scope,
-                    revision: original.revision,
-                    settings: Settings::default()
-                }
-            )
-            .is_err()
-        );
-        assert!(v.get(RECORD).unwrap().is_none());
+        // The preferences module still fails closed on its own record...
+        assert!(crate::terminal_preferences::load(&v).is_err());
+        // ...but this device's font settings are independent of it.
+        let saved = save(
+            &mut v,
+            Proposal {
+                vault_scope: original.vault_scope,
+                revision: original.revision,
+                settings: Settings {
+                    size: 16.,
+                    ..Settings::default()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.settings.size, 16.);
+        assert_eq!(load(&v).unwrap().settings.size, 16.);
         assert_eq!(
             v.get(crate::terminal_preferences::RECORD)
                 .unwrap()
                 .unwrap()
                 .as_slice(),
-            malformed
+            malformed,
+            "an unreadable foreign record is left exactly as it was"
         );
+        assert!(!migrate(&mut v).unwrap());
+    }
+    #[test]
+    fn legacy_shared_geometry_migrates_to_desktop_only_and_never_to_android() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = legacy_record(22.0, "JetBrainsMonoNerd");
+        // A desktop without its own record adopts the legacy values and the
+        // field leaves the synced record in the same transaction.
+        let mut desktop =
+            Vault::create(&dir.path().join("desktop.vault"), b"synthetic-master").unwrap();
+        desktop
+            .put(crate::terminal_preferences::RECORD, &legacy)
+            .unwrap();
+        assert!(load(&desktop).unwrap().settings == Settings::default());
+        assert!(migrate_on(&mut desktop, Platform::Desktop).unwrap());
+        let adopted = load(&desktop).unwrap();
+        assert_eq!(adopted.settings.kind, "builtin");
+        assert_eq!(adopted.settings.family, "JetBrainsMonoNerd");
+        assert_eq!(adopted.settings.size, 22.);
+        assert_eq!(adopted.settings.line_height, 1.6);
+        assert_eq!(adopted.settings.padding, 3.);
+        assert!(adopted.settings.ligatures);
+        let cleared = desktop
+            .get(crate::terminal_preferences::RECORD)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !String::from_utf8(cleared.to_vec())
+                .unwrap()
+                .contains("typography")
+        );
+        let preferences = crate::terminal_preferences::load(&desktop).unwrap();
+        assert!(preferences.value.osc52);
+        assert_eq!(preferences.value.cursor_shape, "block");
+        // Idempotent: nothing left to migrate, nothing rewritten.
+        let stamp = desktop
+            .get(crate::terminal_preferences::RECORD)
+            .unwrap()
+            .unwrap();
+        assert!(!migrate_on(&mut desktop, Platform::Desktop).unwrap());
+        assert_eq!(
+            desktop
+                .get(crate::terminal_preferences::RECORD)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            stamp.as_slice()
+        );
+        // A desktop that already remembers its own font keeps it; only the
+        // legacy field is removed.
+        let mut own = Vault::create(&dir.path().join("own.vault"), b"synthetic-master").unwrap();
+        let first = load(&own).unwrap();
+        save(
+            &mut own,
+            Proposal {
+                vault_scope: first.vault_scope,
+                revision: first.revision,
+                settings: Settings {
+                    size: 13.,
+                    ..Settings::default()
+                },
+            },
+        )
+        .unwrap();
+        let own_raw = own.get(RECORD).unwrap().unwrap();
+        let own_revision = load(&own).unwrap().revision;
+        own.put(crate::terminal_preferences::RECORD, &legacy)
+            .unwrap();
+        assert!(migrate_on(&mut own, Platform::Desktop).unwrap());
+        let kept = load(&own).unwrap();
+        assert_eq!(kept.settings.size, 13.);
+        assert_eq!(kept.revision, own_revision);
+        assert_eq!(
+            own.get(RECORD).unwrap().unwrap().as_slice(),
+            own_raw.as_slice()
+        );
+        assert!(
+            !String::from_utf8(
+                own.get(crate::terminal_preferences::RECORD)
+                    .unwrap()
+                    .unwrap()
+                    .to_vec()
+            )
+            .unwrap()
+            .contains("typography")
+        );
+        // Android never adopts: first use is the documented default, its own
+        // record (if any) is untouched and the foreign record is not rewritten.
+        let mut android =
+            Vault::create(&dir.path().join("android.vault"), b"synthetic-master").unwrap();
+        android
+            .put(crate::terminal_preferences::RECORD, &legacy)
+            .unwrap();
+        assert!(!migrate_on(&mut android, Platform::Android).unwrap());
+        assert_eq!(load(&android).unwrap().settings, Settings::default());
+        assert!(android.get(RECORD).unwrap().is_none());
+        assert_eq!(
+            android
+                .get(crate::terminal_preferences::RECORD)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            legacy
+        );
+        let mut android_own =
+            Vault::create(&dir.path().join("android-own.vault"), b"synthetic-master").unwrap();
+        let first = load(&android_own).unwrap();
+        save(
+            &mut android_own,
+            Proposal {
+                vault_scope: first.vault_scope,
+                revision: first.revision,
+                settings: Settings {
+                    size: 12.,
+                    ..Settings::default()
+                },
+            },
+        )
+        .unwrap();
+        android_own
+            .put(crate::terminal_preferences::RECORD, &legacy)
+            .unwrap();
+        let own_raw = android_own.get(RECORD).unwrap().unwrap();
+        assert!(!migrate_on(&mut android_own, Platform::Android).unwrap());
+        assert_eq!(load(&android_own).unwrap().settings.size, 12.);
+        assert_eq!(
+            android_own.get(RECORD).unwrap().unwrap().as_slice(),
+            own_raw.as_slice()
+        );
+        // The next terminal-preferences save on Android drops the stale field.
+        let source = crate::terminal_preferences::load(&android_own).unwrap();
+        crate::terminal_preferences::save(
+            &mut android_own,
+            &source.vault_scope,
+            &source.revision,
+            source.value,
+        )
+        .unwrap();
+        assert!(
+            !String::from_utf8(
+                android_own
+                    .get(crate::terminal_preferences::RECORD)
+                    .unwrap()
+                    .unwrap()
+                    .to_vec()
+            )
+            .unwrap()
+            .contains("typography")
+        );
+        assert_eq!(load(&android_own).unwrap().settings.size, 12.);
+        // No legacy field, no preferences record at all: nothing happens.
+        let mut fresh =
+            Vault::create(&dir.path().join("fresh.vault"), b"synthetic-master").unwrap();
+        assert!(!migrate_on(&mut fresh, Platform::Desktop).unwrap());
+        assert!(fresh.get(RECORD).unwrap().is_none());
+    }
+    /// A `config-terminal-preferences-v1` record as an older version wrote
+    /// it: the shared geometry still mirrored next to the other preferences.
+    fn legacy_record(size: f64, family: &str) -> Vec<u8> {
+        let mut raw =
+            serde_json::to_value(crate::terminal_preferences::Settings::default()).unwrap();
+        raw.as_object_mut().unwrap().insert(
+            "typography".into(),
+            serde_json::json!({
+                "size": size,
+                "line_height": 1.6,
+                "padding": 3.0,
+                "ligatures": true,
+                "builtin_family": family
+            }),
+        );
+        serde_json::to_vec(&raw).unwrap()
     }
     fn saved_host(v: &mut Vault) -> String {
         crate::Repository::new(v)

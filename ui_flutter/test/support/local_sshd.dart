@@ -5,15 +5,18 @@ import 'dart:io';
 class LocalSshd {
   LocalSshd(
     this.directory,
-    this.process,
+    this._process,
     this.port,
     this.username,
-    this.privateKey,
-  );
+    this.privateKey, {
+    this.rsaKeys = false,
+  });
   final Directory directory;
-  final Process process;
+  Process _process;
   final int port;
   final String username, privateKey;
+  final bool rsaKeys;
+  Process get process => _process;
   static Future<LocalSshd> start({
     String? sftpFixture,
     bool agentForwarding = true,
@@ -113,12 +116,75 @@ Subsystem sftp $subsystem
         port,
         username,
         await File('${dir.path}/client').readAsString(),
+        rsaKeys: rsaKeys,
       );
     } catch (_) {
       server?.kill();
       await dir.delete(recursive: true);
       rethrow;
     }
+  }
+
+  /// SHA256 fingerprint of the current host key, as the core reports it.
+  Future<String> fingerprint() async {
+    final result = await Process.run('ssh-keygen', [
+      '-l',
+      '-E',
+      'sha256',
+      '-f',
+      '${directory.path}/host',
+    ]);
+    if (result.exitCode != 0) {
+      throw StateError('ssh-keygen -l failed: ${result.stderr}');
+    }
+    return result.stdout.toString().split(RegExp(r'\s+'))[1];
+  }
+
+  /// A reinstalled server: stop sshd, generate a fresh host key of the same
+  /// type and restart on the same port with the same authorized client key.
+  /// Nothing else about the endpoint changes. Returns the old fingerprint.
+  Future<String> rotateHostKey() async {
+    final previous = await fingerprint();
+    _process.kill();
+    await _process.exitCode;
+    final host = File('${directory.path}/host');
+    await host.delete();
+    final generated = await Process.run('ssh-keygen', [
+      '-q',
+      '-t',
+      rsaKeys ? 'rsa' : 'ed25519',
+      if (rsaKeys) ...['-b', '2048'],
+      '-N',
+      '',
+      '-f',
+      host.path,
+    ]);
+    if (generated.exitCode != 0) {
+      throw StateError('ssh-keygen failed: ${generated.stderr}');
+    }
+    final server = await Process.start('/usr/sbin/sshd', [
+      '-D',
+      '-e',
+      '-f',
+      '${directory.path}/sshd_config',
+    ]);
+    unawaited(server.stdout.drain<void>());
+    unawaited(server.stderr.drain<void>());
+    for (var i = 0; i < 100; i++) {
+      try {
+        final probe = await Socket.connect('127.0.0.1', port);
+        probe.destroy();
+        _process = server;
+        if (await fingerprint() == previous) {
+          throw StateError('the rotated host key must differ');
+        }
+        return previous;
+      } on SocketException {
+        if (i == 99) rethrow;
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+    }
+    throw StateError('unreachable');
   }
 
   Future<void> close() async {

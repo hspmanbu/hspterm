@@ -9,11 +9,13 @@ import '../workbench/file_size.dart';
 import '../workbench/local_file_actions.dart';
 import 'android_file.dart';
 
-/// Where the "本地文件" panel may browse on Android 11+ without the
-/// all-files permission: the app's own storage, plus the directories the
-/// user authorized through the Storage Access Framework
-/// (`ACTION_OPEN_DOCUMENT_TREE`, persisted grants).
-enum LocalRootKind { app, tree }
+/// Where the "本地文件" panel may browse on Android: the app's own storage,
+/// the whole shared storage (Android 11+ "所有文件访问权限", read by path),
+/// plus the directories the user authorized through the Storage Access
+/// Framework (`ACTION_OPEN_DOCUMENT_TREE`, persisted grants) — the fallback
+/// when that permission is not granted, and the only way on Android 10 and
+/// below.
+enum LocalRootKind { app, storage, tree }
 
 class LocalRoot {
   const LocalRoot({
@@ -29,9 +31,33 @@ class LocalRoot {
   /// The tree grant (`content://…/tree/…`) for [LocalRootKind.tree].
   final String? uri;
 
-  /// Filesystem path: always for the app root; for a tree only when the
-  /// provider exposes its volume by path (internal/shared storage).
+  /// Filesystem path: always for the app root and the shared-storage root;
+  /// for a tree only when the provider exposes its volume by path
+  /// (internal/shared storage).
   final String? path;
+}
+
+/// Android 11+ "所有文件访问权限" as far as the panel is concerned.
+class AllFilesAccess {
+  const AllFilesAccess({
+    required this.supported,
+    required this.granted,
+    this.root,
+  });
+
+  /// Nothing to offer: other platforms, and Android 10 and below where the
+  /// setting does not exist (the panel keeps its SAF trees there).
+  static const none = AllFilesAccess(supported: false, granted: false);
+
+  /// Whether the system settings page for the permission exists.
+  final bool supported;
+
+  /// Whether the user turned it on; [LocalStorageBackend.roots] then
+  /// includes the shared-storage root.
+  final bool granted;
+
+  /// The shared-storage root the grant unlocks (`/storage/emulated/0`).
+  final String? root;
 }
 
 /// One entry of a local directory. [path] is the filesystem path when the
@@ -94,12 +120,22 @@ class LocalDirectory {
 }
 
 /// What the panel needs from the device. The platform implementation reads
-/// the app directory with `dart:io` and authorized trees through the
+/// the app directory and — on Android 11+ with "所有文件访问权限" — the
+/// shared storage with `dart:io`, and authorized trees through the
 /// `hspterm/android_file` channel; the prototype uses an in-memory one.
 abstract class LocalStorageBackend {
   /// The app-private root; valid after [prepare].
   LocalRoot get appRoot;
   Future<void> prepare();
+
+  /// Android 11+ "所有文件访问权限": [AllFilesAccess.none] where it does not
+  /// exist. Re-queried when the app resumes (the user may have toggled it
+  /// in the system settings).
+  Future<AllFilesAccess> allFilesAccess();
+
+  /// Opens the system settings page for that permission; false when the
+  /// device has none (Android 10 and below).
+  Future<bool> requestAllFilesAccess();
   Future<List<LocalRoot>> roots();
   Future<LocalRoot?> pickRoot();
   Future<void> releaseRoot(LocalRoot root);
@@ -172,6 +208,10 @@ class MemoryLocalStorage implements LocalStorageBackend {
   @override
   Future<void> prepare() async {}
   @override
+  Future<AllFilesAccess> allFilesAccess() async => AllFilesAccess.none;
+  @override
+  Future<bool> requestAllFilesAccess() async => false;
+  @override
   Future<List<LocalRoot>> roots() async => List.unmodifiable(_roots);
   @override
   Future<LocalRoot?> pickRoot() async => null;
@@ -240,8 +280,10 @@ class MemoryLocalStorage implements LocalStorageBackend {
   Future<bool> saveAs(LocalEntry entry) async => false;
 }
 
-/// The device: the app's own directory through `dart:io`, authorized
-/// trees through the Storage Access Framework.
+/// The device: the app's own directory through `dart:io`, the shared
+/// storage through `dart:io` as well on Android 11+ with "所有文件访问权限"
+/// (the root and its first-level folders, which the SAF picker refuses to
+/// grant), and authorized trees through the Storage Access Framework.
 class PlatformLocalStorage implements LocalStorageBackend {
   PlatformLocalStorage();
   LocalRoot? _appRoot;
@@ -251,6 +293,10 @@ class PlatformLocalStorage implements LocalStorageBackend {
   /// `<app support>/HSPTerm`: where "下载到本地文件" lands and what the
   /// app root shows. Created by [prepare].
   static const appDirectoryName = 'HSPTerm';
+
+  /// Root id and name of the shared storage under "所有文件访问权限".
+  static const storageRootId = 'storage';
+  static const storageRootName = '内部存储';
 
   /// Name of the cache subdirectory uploads of URI-only documents copy
   /// through (`<cache>/local-upload`); cleared at every start.
@@ -303,10 +349,44 @@ class PlatformLocalStorage implements LocalStorageBackend {
   }
 
   @override
+  Future<AllFilesAccess> allFilesAccess() async {
+    if (!androidSafSupported) return AllFilesAccess.none;
+    final state = await androidAllFilesAccess();
+    return AllFilesAccess(
+      supported: state.supported,
+      granted: state.granted,
+      root: state.root,
+    );
+  }
+
+  @override
+  Future<bool> requestAllFilesAccess() async {
+    if (!androidSafSupported) return false;
+    return requestAndroidAllFilesAccess();
+  }
+
+  /// The shared-storage root "所有文件访问权限" unlocks, read by path.
+  LocalRoot _storageRoot(String? path) => LocalRoot(
+    id: storageRootId,
+    name: storageRootName,
+    kind: LocalRootKind.storage,
+    path: path ?? '/storage/emulated/0',
+  );
+
+  /// With the permission granted, the shared-storage root covers every
+  /// shared-storage tree the user may have authorized before, so the SAF
+  /// trees step aside (their grants stay on record and return once the
+  /// permission is turned off). Without it, they are the way in.
+  @override
   Future<List<LocalRoot>> roots() async {
     if (_appRoot == null) await prepare();
     if (!androidSafSupported) return [appRoot];
+    final access = await allFilesAccess();
     final result = <LocalRoot>[appRoot];
+    if (access.granted) {
+      result.add(_storageRoot(access.root));
+      return result;
+    }
     for (final tree in await listAndroidTreeRoots()) {
       result.add(
         LocalRoot(

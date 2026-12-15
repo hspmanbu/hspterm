@@ -64,6 +64,10 @@ pub fn load_with_history_default(v: &Vault, history_lines: u32) -> Result<View> 
     if value.colors == hspterm_term_core::preferences::Colors::legacy_default() {
         value.colors = hspterm_term_core::preferences::Colors::default();
     }
+    // Font/size are device-local (`typography`): a legacy shared geometry
+    // still stored in this record is ignored here, so another device's
+    // choice never reaches this device's terminal.
+    value.typography = None;
     value.validate()?;
     Ok(View {
         vault_scope: v.instance_id().into(),
@@ -72,6 +76,12 @@ pub fn load_with_history_default(v: &Vault, history_lines: u32) -> Result<View> 
     })
 }
 pub fn save(v: &mut Vault, scope: &str, expected: &str, value: Settings) -> Result<View> {
+    // Never persist the legacy shared geometry: typography belongs to the
+    // device-local record and must not travel with the synced preferences.
+    let value = Settings {
+        typography: None,
+        ..value
+    };
     value.validate()?;
     if scope != v.instance_id() {
         return Err(PreferencesError::Changed);
@@ -206,6 +216,67 @@ mod tests {
             reloaded.value.colors, custom.colors,
             "a user-customized palette must survive the migration untouched"
         );
+    }
+    #[test]
+    fn legacy_shared_geometry_is_ignored_on_load_and_never_written_by_save() {
+        use hspterm_term_core::preferences::Typography;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-geometry.vault");
+        let mut v = Vault::create(&path, b"synthetic-geometry-master").unwrap();
+        // A record written by an older version carried a shared geometry.
+        let mut raw = serde_json::to_value(Settings::default()).unwrap();
+        raw.as_object_mut().unwrap().insert(
+            "typography".into(),
+            serde_json::json!({
+                "size": 22.0,
+                "line_height": 1.5,
+                "padding": 4.0,
+                "ligatures": true,
+                "builtin_family": "JetBrainsMonoNerd"
+            }),
+        );
+        v.put(RECORD, &serde_json::to_vec(&raw).unwrap()).unwrap();
+        let before = v.get(RECORD).unwrap().unwrap();
+        let loaded = load(&v).unwrap();
+        assert!(
+            loaded.value.typography.is_none(),
+            "another device's geometry must not reach this device"
+        );
+        assert_eq!(
+            v.get(RECORD).unwrap().unwrap().as_slice(),
+            before.as_slice(),
+            "read never rewrites the record"
+        );
+        // Even a caller that hands the legacy field back never persists it.
+        let mut edited = loaded.value.clone();
+        edited.osc52 = false;
+        let saved = save(
+            &mut v,
+            &loaded.vault_scope,
+            &loaded.revision,
+            Settings {
+                typography: Some(Typography {
+                    size: 30.,
+                    line_height: 1.4,
+                    padding: 8.,
+                    ligatures: false,
+                    builtin_family: None,
+                }),
+                ..edited
+            },
+        )
+        .unwrap();
+        assert!(saved.value.typography.is_none());
+        assert!(!saved.value.osc52);
+        let stored = v.get(RECORD).unwrap().unwrap();
+        assert!(
+            !String::from_utf8(stored.to_vec())
+                .unwrap()
+                .contains("typography")
+        );
+        drop(v);
+        let v = Vault::open(&path, b"synthetic-geometry-master").unwrap();
+        assert!(load(&v).unwrap().value.typography.is_none());
     }
 }
 

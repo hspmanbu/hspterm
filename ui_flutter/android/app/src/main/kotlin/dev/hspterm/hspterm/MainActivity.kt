@@ -4,6 +4,9 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
 import android.util.Log
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
@@ -30,12 +33,20 @@ import java.io.IOException
 /// FileProvider `content://` URI through `ACTION_VIEW` (`file://` URIs are
 /// rejected since API 24).
 ///
-/// Downloads and the "本地文件" panel: the user picks shared-storage folders
-/// through `ACTION_OPEN_DOCUMENT_TREE` (persisted grants, no storage
-/// permission). Folders open in the system file manager (DocumentsUI, which
-/// handles `ACTION_VIEW` of a `vnd.android.document/directory` document);
-/// documents open by their tree-scoped URI so the grant travels with the
-/// intent; a downloaded file on shared storage opens through the FileProvider.
+/// Downloads and the "本地文件" panel: on Android 11+ the user is sent to the
+/// system settings page (`ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION`) to
+/// turn on "所有文件访问权限" (`MANAGE_EXTERNAL_STORAGE`); once granted,
+/// `Environment.isExternalStorageManager()` is true and the Dart side reads
+/// `/storage/emulated/0` — the root and its first-level folders, which the
+/// `ACTION_OPEN_DOCUMENT_TREE` picker refuses to grant — with plain file
+/// I/O. Without the grant (and on Android 10 and below, where the setting
+/// does not exist) the panel keeps the Storage Access Framework: the user
+/// picks shared-storage folders through `ACTION_OPEN_DOCUMENT_TREE`
+/// (persisted grants, no storage permission). Folders open in the system
+/// file manager (DocumentsUI, which handles `ACTION_VIEW` of a
+/// `vnd.android.document/directory` document); documents open by their
+/// tree-scoped URI so the grant travels with the intent; a downloaded file
+/// on shared storage opens through the FileProvider.
 ///
 /// [UNVERIFIED device]: written and built on Linux, verified on an x86_64
 /// emulator (API 35) only.
@@ -73,6 +84,8 @@ class MainActivity : FlutterActivity() {
                 "viewDirectory" -> result.success(viewDirectory(call.argument<String>("path")!!))
                 "viewDocument" -> result.success(viewDocument(call, result))
                 "pickTree" -> pickTree(result)
+                "allFilesAccess" -> result.success(allFilesAccess())
+                "requestAllFilesAccess" -> result.success(requestAllFilesAccess())
                 "listRoots" -> result.success(LocalDocuments.roots(this).map { it.toMap() })
                 "listTree" -> listTree(call, result)
                 "releaseTree" -> releaseTree(call, result)
@@ -134,6 +147,33 @@ class MainActivity : FlutterActivity() {
             pendingTree = null
             result.error("unsupported", "此设备没有可用的目录授权选择器", null)
         }
+    }
+
+    /// Android 11+ "所有文件访问权限" (`MANAGE_EXTERNAL_STORAGE`): whether the
+    /// setting exists on this Android version, whether it is on for this
+    /// app, and the shared-storage root it unlocks (`/storage/emulated/0`).
+    /// Android 10 and below have neither the setting nor the need: the
+    /// caller keeps the Storage Access Framework.
+    private fun allFilesAccess(): Map<String, Any?> {
+        val supported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        return mapOf(
+            "supported" to supported,
+            "granted" to (supported && Environment.isExternalStorageManager()),
+            "root" to LocalDocuments.sharedStorageRoot(),
+        )
+    }
+
+    /// Opens the system page where the user turns on "所有文件访问权限" for
+    /// this app. The app-specific page is preferred; ROMs without it get the
+    /// generic one. The page is a separate activity, so the caller re-checks
+    /// [allFilesAccess] when it resumes. False when the device has neither.
+    private fun requestAllFilesAccess(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+        val appPage = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+            data = Uri.parse("package:$packageName")
+        }
+        if (start(appPage)) return true
+        return start(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

@@ -27,7 +27,13 @@ abstract interface class HostStore {
   Future<void> createGroup(String name);
   Future<void> renameGroup(String id, String name);
   Future<void> deleteGroup(String id);
-  Future<rust.HostKeyInfo> generate(rust.HostConfig host, String? passphrase);
+
+  /// `comment` becomes the trailing public-key comment; null leaves it empty.
+  Future<rust.HostKeyInfo> generate(
+    rust.HostConfig host,
+    String? passphrase, {
+    String? comment,
+  });
   Future<rust.HostKeyInfo> importKey(
     rust.HostConfig host,
     String path,
@@ -36,6 +42,12 @@ abstract interface class HostStore {
   Future<rust.HostKeyInfo> publicKey(String id);
   Future<void> exportKey(String id, String path, String masterPassword);
   Future<void> exportPublicKey(String id, String path);
+
+  /// Host-key trust records about one saved host (counts only).
+  Future<rust.HostTrustRecords> hostTrust(String id);
+
+  /// Delete every host-key trust record about one saved host.
+  Future<rust.HostTrustRecords> forgetTrust(String id);
 }
 
 /// Optional coherent-read capability; old fixtures can retain the small store
@@ -108,8 +120,15 @@ class NativeHostStore implements HostStore, HostCatalogStore {
   @override
   Future<void> deleteGroup(String id) => rust.deleteHostGroup(id: id);
   @override
-  Future<rust.HostKeyInfo> generate(rust.HostConfig host, String? passphrase) =>
-      rust.generateHostKey(host: host, passphrase: passphrase);
+  Future<rust.HostKeyInfo> generate(
+    rust.HostConfig host,
+    String? passphrase, {
+    String? comment,
+  }) => rust.generateHostKey(
+    host: host,
+    passphrase: passphrase,
+    comment: comment,
+  );
   @override
   Future<rust.HostKeyInfo> importKey(
     rust.HostConfig host,
@@ -124,4 +143,10 @@ class NativeHostStore implements HostStore, HostCatalogStore {
   @override
   Future<void> exportPublicKey(String id, String path) =>
       rust.exportHostPublicKey(id: id, path: path);
+  @override
+  Future<rust.HostTrustRecords> hostTrust(String id) =>
+      rust.hostTrustRecords(hostId: id);
+  @override
+  Future<rust.HostTrustRecords> forgetTrust(String id) =>
+      rust.forgetHostTrust(hostId: id);
 }

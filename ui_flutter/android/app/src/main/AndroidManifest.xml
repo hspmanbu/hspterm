@@ -4,6 +4,15 @@
          SSH session lost and transfer finished/failed while the app is in
          the background (see workbench/android_notices.dart). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <!-- Android 11+: the "本地文件" panel browses the whole shared storage
+         (/storage/emulated/0 and its first-level folders, which the
+         ACTION_OPEN_DOCUMENT_TREE picker refuses to grant) with dart:io once
+         the user turns on "所有文件访问权限" in the system settings
+         (Environment.isExternalStorageManager). Nothing is granted at install:
+         the panel sends the user to that settings page, and without the grant
+         it keeps the Storage Access Framework trees. Android 10 and below
+         never use this permission (scoped storage / SAF as before). -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
     <application
         android:label="hspterm"
         android:name="${applicationName}"

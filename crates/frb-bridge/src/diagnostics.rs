@@ -26,6 +26,12 @@ pub enum DiagnosticCode {
     DisconnectRequested,
     HostKeyAccepted,
     HostKeyRejected,
+    /// A changed host key was explicitly confirmed and replaced its stored pin.
+    HostKeyChangedAccepted,
+    /// A changed host key was declined; the stored pin stays and the route is blocked.
+    HostKeyChangedRejected,
+    /// All host-key trust records of one host were deleted on request.
+    HostTrustForgotten,
     VaultOpened,
     ConfigurationRestored,
     TerminalPreferencesSaved,

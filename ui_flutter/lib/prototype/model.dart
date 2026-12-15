@@ -117,8 +117,18 @@ class DemoProxy {
 }
 
 class KeyDetails {
-  const KeyDetails(this.publicKey, this.fingerprint, this.algorithm);
+  const KeyDetails(
+    this.publicKey,
+    this.fingerprint,
+    this.algorithm, {
+    this.privateKey,
+  });
   final String publicKey, fingerprint, algorithm;
+
+  /// Private text of a key just generated or imported, handed to the form
+  /// once so the user sees what was stored; null when only the public key
+  /// was read back. The stored copy stays in the encrypted vault.
+  final String? privateKey;
 }
 
 /// One path the server refused to delete, with the restricted reason code and
@@ -440,6 +450,7 @@ class WorkbenchModel extends ChangeNotifier {
     DemoHost host, {
     String? path,
     String? passphrase,
+    String? comment,
   }) => throw UnsupportedError('Mock 模式不生成或读取私钥');
   Future<KeyDetails> publicKey(String id) =>
       throw UnsupportedError('Mock 模式没有真实密钥');

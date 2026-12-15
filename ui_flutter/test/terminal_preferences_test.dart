@@ -63,51 +63,57 @@ Future<void> tap(WidgetTester tester, String key) async {
 }
 
 void main() {
-  test('portable geometry is immutable and rejects local font mapping or invalid dimensions', () {
-    final raw = fixture().value.toJson();
-    raw['typography'] = {
-      'size': 19.5,
-      'line_height': 1.6,
-      'padding': 7.0,
-      'ligatures': true,
-      'builtin_family': 'JetBrainsMonoNerd',
-    };
-    final parsed = TerminalPreferencesValue.parse(raw);
-    expect(parsed.toJson()['typography'], raw['typography']);
-    expect(() => parsed.typography!['size'] = 20, throwsUnsupportedError);
-    expect(
-      () => TerminalPreferencesValue.parse({
-        ...raw,
-        'typography': {
-          ...raw['typography'] as Map<String, dynamic>,
-          'builtin_family': 'private-local-font',
-        },
-      }),
-      throwsFormatException,
-    );
-    expect(
-      () => TerminalPreferencesValue.parse({
-        ...raw,
-        'typography': {
-          ...raw['typography'] as Map<String, dynamic>,
-          'family': 'private-local-font',
-        },
-      }),
-      throwsFormatException,
-    );
-    expect(
-      () => TerminalPreferencesValue.parse({
-        ...raw,
-        'typography': {
-          ...raw['typography'] as Map<String, dynamic>,
-          'size': double.nan,
-        },
-      }),
-      throwsFormatException,
-    );
-  });
+  test(
+    'legacy shared geometry key is validated but never carried into a save',
+    () {
+      // Font/size are device-local (typography_store): a record from an older
+      // version may still carry the shared field; it is parsed strictly so a
+      // corrupt value fails closed, then dropped instead of round-tripped.
+      final raw = fixture().value.toJson();
+      expect(raw.containsKey('typography'), false);
+      raw['typography'] = {
+        'size': 19.5,
+        'line_height': 1.6,
+        'padding': 7.0,
+        'ligatures': true,
+        'builtin_family': 'JetBrainsMonoNerd',
+      };
+      final parsed = TerminalPreferencesValue.parse(raw);
+      expect(parsed.toJson().containsKey('typography'), false);
+      expect(
+        () => TerminalPreferencesValue.parse({
+          ...raw,
+          'typography': {
+            ...raw['typography'] as Map<String, dynamic>,
+            'builtin_family': 'private-local-font',
+          },
+        }),
+        throwsFormatException,
+      );
+      expect(
+        () => TerminalPreferencesValue.parse({
+          ...raw,
+          'typography': {
+            ...raw['typography'] as Map<String, dynamic>,
+            'family': 'private-local-font',
+          },
+        }),
+        throwsFormatException,
+      );
+      expect(
+        () => TerminalPreferencesValue.parse({
+          ...raw,
+          'typography': {
+            ...raw['typography'] as Map<String, dynamic>,
+            'size': double.nan,
+          },
+        }),
+        throwsFormatException,
+      );
+    },
+  );
   testWidgets(
-    'saving cursor or clipboard preferences preserves shared typography from the original snapshot',
+    'saving cursor or clipboard preferences never writes a typography key',
     (tester) async {
       final raw = fixture().value.toJson();
       raw['typography'] = {
@@ -128,7 +134,7 @@ void main() {
       await tap(tester, 'terminal-preferences-confirm');
       expect(gateway.saves, 1);
       expect(gateway.received!.osc52, false);
-      expect(gateway.received!.typography, raw['typography']);
+      expect(gateway.received!.toJson().containsKey('typography'), false);
       await tester.pumpWidget(const SizedBox());
     },
   );
