@@ -6,11 +6,20 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <cwchar>
 #include <memory>
 #include <mutex>
 
 namespace hspterm {
 namespace {
+// Equivalent of wcsncpy without the MSVC deprecation warning: copies at
+// most count wide characters and zero-fills the remainder of dst.
+void copy_wide(wchar_t* dst, const wchar_t* src, size_t count) {
+  size_t n = 0;
+  for (; n < count && src[n]; ++n) dst[n] = src[n];
+  for (; n < count; ++n) dst[n] = L'\0';
+}
+
 
 // Largest single pull per IStream::Read. A short read is legal and keeps one
 // chunk per Dart round trip; the whole file is never buffered here.
@@ -172,7 +181,7 @@ class StreamReader final : public IStream {
       const std::wstring& name = shared_->files[index_].name;
       stat->pwcsName = static_cast<LPOLESTR>(CoTaskMemAlloc((name.size() + 1) * sizeof(wchar_t)));
       if (!stat->pwcsName) return E_OUTOFMEMORY;
-      wcscpy(stat->pwcsName, name.c_str());
+      std::memcpy(stat->pwcsName, name.c_str(), (name.size() + 1) * sizeof(wchar_t));
     }
     return S_OK;
   }
@@ -397,7 +406,7 @@ class DataObject final : public IDataObject, public IDropSource {
       descriptor.nFileSizeHigh = static_cast<DWORD>(file.bytes >> 32);
       descriptor.nFileSizeLow = static_cast<DWORD>(file.bytes & 0xffffffffull);
       // Names were validated to fit cFileName including the terminator.
-      wcsncpy(descriptor.cFileName, file.name.c_str(), kMaxNameUnits);
+      copy_wide(descriptor.cFileName, file.name.c_str(), kMaxNameUnits);
     }
     GlobalUnlock(memory);
     medium->tymed = TYMED_HGLOBAL;
