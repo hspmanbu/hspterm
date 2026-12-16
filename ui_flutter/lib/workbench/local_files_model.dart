@@ -2,12 +2,32 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
+import '../platform/android_file.dart' show androidSafSupported;
 import '../platform/local_storage.dart';
 import '../prototype/model.dart';
 
 /// Identity of a transfer task once it stopped running, for the upload cache
 /// cleanup: [finished] tasks never read their local source again.
 typedef TransferEnded = ({String id, bool finished});
+
+/// Outcome of a local paste: how many entries landed, which names the
+/// directory already had (skipped, never overwritten) and which failed.
+typedef LocalPasteResult = ({
+  int pasted,
+  List<String> skipped,
+  List<String> failed,
+});
+
+/// A paste that moved or copied some entries and failed on others; the
+/// panel reports [result] alongside the first [message].
+class LocalPasteFailure implements Exception {
+  const LocalPasteFailure(this.result, this.message);
+  final LocalPasteResult result;
+  final String message;
+
+  @override
+  String toString() => message;
+}
 
 /// Browsing state of the "本地文件" panel: roots (the app's own storage, the
 /// shared storage under Android 11+ "所有文件访问权限", and the SAF directory
@@ -18,8 +38,14 @@ typedef TransferEnded = ({String id, bool finished});
 /// Nothing here connects anything or touches a remote; the panel feeds the
 /// resolved local paths to the workbench's transfer queue.
 class LocalFilesController extends ChangeNotifier {
-  LocalFilesController({required this.backend});
+  LocalFilesController({required this.backend, this.prepare = true});
   final LocalStorageBackend backend;
+
+  /// Whether [start] runs the backend's [LocalStorageBackend.prepare]. A
+  /// second controller over the same backend (the download-location picker)
+  /// leaves it to the first: preparing again would clear the upload cache
+  /// copies in-flight tasks still read.
+  final bool prepare;
 
   List<LocalRoot> roots = const [];
   LocalDirectory? directory;
@@ -67,7 +93,7 @@ class LocalFilesController extends ChangeNotifier {
 
   Future<void> _prepare() async {
     try {
-      await backend.prepare();
+      if (prepare) await backend.prepare();
       ready = true;
     } finally {
       _preparing = null;
@@ -92,6 +118,35 @@ class LocalFilesController extends ChangeNotifier {
     }
     return null;
   }
+
+  /// What the panel's location menu lists: the app's own storage and the
+  /// phone's storage, always — the latter as the entry to its authorization
+  /// where it is not granted yet — then every authorized directory. Desktop
+  /// has only the first.
+  List<LocalRoot> get locations {
+    final result = <LocalRoot>[];
+    for (final root in roots) {
+      if (root.kind != LocalRootKind.storage) result.add(root);
+    }
+    if (androidSafSupported) {
+      final index = result.isEmpty ? 0 : 1;
+      result.insert(
+        index,
+        storageRoot ??
+            LocalRoot(
+              id: PlatformLocalStorage.storageRootId,
+              name: PlatformLocalStorage.storageRootName,
+              kind: LocalRootKind.storage,
+              path: access.root ?? '/storage/emulated/0',
+            ),
+      );
+    }
+    return result;
+  }
+
+  /// Whether "手机内部存储" can be browsed now (Android 11+ with the grant);
+  /// false means the panel sends the user to the authorization first.
+  bool get storageAvailable => androidSafSupported && access.granted;
 
   /// "去设置": opens the system page for Android 11+ "所有文件访问权限".
   /// The page is another activity, so the grant is picked up by [resumed]
@@ -348,6 +403,86 @@ class LocalFilesController extends ChangeNotifier {
       _fail('新建文件夹失败：${describe(error)}');
       return null;
     }
+  }
+
+  Future<LocalEntry?> createFile(String name) async {
+    final parent = directory!;
+    try {
+      final created = await backend.createFile(parent, name);
+      await refresh();
+      return created;
+    } catch (error) {
+      _fail('新建文件失败：${describe(error)}');
+      return null;
+    }
+  }
+
+  // --- copy / cut / paste ---------------------------------------------------
+
+  /// The file clipboard of the panel: entries copied or cut from the
+  /// directory shown then, pasted into whatever directory is shown later.
+  List<LocalEntry> clipboard = const [];
+  bool clipboardIsCut = false;
+  int clipboardRevision = 0;
+  bool get hasClipboard => clipboard.isNotEmpty;
+
+  /// Copies (or cuts with [cut]) [entries]: a cut consumes its entries at
+  /// the first successful paste, a copy may be pasted again and again.
+  void copyEntries(Iterable<LocalEntry> entries, {required bool cut}) {
+    final taken = List<LocalEntry>.unmodifiable(entries);
+    if (taken.isEmpty) return;
+    clipboard = taken;
+    clipboardIsCut = cut;
+    clipboardRevision++;
+    _notify();
+  }
+
+  /// Pastes the clipboard into the directory shown: a cut moves, a copy
+  /// copies. An entry whose name exists in the directory is skipped, never
+  /// overwritten; a failed one is reported after the rest ran. A cut that
+  /// was fully pasted leaves the clipboard; one with skipped or failed
+  /// entries keeps exactly those for another try.
+  Future<LocalPasteResult> paste() async {
+    final target = directory;
+    if (target == null || clipboard.isEmpty) {
+      return (pasted: 0, skipped: const <String>[], failed: const <String>[]);
+    }
+    final entries = clipboard;
+    final taken = <LocalEntry>[];
+    final skipped = <String>[];
+    final failed = <String>[];
+    final errors = <Object>[];
+    for (final entry in entries) {
+      // Never overwrite: a name the directory already has is skipped.
+      if (this.entries.any((e) => e.name == entry.name) ||
+          taken.any((e) => e.name == entry.name)) {
+        skipped.add(entry.name);
+        continue;
+      }
+      try {
+        await backend.transferEntry(entry, target, move: clipboardIsCut);
+        taken.add(entry);
+      } catch (error) {
+        failed.add(entry.name);
+        errors.add(error);
+      }
+    }
+    if (clipboardIsCut) {
+      final remaining = entries.where((e) => !taken.contains(e)).toList();
+      clipboard = remaining;
+      clipboardRevision++;
+      if (remaining.isEmpty) clipboardIsCut = false;
+    }
+    await refresh();
+    final result = (
+      pasted: taken.length,
+      skipped: List<String>.unmodifiable(skipped),
+      failed: List<String>.unmodifiable(failed),
+    );
+    if (errors.isNotEmpty) {
+      throw LocalPasteFailure(result, '部分项目未能粘贴：${describe(errors.first)}');
+    }
+    return result;
   }
 
   Future<LocalEntry?> rename(LocalEntry entry, String name) async {

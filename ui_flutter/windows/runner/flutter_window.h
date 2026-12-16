@@ -14,6 +14,7 @@
 
 #include "win32_window.h"
 #include "explorer_drop.h"
+#include "explorer_export.h"
 #include "process_memory.h"
 
 // A window that does nothing but host a Flutter view.
@@ -40,6 +41,7 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> window_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> secure_unlock_;
   std::unique_ptr<ExplorerDropBridge> explorer_drop_;
+  std::unique_ptr<ExplorerExportBridge> explorer_export_;
   std::future<std::optional<ProcessMemorySample>> memory_sample_;
   std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> memory_reply_;
   bool integrated_frame_ = false;

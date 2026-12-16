@@ -177,6 +177,12 @@ class PrototypeAppState extends State<PrototypeApp> {
   }) async {
     if (m.page != WorkPage.workspace && !await leave()) return;
     if (!mounted || m.isClosing) return;
+    // A session exists but the quick-connect page is up (the + strip's new
+    // tab): a pane tab means the workbench, not the start page. 本地文件
+    // needs no host at all, so it leaves the page without a session too.
+    if ((m.sessions.isNotEmpty && m.root != null) || local) {
+      m.startPage = false;
+    }
     m.sidebar = sidebar;
     // The terminal tab keeps whichever file pane was last in front; the
     // SFTP and 本地文件 tabs select it explicitly.
@@ -269,6 +275,9 @@ class PrototypeAppState extends State<PrototypeApp> {
         m.sidebar = false;
         m.queueMaximized = false;
         m.filesMaximized = false;
+        // With no host there is no terminal to close the pane onto: back
+        // to the quick-connect page.
+        if (m.root == null) m.startPage = true;
         m.changed();
       case BackAction.backToWorkspace:
         if (await leave() && mounted) m.show(WorkPage.workspace);
@@ -681,7 +690,9 @@ class PrototypeAppState extends State<PrototypeApp> {
                     sshNetworkSettingsBuilder: widget.sshNetworkSettingsBuilder,
                   ),
                   WorkPage.workspace =>
-                    m.startPage || m.root == null
+                    // 本地文件 is the one pane that shows without a host
+                    // (touch shell): no start page in front of it.
+                    m.startPage || (m.root == null && !m.localFiles)
                         ? StartPage(
                             model: m,
                             manage: () => navigate(WorkPage.hosts),
@@ -843,20 +854,24 @@ class _TouchNavBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final m = model, scheme = Theme.of(context).colorScheme;
     final workspace = m.page == WorkPage.workspace && !m.startPage;
+    // Nothing connected yet: 终端 and SFTP have nothing to show. They stay
+    // greyed until a host is connected (a tap says so); 本地文件 works
+    // without any connection.
+    final connected = m.sessions.isNotEmpty;
     final items = <(String, IconData, String, bool, Future<void> Function())>[
       (
         'terminal',
         Icons.terminal_outlined,
         '终端',
         workspace && !m.sidebar,
-        () => pane(false),
+        connected ? () => pane(false) : () async => _needsHost(context),
       ),
       (
         'sftp',
         Icons.folder_open_outlined,
         'SFTP',
         workspace && m.sidebar && !m.localFiles,
-        () => pane(true),
+        connected ? () => pane(true) : () async => _needsHost(context),
       ),
       (
         'local',
@@ -881,6 +896,7 @@ class _TouchNavBar extends StatelessWidget {
       ),
       ('exit', Icons.logout, '退出', false, exit),
     ];
+    final disabled = scheme.onSurfaceVariant.withValues(alpha: .35);
     return Container(
       key: const ValueKey('touch-nav'),
       height: 50,
@@ -895,6 +911,7 @@ class _TouchNavBar extends StatelessWidget {
               child: Semantics(
                 button: true,
                 selected: active,
+                enabled: !_locked(id, connected),
                 child: InkWell(
                   key: ValueKey('touch-nav-$id'),
                   onTap: () => unawaited(action()),
@@ -906,7 +923,9 @@ class _TouchNavBar extends StatelessWidget {
                         size: 18,
                         color: active
                             ? scheme.primary
-                            : scheme.onSurfaceVariant,
+                            : (_locked(id, connected)
+                                  ? disabled
+                                  : scheme.onSurfaceVariant),
                       ),
                       Text(
                         label,
@@ -914,7 +933,9 @@ class _TouchNavBar extends StatelessWidget {
                           fontSize: 10,
                           color: active
                               ? scheme.primary
-                              : scheme.onSurfaceVariant,
+                              : (_locked(id, connected)
+                                    ? disabled
+                                    : scheme.onSurfaceVariant),
                         ),
                       ),
                     ],
@@ -925,6 +946,15 @@ class _TouchNavBar extends StatelessWidget {
         ],
       ),
     );
+  }
+
+  /// 终端 and SFTP stay greyed until a host is connected; every other
+  /// entry (本地文件 above all) works without one.
+  static bool _locked(String id, bool connected) =>
+      !connected && (id == 'terminal' || id == 'sftp');
+
+  static void _needsHost(BuildContext context) {
+    showTouchNotice(context, '请先连接主机', duration: const Duration(seconds: 3));
   }
 }
 

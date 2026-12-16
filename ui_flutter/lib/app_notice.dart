@@ -114,6 +114,55 @@ void showAppNotice(
   );
 }
 
+/// Touch shell: a confirmation or hint the user must see right away —
+/// "已复制 N 项，可粘贴", "请先连接主机". The phone has no quiet status area
+/// for info notices, so this shows a short floating SnackBar as well; it is
+/// never an error, so it does not take the place of a real warning. The
+/// SnackBar floats above the shell's bottom navigation and status line, so
+/// it never covers the tabs the user may be about to tap.
+void showTouchNotice(
+  BuildContext context,
+  String text, {
+  Duration duration = const Duration(seconds: 2),
+}) {
+  _publishQuiet(text, AppNoticeLevel.info, null);
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  if (messenger == null) return;
+  final chrome = _bottomChrome(context);
+  messenger
+    ..hideCurrentSnackBar()
+    ..showSnackBar(
+      SnackBar(
+        content: Text(text),
+        duration: duration,
+        behavior: SnackBarBehavior.floating,
+        margin: chrome > 0
+            ? EdgeInsets.fromLTRB(8, 0, 8, chrome + 6)
+            : const EdgeInsets.fromLTRB(8, 0, 8, 8),
+      ),
+    );
+}
+
+/// Height of the touch shell's bottom chrome (navigation bar + status line)
+/// inside the Scaffold that will show a SnackBar; zero where there is none.
+double _bottomChrome(BuildContext context) {
+  final scaffold = Scaffold.maybeOf(context);
+  if (scaffold == null) return 0;
+  var height = 0.0;
+  void visit(Element element) {
+    final key = element.widget.key;
+    if (key == const ValueKey('touch-nav') ||
+        key == const ValueKey('workbench-status-bar')) {
+      final box = element.renderObject;
+      if (box is RenderBox && box.hasSize) height += box.size.height;
+    }
+    element.visitChildElements(visit);
+  }
+
+  (scaffold.context as Element).visitChildElements(visit);
+  return height;
+}
+
 /// Shows the latest quiet notice in the status area, fading it out after
 /// [visibleFor]. Errors never appear here, so a quiet message cannot cover a
 /// real SnackBar error.

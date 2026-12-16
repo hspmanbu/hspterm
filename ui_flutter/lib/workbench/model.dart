@@ -1452,6 +1452,7 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
     String remote,
     bool upload, {
     int? expectedGeneration,
+    String? origin,
   }) async {
     if (_disposed || _shutdown != null) throw StateError('应用正在关闭，不能开始传输');
     final s = _connected(session);
@@ -1465,6 +1466,7 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
       remote: remote,
       upload: upload,
       expectedGeneration: generation,
+      origin: origin,
     );
     await _refreshAfterTransferMutation();
     return id;
@@ -1819,6 +1821,32 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
       return;
     }
     if (action == 'pause' || action == 'cancel') {
+      if (action == 'cancel' &&
+          !task.busy &&
+          task.upload &&
+          task.remoteTransport != 'explorer_drag') {
+        // Cancel deletes what the task created. A running task does that as
+        // it stops; one that is not running needs its own session to reach
+        // the uploaded remote files, so prefer the connected original
+        // session (never connect on our own). Without one the plain stop
+        // still cancels a task that created nothing.
+        final s = chooseTransferConnection(
+          sessions.cast<LiveTerminalSession>(),
+          focus: focus as LiveTerminalSession?,
+          hostId: task.hostId,
+          preferredId: task.terminalId,
+          preferredGeneration: task.terminalGeneration,
+        );
+        if (s != null && s.controller.connected) {
+          await rust.cancelTransfer(
+            id: s.controller.id!,
+            taskId: task.id,
+            expectedGeneration: s.controller.generation,
+          );
+          await _refreshAfterTransferMutation();
+          return;
+        }
+      }
       await rust.stopTransfer(taskId: task.id, cancel: action == 'cancel');
     } else {
       if (targetConnection != null &&
@@ -1864,6 +1892,64 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
     }();
     _track(work, reportFailure: () => false);
     return work;
+  }
+
+  /// Removes the records of ended tasks from the queue ("移除记录", or a
+  /// category's clear). Nothing on disk or on a server is touched: a running
+  /// task keeps its record (the core refuses it), and the error names the
+  /// first record that could not go.
+  Future<void> removeTransferTasks(Iterable<jobs.TransferTaskView> tasks) {
+    if (isClosing) return Future.error(StateError('应用正在关闭'));
+    final work = () async {
+      var removed = false;
+      for (final task in tasks) {
+        if (task.sourceRemote != null) {
+          await rust.removeRemoteCopy(taskId: task.id);
+        } else {
+          await rust.removeTransferTask(taskId: task.id);
+        }
+        removed = true;
+      }
+      if (removed) await _refreshAfterTransferMutation();
+    }();
+    _track(work, reportFailure: () => false);
+    return work;
+  }
+
+  /// "重新开始" a cancelled task: a fresh transfer of the same source and
+  /// target through the connected original session (never a connection of
+  /// our own), then the cancelled record goes. Server-to-server copies and
+  /// Explorer drag-outs have no single-session restart.
+  Future<String> restartTransfer(jobs.TransferTaskView task) async {
+    if (_disposed || _shutdown != null) {
+      throw StateError('应用正在关闭，不能开始传输');
+    }
+    if (task.sourceRemote != null ||
+        task.remoteTransport == 'explorer_drag' ||
+        task.state != 'Cancelled') {
+      throw StateError('只有已取消的本机传输任务可以重新开始');
+    }
+    final s = chooseTransferConnection(
+      sessions.cast<LiveTerminalSession>(),
+      focus: focus as LiveTerminalSession?,
+      hostId: task.hostId,
+      preferredId: task.terminalId,
+      preferredGeneration: task.terminalGeneration,
+    );
+    if (s == null || !s.controller.connected) {
+      throw StateError('请先手动连接原主机，再重新开始；不会自动连接');
+    }
+    // The restarted task keeps its origin, so a terminal paste's upload stays
+    // marked (and keeps its locate/delete operations) after a restart.
+    final id = await enqueueFileTransfer(
+      s,
+      task.local,
+      task.remote,
+      task.upload,
+      origin: task.origin,
+    );
+    await removeTransferTasks([task]);
+    return id;
   }
 
   Future<bool> Function(DemoHost, rust.BridgeEvent)? confirmHostKey;

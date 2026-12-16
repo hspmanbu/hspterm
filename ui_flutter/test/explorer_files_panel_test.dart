@@ -23,6 +23,7 @@ class RoutingModel extends WorkbenchModel {
     String remote,
     bool upload, {
     int? expectedGeneration,
+    String? origin,
   }) async {
     expect(upload, true);
     accepted.add((session, local, remote, expectedGeneration));

@@ -282,6 +282,7 @@ async fn channel_loss_stops_admission_preserves_ack_offsets_and_recovers_only_fa
                 destination_name: None,
                 error: None,
                 default_policy_pending: false,
+                created: false,
             })
             .collect(),
     };

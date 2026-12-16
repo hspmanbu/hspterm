@@ -25,7 +25,6 @@ import 'shortcut_settings.dart';
 import 'tmux.dart';
 import 'transfers.dart';
 import 'transfers/explorer.dart';
-import 'transfers/export_cleanup.dart';
 
 // These functions are ignored because they are not marked as `pub`: `agent_connected`, `agent_scope`, `allowed_integration`, `apply_entry_preferences`, `bind_display`, `check_directory_session`, `check_file_generation`, `close_terminal_owned`, `configuration_restored`, `configuration_synchronized`, `connect_terminal_inner`, `connect_terminal_run`, `credential`, `display_sources`, `ensure_command_source`, `entry`, `event`, `history_version`, `integrated_result`, `integration_guard`, `integration_status`, `invalidate_backup_agents`, `invalidate_synchronized_agents`, `key_credential`, `migrate_legacy_profiles`, `modifiers`, `next_id`, `parse_account_lines`, `persist_key_file`, `property_children`, `publish_terminal_preferences`, `record_integration_commands`, `record`, `remember_host_key`, `remote_sftp`, `replace_display`, `replace_host_key`, `retire_stale_search`, `retire_suggestions_for`, `retire_suggestions`, `sessions`, `suggestion_context`, `terminal_path_context_revision`, `terminal_path_context`, `tmux_event`, `transfer_agent_registry`, `transfer_connection`, `trust_id`, `unlock_vault_inner`, `validate_remote_path`, `vault`, `with_vault`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `DirSizeJob`, `Entry`, `SavedProfile`, `SuggestionProposal`, `SuggestionsCache`, `TerminalCloseState`
@@ -383,6 +382,32 @@ Future<String> copyTerminalCommandAt({
   column: column,
 );
 
+/// Copy text of a terminal selection on content rows (row 0 = oldest retained
+/// history line, columns inclusive), including rows scrolled out of the
+/// viewport; wide and combining characters are copied as characters, soft
+/// wraps add no newline. `frame_history_lines` / `frame_output_lines` are the
+/// scalars of the frame the coordinates came from, so lines the history limit
+/// dropped since then shift the rows. Ordinary disconnected history remains
+/// readable; a terminal that no longer exists refuses. Nothing is sent to the
+/// remote program.
+Future<String> terminalSelectionText({
+  required int id,
+  required int startRow,
+  required int startColumn,
+  required int endRow,
+  required int endColumn,
+  required int frameHistoryLines,
+  required int frameOutputLines,
+}) => RustLib.instance.api.crateApiTerminalSelectionText(
+  id: id,
+  startRow: startRow,
+  startColumn: startColumn,
+  endRow: endRow,
+  endColumn: endColumn,
+  frameHistoryLines: frameHistoryLines,
+  frameOutputLines: frameOutputLines,
+);
+
 Future<void> navigateTerminalCommand({
   required int id,
   required int generation,
@@ -687,79 +712,68 @@ Future<void> discardEditorDraft({required String draftId}) =>
 Future<void> shutdownEditors() =>
     RustLib.instance.api.crateApiShutdownEditors();
 
-Future<ExportCleanupReview> prepareExplorerCacheCleanup({
-  required String cacheDirectory,
-}) => RustLib.instance.api.crateApiPrepareExplorerCacheCleanup(
-  cacheDirectory: cacheDirectory,
-);
-
-Future<ExportCleanupResult> applyExplorerCacheCleanup({
-  required String ticket,
-}) => RustLib.instance.api.crateApiApplyExplorerCacheCleanup(ticket: ticket);
-
-Future<void> releaseExplorerCacheCleanup({required String ticket}) =>
-    RustLib.instance.api.crateApiReleaseExplorerCacheCleanup(ticket: ticket);
-
-Future<ExportTicket> beginExplorerExport({
+/// Starts one drag task per selected root: a metadata-only enumeration of the
+/// remote tree. Nothing is downloaded until the shell asks for a file.
+Future<String> beginExplorerExport({
   required int id,
   required int generation,
-  required String cacheDirectory,
   required String path,
   required String name,
+  required bool folder,
 }) => RustLib.instance.api.crateApiBeginExplorerExport(
   id: id,
   generation: generation,
-  cacheDirectory: cacheDirectory,
   path: path,
   name: name,
+  folder: folder,
 );
 
-Future<ExportTicket> attachExplorerExport({required String task}) =>
-    RustLib.instance.api.crateApiAttachExplorerExport(task: task);
-
+/// Waits for the enumeration and returns the FILEDESCRIPTORW inventory. The
+/// caller must hold the pointer until this resolves; large trees take time.
 Future<List<ExportDescriptor>> explorerExportInventory({
   required String task,
-  required String lease,
-}) => RustLib.instance.api.crateApiExplorerExportInventory(
-  task: task,
-  lease: lease,
+}) => RustLib.instance.api.crateApiExplorerExportInventory(task: task);
+
+/// The native drag starts now. Explorer controls the pace from here on.
+void beginExplorerDelivery({required String task}) =>
+    RustLib.instance.api.crateApiBeginExplorerDelivery(task: task);
+
+/// The shell requested one file's contents. Returns a stream identifier valid
+/// until `close_explorer_stream`; the remote handle is opened read-only.
+Future<String> openExplorerStream({required String task, required int node}) =>
+    RustLib.instance.api.crateApiOpenExplorerStream(task: task, node: node);
+
+/// Positional chunk read (at most 64 KiB) through the shared download limiter.
+/// An empty result is EOF; any failure ends the native stream with an error.
+Future<Uint8List> readExplorerStream({
+  required String stream,
+  required int offset,
+  required int length,
+}) => RustLib.instance.api.crateApiReadExplorerStream(
+  stream: stream,
+  offset: offset,
+  length: length,
 );
 
-Future<ExportFile> prepareExplorerExportFile({
+Future<void> closeExplorerStream({required String stream}) =>
+    RustLib.instance.api.crateApiCloseExplorerStream(stream: stream);
+
+/// Explorer released the data object (or never took it). `outcome` is one of
+/// complete/cancelled/failed; the engine derives the record from its own byte
+/// accounting rather than trusting the drop effect alone.
+Future<void> finishExplorerExport({
   required String task,
-  required String lease,
-  required int node,
-}) => RustLib.instance.api.crateApiPrepareExplorerExportFile(
+  required String outcome,
+  String? error,
+}) => RustLib.instance.api.crateApiFinishExplorerExport(
   task: task,
-  lease: lease,
-  node: node,
+  outcome: outcome,
+  error: error,
 );
 
-Future<void> releaseExplorerExportFile({
-  required String task,
-  required String lease,
-  required String read,
-}) => RustLib.instance.api.crateApiReleaseExplorerExportFile(
-  task: task,
-  lease: lease,
-  read: read,
-);
-
-Future<void> cancelExplorerExport({
-  required String task,
-  required String lease,
-}) =>
-    RustLib.instance.api.crateApiCancelExplorerExport(task: task, lease: lease);
-
-Future<void> releaseExplorerExport({
-  required String task,
-  required String lease,
-  required bool delivered,
-}) => RustLib.instance.api.crateApiReleaseExplorerExport(
-  task: task,
-  lease: lease,
-  delivered: delivered,
-);
+/// Explicit end from the queue or exit. In-flight reads fail afterwards.
+Future<void> cancelExplorerExport({required String task}) =>
+    RustLib.instance.api.crateApiCancelExplorerExport(task: task);
 
 Future<int> initializeFilePreviews({required String cacheDirectory}) => RustLib
     .instance
@@ -1030,18 +1044,31 @@ Future<List<TransferFailure>> remoteCopyFailures({
 Future<void> clearEndedRemoteCopies() =>
     RustLib.instance.api.crateApiClearEndedRemoteCopies();
 
+/// Removes one ended remote copy/move record from the queue. A running task,
+/// an unconfirmed move result (its record is the only audit) or a task whose
+/// cleanup still needs an owner keeps its record; nothing on either server is
+/// touched.
+Future<void> removeRemoteCopy({required String taskId}) =>
+    RustLib.instance.api.crateApiRemoveRemoteCopy(taskId: taskId);
+
+/// `origin` records where the task came from: `None` for the explicit file
+/// panels, `"terminal_paste"` for clipboard files a terminal paste uploads
+/// into the session's SFTP directory. Any other marker is refused here, so
+/// it never reaches a checkpoint.
 Future<String> enqueueTransfer({
   required int id,
   required String local,
   required String remote,
   required bool upload,
   int? expectedGeneration,
+  String? origin,
 }) => RustLib.instance.api.crateApiEnqueueTransfer(
   id: id,
   local: local,
   remote: remote,
   upload: upload,
   expectedGeneration: expectedGeneration,
+  origin: origin,
 );
 
 Future<void> stopTransfer({required String taskId, required bool cancel}) =>
@@ -1075,6 +1102,28 @@ Future<List<TransferFailure>> transferFailures({
 
 Future<void> clearEndedTransfers() =>
     RustLib.instance.api.crateApiClearEndedTransfers();
+
+/// Cancel a transfer task through its own session: ends it for good and
+/// deletes the destinations the task created (partially downloaded local
+/// files, uploaded remote files and the directories made for them; never a
+/// file that existed before the task). A running task removes them as it
+/// stops; a paused, failed or restored task needs this connection to reach
+/// an upload's remote files. A pause keeps everything for the resume.
+Future<void> cancelTransfer({
+  required int id,
+  required String taskId,
+  int? expectedGeneration,
+}) => RustLib.instance.api.crateApiCancelTransfer(
+  id: id,
+  taskId: taskId,
+  expectedGeneration: expectedGeneration,
+);
+
+/// Removes one ended transfer record from the queue. A running task, one with
+/// IO still retiring, or an unfinished one keeps its record; nothing on disk
+/// or on the server is touched.
+Future<void> removeTransferTask({required String taskId}) =>
+    RustLib.instance.api.crateApiRemoveTransferTask(taskId: taskId);
 
 Future<RemoteDirectory> sftpListDirectory({
   required int id,

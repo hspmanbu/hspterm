@@ -133,6 +133,19 @@ class TransferTaskView {
   final int failed;
   final int conflicts;
   final int skipped;
+
+  /// Files whose destination this task created so far; a cancel deletes
+  /// exactly these (plus the directories made for them).
+  final int createdFiles;
+
+  /// Files a cancel actually removed from this task's created destinations.
+  final int discarded;
+
+  /// Where the task came from, when not an explicit file transfer:
+  /// `"terminal_paste"` for clipboard files uploaded by a terminal paste.
+  /// The queue groups and acts on it like any upload; the label tells the
+  /// two apart.
+  final String? origin;
   final int acknowledged;
   final int? total;
   final String? current;
@@ -167,6 +180,9 @@ class TransferTaskView {
     required this.failed,
     required this.conflicts,
     required this.skipped,
+    required this.createdFiles,
+    required this.discarded,
+    this.origin,
     required this.acknowledged,
     this.total,
     this.current,
@@ -203,6 +219,9 @@ class TransferTaskView {
       failed.hashCode ^
       conflicts.hashCode ^
       skipped.hashCode ^
+      createdFiles.hashCode ^
+      discarded.hashCode ^
+      origin.hashCode ^
       acknowledged.hashCode ^
       total.hashCode ^
       current.hashCode ^
@@ -241,6 +260,9 @@ class TransferTaskView {
           failed == other.failed &&
           conflicts == other.conflicts &&
           skipped == other.skipped &&
+          createdFiles == other.createdFiles &&
+          discarded == other.discarded &&
+          origin == other.origin &&
           acknowledged == other.acknowledged &&
           total == other.total &&
           current == other.current &&

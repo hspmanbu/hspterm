@@ -26,6 +26,7 @@ import 'file_scrollbar.dart';
 import 'cached_path_field.dart';
 import 'queue.dart';
 import 'bookmarks.dart';
+import 'local_directory_picker.dart';
 import 'touch_downloads.dart';
 import '../platform/explorer_drop.dart';
 import '../platform/touch_shell.dart';
@@ -1341,8 +1342,21 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
     final target = p;
     final generation = p.connectionGeneration;
     final selected = List<DemoFile>.unmodifiable(files);
-    final directory = await picker.getDirectoryPath();
-    if (directory == null || !mounted) return;
+    final String? directory;
+    if (_touch) {
+      // Android: the system picker has no directory chooser, so the
+      // built-in 本地文件 list picks the save location.
+      final chosen = await showLocalDirectoryPicker(context, model: m);
+      if (chosen == null || !mounted) return;
+      directory = chosen.path;
+      if (directory == null) {
+        notice(context, '所选位置无法直接保存文件', level: AppNoticeLevel.warning);
+        return;
+      }
+    } else {
+      directory = await picker.getDirectoryPath();
+      if (directory == null || !mounted) return;
+    }
     for (final file in selected) {
       if (file.name.isEmpty ||
           file.name == '.' ||
@@ -1355,6 +1369,17 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
                   file.name.endsWith(' ')))) {
         throw StateError('远端文件名不能安全映射到本地，请先在远端重命名');
       }
+    }
+    if (m.isMock) {
+      for (final file in selected) {
+        m.addTransfer(file.name, upload: false, folder: file.folder);
+      }
+      if (_touch) {
+        showTouchNotice(context, '已加入模拟下载队列 → $directory');
+      } else {
+        notice(context, '已加入模拟下载队列 → $directory');
+      }
+      return;
     }
     await m.submitFileTransfers(
       target,
@@ -1874,6 +1899,15 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
         onPressed: () => _dispatchFileAction('download-local'),
         child: const Text('发送到本地文件'),
       ),
+    // Touch shell: the same-host move (a folder picker) lives here; the
+    // toolbar row keeps the quick actions only.
+    if (_touch)
+      MenuItemButton(
+        style: _menuItemStyle(context),
+        key: const ValueKey('file-menu-move-local'),
+        onPressed: () => _dispatchFileAction('move-local'),
+        child: const Text('移动到本主机的其他目录…'),
+      ),
     if (widget.onEditFile != null)
       MenuItemButton(
         style: _menuItemStyle(context),
@@ -2168,13 +2202,19 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
         await delete();
       case 'copy':
       case 'cut':
+        final copied =
+            '已${action == 'cut' ? '剪切' : '复制'} ${files.length} 项，可粘贴';
         if (!m.isMock) {
           try {
             m.copyRemoteFileClipboard(p, files, cut: action == 'cut');
-            notice(
-              context,
-              '文件剪贴板：${m.remoteFileClipboardDescription}；粘贴前不会读取正文',
-            );
+            if (_touch) {
+              showTouchNotice(context, copied);
+            } else {
+              notice(
+                context,
+                '文件剪贴板：${m.remoteFileClipboardDescription}；粘贴前不会读取正文',
+              );
+            }
           } catch (error) {
             notice(context, '文件选择失败：$error', level: AppNoticeLevel.error);
           }
@@ -2182,18 +2222,17 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
         }
         clipboard = List.of(files);
         cut = action == 'cut';
-        notice(context, '模拟文件剪贴板：${files.length} 项；未使用系统文件剪贴板');
+        if (_touch) {
+          showTouchNotice(context, '$copied（模拟剪贴板）');
+        } else {
+          notice(context, '模拟文件剪贴板：${files.length} 项；未使用系统文件剪贴板');
+        }
       case 'paste':
         await pasteClipboard();
       case 'download':
-        if (!m.isMock) {
-          await download(files);
-          break;
-        }
-        for (final f in files) {
-          m.addTransfer(f.name, upload: false, folder: f.folder);
-        }
-        notice(context, '已加入模拟下载队列');
+        // Desktop: the system folder picker. Android: the built-in
+        // 本地文件 list picks the save location (see download).
+        await download(files);
       case 'name':
         await Clipboard.setData(
           ClipboardData(text: files.map((f) => f.name).join('\n')),
@@ -2267,12 +2306,14 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
             expectedClipboardRevision: clipboardRevision,
           );
           if (mounted) {
-            notice(
-              context,
-              ids.isEmpty
-                  ? '远端${cutting ? '移动' : '复制'}已完成'
-                  : '已加入 ${ids.length} 个${cutting ? '移动' : '复制'}任务',
-            );
+            final done = ids.isEmpty
+                ? '远端${cutting ? '移动' : '复制'}已完成'
+                : '已加入 ${ids.length} 个${cutting ? '移动' : '复制'}任务';
+            if (_touch) {
+              showTouchNotice(context, done);
+            } else {
+              notice(context, done);
+            }
           }
         } catch (error) {
           if (mounted) {
@@ -2285,6 +2326,7 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
     if (clipboard.isEmpty) {
       notice(context, '模拟文件剪贴板为空', level: AppNoticeLevel.warning);
     } else {
+      final count = clipboard.length;
       setState(() {
         for (final f in clipboard) {
           p.files.add(
@@ -2299,7 +2341,11 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
         }
         if (cut) clipboard.clear();
       });
-      notice(context, '仅演示粘贴列表；真实复制/移动尚未接入');
+      if (_touch) {
+        showTouchNotice(context, '已粘贴 $count 项（模拟；仅演示粘贴列表）');
+      } else {
+        notice(context, '仅演示粘贴列表；真实复制/移动尚未接入');
+      }
     }
   }
 
@@ -2753,79 +2799,68 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
     );
   }
 
-  /// Android multi-select action bar. 移动/复制/粘贴 go through the same
-  /// dispatch as the context menu: 移动 picks a folder of this host and
-  /// moves there; 复制 puts the selection on the remote file clipboard and
-  /// 粘贴 (enabled only with one) copies or moves it into the directory
-  /// shown now; 下载到本地文件 sends the selection to the app's own storage
-  /// through the queue. 更多 opens the file menu for the full set of
-  /// entries (cross-host 复制到/移动到, 打开为, …).
-  Widget _touchActionBar(BuildContext context) {
+  /// Android's one toolbar row (the quick bar above the list). Nothing
+  /// selected: 书签 / 新建文件夹 / 上传 / 粘贴 (whenever the file clipboard
+  /// has something — pasting needs no selection) / 更多 (view options, with
+  /// 全局书签 and the filter inside). A long-press selection switches the same row, at the same
+  /// height, to 已选 N 项 + 复制 / 剪切 / 粘贴 / 重命名 / 删除 / 下载 / 更多
+  /// (the file menu) / 取消, so the list never moves down for a separate
+  /// selection bar. 复制 / 剪切 / 粘贴 go through the same dispatch as the
+  /// context menu: 复制 puts the selection on the remote file clipboard,
+  /// 粘贴 copies or moves it into the directory shown now; 下载 picks the
+  /// save location in the built-in 本地文件 list (发送到本地文件 stays in
+  /// 更多).
+  Widget _touchToolbar(BuildContext context) {
     final files = p.files.where((f) => selected.contains(f.id)).toList();
     final single = files.length == 1 ? files.first : null;
+    final selecting = _touchMultiSelect && selected.isNotEmpty;
+    final busy = _disconnected || _renameBusy || _deleteBusy;
     final scheme = Theme.of(context).colorScheme;
     return Container(
-      key: const ValueKey('sftp-selection-bar'),
-      height: 36,
+      key: selecting
+          ? const ValueKey('sftp-selection-bar')
+          : const ValueKey('sftp-toolbar'),
+      height: TouchToolbarRow.height,
       padding: const EdgeInsets.symmetric(horizontal: 5),
-      color: scheme.primary.withValues(alpha: .10),
-      // Compact tools: eight entries (移动/复制/粘贴/下载到本地文件/重命名/
-      // 删除/更多/取消) plus the count must fit a 360dp phone; the
-      // Material default 48px buttons would push 取消 off-screen.
-      child: Theme(
-        data: Theme.of(context).copyWith(
-          visualDensity: VisualDensity.compact,
-          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        ),
-        child: Row(
-          children: [
+      color: selecting ? scheme.primary.withValues(alpha: .10) : null,
+      child: TouchToolbarRow(
+        slots: selecting ? 8 : 5,
+        children: [
+          if (selecting) ...[
             Padding(
               padding: const EdgeInsets.only(right: 2),
               child: Text(
                 '已选 ${files.length}',
+                key: const ValueKey('sftp-selection-count'),
                 style: TextStyle(fontSize: 10, color: scheme.primary),
               ),
             ),
             Tool(
-              Icons.drive_file_move_outlined,
-              '移动',
-              files.isEmpty || _disconnected
-                  ? null
-                  : () => _touchAction('move-local'),
-              key: const ValueKey('sftp-action-move'),
-              size: 17,
-            ),
-            Tool(
               Icons.content_copy_outlined,
               '复制',
-              files.isEmpty || _disconnected
-                  ? null
-                  : () => _touchAction('copy'),
+              files.isEmpty || busy ? null : () => _touchAction('copy'),
               key: const ValueKey('sftp-action-copy'),
               size: 17,
             ),
             Tool(
-              Icons.content_paste,
-              '粘贴',
-              files.isEmpty || _disconnected || !_hasFileClipboard
-                  ? null
-                  : () => _touchAction('paste'),
-              key: const ValueKey('sftp-action-paste'),
+              Icons.content_cut,
+              '剪切',
+              files.isEmpty || busy ? null : () => _touchAction('cut'),
+              key: const ValueKey('sftp-action-cut'),
               size: 17,
             ),
-            Tool(
-              Icons.download_for_offline_outlined,
-              '下载到本地文件',
-              files.isEmpty || _disconnected
-                  ? null
-                  : () => _touchAction('download-local'),
-              key: const ValueKey('sftp-action-download-local'),
-              size: 17,
-            ),
+            if (_hasFileClipboard)
+              Tool(
+                Icons.content_paste,
+                '粘贴',
+                busy ? null : () => _touchAction('paste'),
+                key: const ValueKey('sftp-action-paste'),
+                size: 17,
+              ),
             Tool(
               Icons.drive_file_rename_outline,
               '重命名',
-              single == null || _disconnected || _renameBusy
+              single == null || busy
                   ? null
                   : () {
                       _touchSelectionDone();
@@ -2837,10 +2872,15 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
             Tool(
               Icons.delete_outline,
               '删除',
-              files.isEmpty || _deleteBusy || _disconnected
-                  ? null
-                  : () => _touchAction('delete'),
+              files.isEmpty || busy ? null : () => _touchAction('delete'),
               key: const ValueKey('sftp-action-delete'),
+              size: 17,
+            ),
+            Tool(
+              Icons.download_for_offline_outlined,
+              '下载',
+              files.isEmpty || busy ? null : () => _touchAction('download'),
+              key: const ValueKey('sftp-action-download'),
               size: 17,
             ),
             Builder(
@@ -2860,11 +2900,126 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
               key: const ValueKey('sftp-action-cancel'),
               size: 16,
             ),
+          ] else ...[
+            Builder(
+              builder: (c) => Tool(
+                Icons.bookmark_border,
+                '书签',
+                () => run(showDirectoryBookmarkPopup(c, m, p, global: false)),
+                key: const ValueKey('sftp-tool-bookmarks'),
+              ),
+            ),
+            Tool(
+              Icons.create_new_folder_outlined,
+              '新建文件夹',
+              busy ? null : newFolder,
+              key: const ValueKey('sftp-tool-new-folder'),
+            ),
+            Tool(
+              Icons.file_upload_outlined,
+              m.isMock ? '模拟上传' : '上传',
+              busy
+                  ? null
+                  : () {
+                      if (m.isMock) {
+                        m.addTransfer('example-upload.zip', upload: true);
+                      } else {
+                        run(upload());
+                      }
+                    },
+              key: const ValueKey('sftp-tool-upload'),
+            ),
+            if (_hasFileClipboard)
+              Tool(
+                Icons.content_paste,
+                '粘贴',
+                busy
+                    ? null
+                    : () => unawaited(
+                        pasteClipboard().then((_) {
+                          if (mounted) _touchCancelSelection();
+                        }),
+                      ),
+                key: const ValueKey('sftp-action-paste'),
+              ),
+            const Spacer(),
+            _viewOptions(),
           ],
-        ),
+        ],
       ),
     );
   }
+
+  /// 更多 of the toolbar row: the view options. The touch shell keeps
+  /// 全局书签 and the filter here — its row has room for the quick actions
+  /// alone — and the row's own Builder gives the bookmark popup its anchor.
+  Widget _viewOptions() => Builder(
+    builder: (context) => PopupMenuButton<String>(
+      key: const ValueKey('sftp-view-options'),
+      tooltip: '文件视图选项',
+      icon: const Icon(Icons.more_horiz, size: 17),
+      onSelected: (s) {
+        if (s == 'columns') {
+          unawaited(configureColumns());
+          return;
+        }
+        if (s == 'search-files') {
+          run(searchFiles());
+          return;
+        }
+        if (s == 'editor-drafts') {
+          final action = widget.onEditorDrafts;
+          if (action != null) run(action(context));
+          return;
+        }
+        if (s == 'global-bookmarks') {
+          run(showDirectoryBookmarkPopup(context, m, p, global: true));
+          return;
+        }
+        setState(() {
+          if (s == 'hidden') hidden = !hidden;
+          if (s == 'compact') compact = !compact;
+          if (s == 'folders-first') foldersFirst = !foldersFirst;
+          if (s == 'filter') filtering = !filtering;
+        });
+      },
+      itemBuilder: (_) => [
+        if (_touch)
+          DeskMenuItem(
+            value: 'global-bookmarks',
+            key: const ValueKey('sftp-menu-global-bookmarks'),
+            child: const Text('全局书签…'),
+          ),
+        if (_touch)
+          DeskCheckedMenuItem(
+            value: 'filter',
+            key: const ValueKey('sftp-menu-filter'),
+            checked: filtering,
+            child: const Text('筛选当前目录'),
+          ),
+        const DeskMenuItem(value: 'columns', child: Text('显示与排列列…')),
+        if (widget.onSearchFiles != null)
+          const DeskMenuItem(value: 'search-files', child: Text('递归查找文件…')),
+        if (widget.onEditorDrafts != null)
+          const DeskMenuItem(value: 'editor-drafts', child: Text('本机编辑草稿…')),
+        DeskCheckedMenuItem(
+          value: 'folders-first',
+          checked: foldersFirst,
+          child: const Text('目录优先'),
+        ),
+        DeskCheckedMenuItem(
+          value: 'hidden',
+          checked: hidden,
+          child: const Text('显示隐藏文件'),
+        ),
+        DeskCheckedMenuItem(
+          value: 'compact',
+          checked: compact,
+          child: const Text('紧凑列表'),
+        ),
+      ],
+    ),
+  );
 
   /// Opens the shared file menu under [context]'s render box (the 更多
   /// button), for the current selection.
@@ -3208,129 +3363,91 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
             ),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 5),
-              child: Row(
-                children: [
-                  Tool(Icons.note_add_outlined, '新建文件', newFile),
-                  Tool(Icons.create_new_folder_outlined, '新建文件夹', newFolder),
-                  Tool(
-                    Icons.file_upload_outlined,
-                    m.isMock ? '模拟上传' : '上传',
-                    () {
-                      if (m.isMock) {
-                        m.addTransfer('example-upload.zip', upload: true);
-                      } else {
-                        run(upload());
-                      }
-                    },
-                  ),
-                  Tool(
-                    Icons.file_download_outlined,
-                    m.isMock ? '模拟下载选中项目' : '下载选中项目',
-                    selected.isEmpty
-                        ? null
-                        : () {
-                            if (!m.isMock) {
-                              run(
-                                download(
-                                  p.files
-                                      .where((f) => selected.contains(f.id))
-                                      .toList(),
-                                ),
-                              );
-                              return;
-                            }
-                            for (final f in p.files.where(
-                              (f) => selected.contains(f.id),
-                            )) {
-                              m.addTransfer(
-                                f.name,
-                                upload: false,
-                                folder: f.folder,
-                              );
+              child: _touch
+                  // Android: one row for both states — the quick bar
+                  // switches in place to the selection's actions
+                  // (_touchToolbar), so the list never moves down.
+                  ? _touchToolbar(context)
+                  : Row(
+                      children: [
+                        Tool(Icons.note_add_outlined, '新建文件', newFile),
+                        Tool(
+                          Icons.create_new_folder_outlined,
+                          '新建文件夹',
+                          newFolder,
+                        ),
+                        Tool(
+                          Icons.file_upload_outlined,
+                          m.isMock ? '模拟上传' : '上传',
+                          () {
+                            if (m.isMock) {
+                              m.addTransfer('example-upload.zip', upload: true);
+                            } else {
+                              run(upload());
                             }
                           },
-                  ),
-                  Tool(
-                    Icons.search,
-                    '筛选文件',
-                    () => setState(() => filtering = !filtering),
-                  ),
-                  const Spacer(),
-                  Builder(
-                    builder: (c) => Tool(
-                      Icons.bookmark_border,
-                      '书签',
-                      () => run(
-                        showDirectoryBookmarkPopup(c, m, p, global: false),
-                      ),
-                    ),
-                  ),
-                  Builder(
-                    builder: (c) => Tool(
-                      Icons.public,
-                      '全局书签',
-                      () => run(
-                        showDirectoryBookmarkPopup(c, m, p, global: true),
-                      ),
-                    ),
-                  ),
-                  PopupMenuButton<String>(
-                    tooltip: '文件视图选项',
-                    icon: const Icon(Icons.more_horiz, size: 17),
-                    onSelected: (s) {
-                      if (s == 'columns') {
-                        unawaited(configureColumns());
-                        return;
-                      }
-                      if (s == 'search-files') {
-                        run(searchFiles());
-                        return;
-                      }
-                      if (s == 'editor-drafts') {
-                        final action = widget.onEditorDrafts;
-                        if (action != null) run(action(context));
-                        return;
-                      }
-                      setState(() {
-                        if (s == 'hidden') hidden = !hidden;
-                        if (s == 'compact') compact = !compact;
-                        if (s == 'folders-first') foldersFirst = !foldersFirst;
-                      });
-                    },
-                    itemBuilder: (_) => [
-                      const DeskMenuItem(
-                        value: 'columns',
-                        child: Text('显示与排列列…'),
-                      ),
-                      if (widget.onSearchFiles != null)
-                        const DeskMenuItem(
-                          value: 'search-files',
-                          child: Text('递归查找文件…'),
                         ),
-                      if (widget.onEditorDrafts != null)
-                        const DeskMenuItem(
-                          value: 'editor-drafts',
-                          child: Text('本机编辑草稿…'),
+                        Tool(
+                          Icons.file_download_outlined,
+                          m.isMock ? '模拟下载选中项目' : '下载选中项目',
+                          selected.isEmpty
+                              ? null
+                              : () {
+                                  if (!m.isMock) {
+                                    run(
+                                      download(
+                                        p.files
+                                            .where(
+                                              (f) => selected.contains(f.id),
+                                            )
+                                            .toList(),
+                                      ),
+                                    );
+                                    return;
+                                  }
+                                  for (final f in p.files.where(
+                                    (f) => selected.contains(f.id),
+                                  )) {
+                                    m.addTransfer(
+                                      f.name,
+                                      upload: false,
+                                      folder: f.folder,
+                                    );
+                                  }
+                                },
                         ),
-                      DeskCheckedMenuItem(
-                        value: 'folders-first',
-                        checked: foldersFirst,
-                        child: const Text('目录优先'),
-                      ),
-                      DeskCheckedMenuItem(
-                        value: 'hidden',
-                        checked: hidden,
-                        child: const Text('显示隐藏文件'),
-                      ),
-                      DeskCheckedMenuItem(
-                        value: 'compact',
-                        checked: compact,
-                        child: const Text('紧凑列表'),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
+                        Tool(
+                          Icons.search,
+                          '筛选文件',
+                          () => setState(() => filtering = !filtering),
+                        ),
+                        const Spacer(),
+                        Builder(
+                          builder: (c) => Tool(
+                            Icons.bookmark_border,
+                            '书签',
+                            () => run(
+                              showDirectoryBookmarkPopup(
+                                c,
+                                m,
+                                p,
+                                global: false,
+                              ),
+                            ),
+                          ),
+                        ),
+                        Builder(
+                          builder: (c) => Tool(
+                            Icons.public,
+                            '全局书签',
+                            () => run(
+                              showDirectoryBookmarkPopup(c, m, p, global: true),
+                            ),
+                          ),
+                        ),
+                        _viewOptions(),
+                      ],
+                    ),
             ),
             if (filtering)
               Padding(
@@ -3347,10 +3464,6 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
                   ),
                 ),
               ),
-            // Android multi-select: the context menu's transfer and file
-            // actions as always-visible buttons (no right click, no hover).
-            if (_touch && _touchMultiSelect && selected.isNotEmpty)
-              _touchActionBar(context),
             Expanded(
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,

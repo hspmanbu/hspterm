@@ -252,6 +252,12 @@ class LocalTransferRequest {
   final String local, remote;
 }
 
+/// The one task origin besides the explicit file panels (mirrors the Rust
+/// `TERMINAL_PASTE`): clipboard files a terminal paste uploaded into the
+/// session's SFTP directory. The queue groups and acts on such a task like
+/// any upload; the marker tells the two apart.
+const terminalPasteOrigin = 'terminal_paste';
+
 /// Stable-id SFTP listing column layout remembered per host (round-9).
 class SftpColumnLayout {
   SftpColumnLayout({
@@ -396,14 +402,20 @@ class WorkbenchModel extends ChangeNotifier {
     String remote,
     bool upload, {
     int? expectedGeneration,
+    String? origin,
   }) => throw UnsupportedError('Mock模式不执行真实文件传输');
   Future<T> runTransferSubmission<T>(Future<T> Function() action) =>
       Future<T>.sync(action);
+
+  /// Enqueues every request through [enqueueFileTransfer] under one
+  /// submission; [origin] is null for the file panels or
+  /// [terminalPasteOrigin] for a terminal paste's clipboard files.
   Future<List<String>> submitFileTransfers(
     TerminalSession source,
     List<LocalTransferRequest> requests, {
     required int generation,
     required bool upload,
+    String? origin,
   }) {
     final frozen = List<LocalTransferRequest>.unmodifiable(requests);
     if (frozen.length > 4096 ||
@@ -413,7 +425,8 @@ class WorkbenchModel extends ChangeNotifier {
               r.local.contains('\u0000') ||
               !r.remote.startsWith('/') ||
               r.remote.contains('\u0000'),
-        )) {
+        ) ||
+        (origin != null && origin != terminalPasteOrigin)) {
       return Future.error(StateError('文件传输选择无效或超过容量，未入队'));
     }
     return runTransferSubmission(() async {
@@ -432,6 +445,7 @@ class WorkbenchModel extends ChangeNotifier {
               request.remote,
               upload,
               expectedGeneration: generation,
+              origin: origin,
             ),
           );
         }
@@ -493,6 +507,12 @@ class WorkbenchModel extends ChangeNotifier {
   /// download's folder the system file manager cannot open). Consumed by
   /// the panel.
   String? localFilesRequest;
+
+  /// Open/closed state of the transfer queue's categories the user toggled
+  /// by hand, by category name. Session memory only: the first visit shows
+  /// "已完成" open and everything else closed, a toggle sticks across pane
+  /// switches until the app exits, and nothing is persisted or synced.
+  final queueSectionsOpen = <String, bool>{};
 
   /// Browsing state of the "本地文件" panel. The prototype keeps an
   /// in-memory store; the live model replaces it with the device storage.

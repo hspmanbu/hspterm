@@ -88,6 +88,9 @@ jobs.TransferTaskView _task(
   failed: failed,
   conflicts: conflicts,
   skipped: skipped,
+  createdFiles: 0,
+  discarded: 0,
+  origin: null,
   acknowledged: 5,
 );
 

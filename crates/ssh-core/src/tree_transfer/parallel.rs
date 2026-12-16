@@ -26,8 +26,15 @@ fn transient_transfer(error: &TransferError) -> bool {
 struct Updates {
     // At most one replaceable progress snapshot per admitted file. ACKs remain
     // in the worker too, so final/error/cancel always publishes the last one.
-    latest: Mutex<BTreeMap<usize, transfer::FileProgress>>,
+    latest: Mutex<BTreeMap<usize, Snapshot>>,
     changed: Notify,
+}
+/// One progress report of an admitted file. `create_new` records that this
+/// stream opened the destination exclusively, i.e. this task created it.
+#[derive(Clone, Copy)]
+struct Snapshot {
+    progress: transfer::FileProgress,
+    create_new: bool,
 }
 struct FileWork {
     index: usize,
@@ -38,7 +45,7 @@ struct FileWork {
 }
 struct Finished {
     index: usize,
-    latest: Option<transfer::FileProgress>,
+    latest: Option<Snapshot>,
     result: std::result::Result<transfer::FileProgress, TransferError>,
 }
 impl FileWork {
@@ -50,10 +57,15 @@ impl FileWork {
         updates: Arc<Updates>,
     ) -> Finished {
         let mut latest = None;
+        let create_new = matches!(self.mode, FileDisposition::CreateNew);
         let result = {
             let mut progress = |value: transfer::FileProgress| {
-                latest = Some(value);
-                updates.latest.lock().insert(self.index, value);
+                let snapshot = Snapshot {
+                    progress: value,
+                    create_new,
+                };
+                latest = Some(snapshot);
+                updates.latest.lock().insert(self.index, snapshot);
                 updates.changed.notify_one();
             };
             match self.direction {
@@ -140,11 +152,14 @@ fn notify(
         active,
     );
 }
-fn apply_progress(plan: &mut TreeTransfer, index: usize, p: transfer::FileProgress) {
+fn apply_progress(plan: &mut TreeTransfer, index: usize, snapshot: Snapshot) {
     let node = &mut plan.nodes[index];
     node.started = true;
-    node.size = p.total;
-    node.acknowledged = p.acknowledged;
+    node.size = snapshot.progress.total;
+    node.acknowledged = snapshot.progress.acknowledged;
+    // First progress means the destination opened: CreateNew proved it did
+    // not exist, so this task created it (a cancel removes exactly these).
+    node.created |= snapshot.create_new;
 }
 fn flush(
     plan: &mut TreeTransfer,
@@ -221,9 +236,12 @@ impl TreeTransfer {
                 matches!(&result, Err(TreeError::Remote(error)) if transient_remote(error));
             let node = &mut self.nodes[index];
             match result {
-                Ok(()) => {
+                Ok(created) => {
                     node.state = NodeState::Complete;
                     node.error = None;
+                    // A directory made here is this task's own; one that
+                    // already existed (or a reused checkpoint) is not.
+                    node.created = created;
                 }
                 Err(error) => {
                     node.state = NodeState::Failed;
@@ -424,6 +442,7 @@ mod tests {
                 destination_name: Some("new ' name".into()),
                 error: None,
                 default_policy_pending: false,
+                created: false,
             }],
         };
         assert_eq!(

@@ -9,6 +9,7 @@ import 'package:hspterm/platform/local_storage.dart';
 import 'package:hspterm/platform/touch_shell.dart';
 import 'package:hspterm/prototype/app.dart';
 import 'package:hspterm/prototype/files.dart';
+import 'package:hspterm/prototype/local_directory_picker.dart';
 import 'package:hspterm/prototype/local_files.dart';
 import 'package:hspterm/prototype/model.dart';
 import 'package:hspterm/workbench/local_files_model.dart';
@@ -26,13 +27,20 @@ Future<void> onAndroid(Future<void> Function() body) async {
   }
 }
 
-Future<void> mount(WidgetTester tester, WorkbenchModel m) async {
+Future<void> mount(
+  WidgetTester tester,
+  WorkbenchModel m, {
+  double width = 400,
+}) async {
   await tester.pumpWidget(
     MaterialApp(
       home: AnimatedBuilder(
         animation: Listenable.merge([m, m.localStore]),
         builder: (_, _) => Scaffold(
-          body: SizedBox(width: 400, child: LocalFilesPanel(model: m)),
+          body: SizedBox(
+            width: width,
+            child: LocalFilesPanel(model: m),
+          ),
         ),
       ),
     ),
@@ -74,7 +82,7 @@ void main() {
   test('controller: start reveals the app root; a folder tap descends and 上级 returns', () async {
     final store = LocalFilesController(backend: MemoryLocalStorage());
     await store.start();
-    expect(store.roots.map((r) => r.name), ['应用内部存储', '内部存储/Download']);
+    expect(store.roots.map((r) => r.name), ['应用内部存储', '手机内部存储/Download']);
     expect(store.directory?.displayPath, '/应用内部存储');
     expect(store.entries.map((e) => e.name), contains('notes.txt'));
     await store.openEntry(store.entries.firstWhere((e) => e.directory));
@@ -83,7 +91,7 @@ void main() {
     await store.up();
     expect(store.directory?.displayPath, '/应用内部存储');
     await store.navigate(LocalDirectory(store.roots[1], ''));
-    expect(store.directory?.displayPath, '/内部存储/Download');
+    expect(store.directory?.displayPath, '/手机内部存储/Download');
     expect(store.directory?.path, isNull, reason: 'the prototype maps no path');
   });
 
@@ -101,7 +109,7 @@ void main() {
       await store.revealPath('${backend.download.path}/deep/a.txt'),
       isTrue,
     );
-    expect(store.directory?.root.name, '内部存储/Download');
+    expect(store.directory?.root.name, '手机内部存储/Download');
     expect(store.directory?.relative, 'deep');
     expect(store.directory?.path, '${backend.download.path}/deep');
     expect(await store.revealPath('${backend.app.path}/x.bin'), isTrue);
@@ -197,7 +205,9 @@ void main() {
         tester.getCenter(row('photo.jpg')).dy,
         lessThan(tester.getCenter(row('notes.txt')).dy),
       );
-      // Filter narrows the list.
+      // Filter narrows the list: the toggle sits in the row's 更多 menu.
+      await tester.tap(find.byKey(const ValueKey('local-view-options')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('local-filter')));
       await tester.pumpAndSettle();
       await tester.enterText(
@@ -207,14 +217,22 @@ void main() {
       await tester.pumpAndSettle();
       expect(row('photo.jpg'), findsOneWidget);
       expect(row('notes.txt'), findsNothing);
-      // The roots menu lists every authorized location.
+      // The location menu lists every location and looks like one: the
+      // current name sits on a tinted pill with a caret.
+      final trigger = find.byKey(const ValueKey('local-roots-trigger'));
+      expect(trigger, findsOneWidget);
+      final pill =
+          tester.widget<Container>(trigger).decoration as BoxDecoration;
+      expect(pill.color, isNot(Colors.transparent));
+      expect(find.byKey(const ValueKey('local-roots-caret')), findsOneWidget);
+      expect(find.byKey(const ValueKey('local-roots')), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('local-roots')));
       await tester.pumpAndSettle();
       expect(find.text('应用内部存储'), findsWidgets);
-      expect(find.text('内部存储/Download'), findsOneWidget);
-      await tester.tap(find.text('内部存储/Download'));
+      expect(find.text('手机内部存储/Download'), findsOneWidget);
+      await tester.tap(find.text('手机内部存储/Download'));
       await tester.pumpAndSettle();
-      expect(m.localStore.directory?.root.name, '内部存储/Download');
+      expect(m.localStore.directory?.root.name, '手机内部存储/Download');
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       m.dispose();
@@ -222,7 +240,204 @@ void main() {
   );
 
   testWidgets(
-    'Android: long press multi-selects; 发送到 SFTP goes to the focused session',
+    'Android: long press switches the same toolbar row to 已选 + actions, without moving the list',
+    (tester) => onAndroid(() async {
+      final m = WorkbenchModel()..demo();
+      await mount(tester, m);
+      // Idle row: 新建文件 / 新建文件夹 / 更多 — no copy/cut/paste yet.
+      expect(find.byKey(const ValueKey('local-toolbar')), findsOneWidget);
+      expect(find.byKey(const ValueKey('local-selection-bar')), findsNothing);
+      expect(find.byKey(const ValueKey('local-new-file')), findsOneWidget);
+      expect(find.byKey(const ValueKey('local-new-folder')), findsOneWidget);
+      expect(find.byKey(const ValueKey('local-view-options')), findsOneWidget);
+      expect(find.byKey(const ValueKey('local-action-paste')), findsNothing);
+      expect(find.byKey(const ValueKey('local-action-copy')), findsNothing);
+      expect(find.byKey(const ValueKey('local-add-root')), findsNothing);
+      final list = find.byType(ListView);
+      final listTop = tester.getTopLeft(list);
+      final toolbar = find.byKey(const ValueKey('local-toolbar'));
+      final toolbarRect = tester.getRect(toolbar);
+      await longPressAt(tester, rowPoint(tester, row('notes.txt')));
+      // The row switched in place: same slot, same height, the list did not
+      // move down for a separate selection bar.
+      final selected = find.byKey(const ValueKey('local-selection-bar'));
+      expect(selected, findsOneWidget);
+      expect(find.byKey(const ValueKey('local-toolbar')), findsNothing);
+      expect(tester.getRect(selected), toolbarRect);
+      expect(tester.getTopLeft(list), listTop);
+      expect(find.text('已选 1'), findsOneWidget);
+      for (final action in [
+        'copy',
+        'cut',
+        'rename',
+        'delete',
+        'more',
+        'cancel',
+      ]) {
+        expect(
+          find.byKey(ValueKey('local-action-$action')),
+          findsOneWidget,
+          reason: action,
+        );
+      }
+      expect(find.byKey(const ValueKey('local-action-paste')), findsNothing);
+      // Cancel: the idle row is back at the same place.
+      await tester.tap(find.byKey(const ValueKey('local-action-cancel')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('local-toolbar')), findsOneWidget);
+      expect(
+        tester.getRect(find.byKey(const ValueKey('local-toolbar'))),
+        toolbarRect,
+      );
+      expect(tester.getTopLeft(list), listTop);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: 复制 / 剪切 close the selection at once and light up 粘贴; 粘贴 copies or moves into the folder shown',
+    (tester) => onAndroid(() async {
+      final m = WorkbenchModel()..demo();
+      m.transfers.clear();
+      await mount(tester, m);
+      IconButton? pasteButton() => tester.widget<IconButton>(
+        find.descendant(
+          of: find.byKey(const ValueKey('local-action-paste')),
+          matching: find.byType(IconButton),
+        ),
+      );
+      expect(find.byKey(const ValueKey('local-action-paste')), findsNothing);
+      // 复制: the selection closes, the idle row shows 粘贴, and the
+      // confirmation is visible on the phone.
+      await longPressAt(tester, rowPoint(tester, row('notes.txt')));
+      await tester.tap(find.byKey(const ValueKey('local-action-copy')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('local-selection-bar')), findsNothing);
+      expect(find.text('已复制 1 项，可粘贴'), findsOneWidget);
+      expect(lastNotice(), contains('已复制 1 项，可粘贴'));
+      expect(pasteButton()?.onPressed, isNotNull);
+      // A copy may be pasted again and again: twice into Documents.
+      await tester.tapAt(
+        rowPoint(tester, row('Documents')),
+        kind: PointerDeviceKind.touch,
+      );
+      await tester.pumpAndSettle();
+      expect(m.localStore.directory?.relative, 'Documents');
+      await tester.tap(find.byKey(const ValueKey('local-action-paste')));
+      await tester.pumpAndSettle();
+      expect(m.localStore.entries.map((e) => e.name), contains('notes.txt'));
+      expect(lastNotice(), contains('已粘贴 1 项'));
+      expect(pasteButton()?.onPressed, isNotNull, reason: 'a copy stays');
+      // Pasting again does not overwrite: the same name is skipped.
+      await tester.tap(find.byKey(const ValueKey('local-action-paste')));
+      await tester.pumpAndSettle();
+      expect(
+        m.localStore.entries.where((e) => e.name == 'notes.txt'),
+        hasLength(1),
+      );
+      expect(lastNotice(), contains('1 项同名已跳过'));
+      // 剪切 moves: back in the app root, cut the photo, paste it into
+      // Documents; the clipboard is used up afterwards.
+      await tester.tap(find.byKey(const ValueKey('local-up')));
+      await tester.pumpAndSettle();
+      await longPressAt(tester, rowPoint(tester, row('photo.jpg')));
+      await tester.tap(find.byKey(const ValueKey('local-action-cut')));
+      await tester.pumpAndSettle();
+      expect(find.text('已剪切 1 项，可粘贴'), findsOneWidget);
+      expect(find.byKey(const ValueKey('local-selection-bar')), findsNothing);
+      await tester.tapAt(
+        rowPoint(tester, row('Documents')),
+        kind: PointerDeviceKind.touch,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('local-action-paste')));
+      await tester.pumpAndSettle();
+      expect(lastNotice(), contains('已移动 1 项'));
+      expect(m.localStore.entries.map((e) => e.name), contains('photo.jpg'));
+      expect(find.byKey(const ValueKey('local-action-paste')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('local-up')));
+      await tester.pumpAndSettle();
+      expect(
+        m.localStore.entries.map((e) => e.name),
+        isNot(contains('photo.jpg')),
+      );
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: both toolbar states fit a 360dp phone, clipboard or not',
+    (tester) => onAndroid(() async {
+      androidSafOverride = true;
+      addTearDown(() => androidSafOverride = null);
+      final m = WorkbenchModel()..demo();
+      await mount(tester, m, width: 360);
+      expect(tester.takeException(), isNull, reason: 'idle row');
+      await longPressAt(tester, rowPoint(tester, row('notes.txt')));
+      expect(find.byKey(const ValueKey('local-selection-bar')), findsOneWidget);
+      expect(tester.takeException(), isNull, reason: 'selected row');
+      // A filled clipboard adds 粘贴 to both states.
+      await tester.tap(find.byKey(const ValueKey('local-action-copy')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('local-toolbar')), findsOneWidget);
+      expect(find.byKey(const ValueKey('local-action-paste')), findsOneWidget);
+      expect(tester.takeException(), isNull, reason: 'idle row with 粘贴');
+      await longPressAt(tester, rowPoint(tester, row('photo.jpg')));
+      expect(find.byKey(const ValueKey('local-selection-bar')), findsOneWidget);
+      expect(find.byKey(const ValueKey('local-action-paste')), findsOneWidget);
+      expect(tester.takeException(), isNull, reason: 'selected row with 粘贴');
+      // The header carries the location pill beside its buttons.
+      expect(find.byKey(const ValueKey('local-roots-trigger')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: 新建文件 creates an empty file in the store',
+    (tester) => onAndroid(() async {
+      final m = WorkbenchModel()..demo();
+      await mount(tester, m);
+      await tester.tap(find.byKey(const ValueKey('local-new-file')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('local-new-file-field')),
+        'ideas.txt',
+      );
+      await tester.tap(find.text('确定'));
+      await tester.pumpAndSettle();
+      final created = m.localStore.entries.firstWhere(
+        (e) => e.name == 'ideas.txt',
+      );
+      expect(created.directory, isFalse);
+      expect(created.size, 0);
+      // A name the folder already has is refused, nothing is created.
+      await tester.tap(find.byKey(const ValueKey('local-new-file')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('local-new-file-field')),
+        'notes.txt',
+      );
+      await tester.tap(find.text('确定'));
+      await tester.pumpAndSettle();
+      expect(
+        m.localStore.entries.where((e) => e.name == 'notes.txt'),
+        hasLength(1),
+      );
+      expect(find.text('名称无效或已存在'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: long press multi-selects; 发送到 SFTP (更多) goes to the focused session',
     (tester) => onAndroid(() async {
       final m = WorkbenchModel()..demo();
       final source = m.focus!;
@@ -231,13 +446,7 @@ void main() {
       await longPressAt(tester, rowPoint(tester, row('notes.txt')));
       expect(find.byKey(const ValueKey('local-selection-bar')), findsOneWidget);
       expect(find.text('已选 1'), findsOneWidget);
-      for (final action in ['send', 'rename', 'delete', 'more', 'cancel']) {
-        expect(
-          find.byKey(ValueKey('local-action-$action')),
-          findsOneWidget,
-          reason: action,
-        );
-      }
+      expect(find.byKey(const ValueKey('local-action-send')), findsNothing);
       await tester.tapAt(
         rowPoint(tester, row('photo.jpg')),
         kind: PointerDeviceKind.touch,
@@ -252,8 +461,10 @@ void main() {
       );
       expect(rename.onPressed, isNull, reason: 'two entries selected');
       // Mock: the prototype queue gets one upload per file for the session's
-      // current directory.
-      await tester.tap(find.byKey(const ValueKey('local-action-send')));
+      // current directory, through 更多 › 发送到 SFTP.
+      await tester.tap(find.byKey(const ValueKey('local-action-more')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, '发送到 SFTP'));
       await tester.pumpAndSettle();
       expect(m.transfers.where((t) => t.upload), hasLength(2));
       expect(m.transfers.first.name, anyOf('notes.txt', 'photo.jpg'));
@@ -427,7 +638,7 @@ void main() {
   );
 
   testWidgets(
-    'Android 11+: first use offers 去设置 plus the directory fallback; back from settings with the grant, the root and a first-level folder browse',
+    'Android 11+: 手机内部存储 without the grant opens the authorization dialog; 去设置 leads to the app\'s switch page and back with the grant the root browses',
     (tester) => onAndroid(() async {
       androidSafOverride = true;
       addTearDown(() => androidSafOverride = null);
@@ -436,30 +647,55 @@ void main() {
       final m = WorkbenchModel()..demo();
       m.localStore = LocalFilesController(backend: backend);
       await mount(tester, m);
-      // Nothing granted yet: the settings page is the primary offer, the
-      // SAF picker (which cannot pick the root) the fallback.
+      // No banner any more: the location menu carries the two fixed
+      // locations, the phone's storage marked as not authorized yet.
       expect(
         find.byKey(const ValueKey('local-files-grant-hint')),
-        findsOneWidget,
+        findsNothing,
       );
-      expect(find.textContaining('所有文件访问权限'), findsOneWidget);
+      expect(find.textContaining('所有文件访问权限'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('local-roots')));
+      await tester.pumpAndSettle();
+      expect(find.text('应用内部存储'), findsWidgets);
+      expect(find.text('手机内部存储'), findsOneWidget);
+      expect(find.text('未授权'), findsOneWidget);
       expect(
-        find.byKey(const ValueKey('local-files-all-files-access')),
+        find.textContaining('/Download'),
+        findsNothing,
+        reason: 'no folder authorized yet',
+      );
+      await tester.tap(find.text('手机内部存储'));
+      await tester.pumpAndSettle();
+      // The dialog explains the permission and offers 去设置 only.
+      expect(
+        find.byKey(const ValueKey('local-storage-access-dialog')),
         findsOneWidget,
       );
-      expect(find.text('授权单个目录'), findsOneWidget);
+      expect(find.text('需要"所有文件访问权限"'), findsOneWidget);
+      expect(find.textContaining('在系统设置中为本应用开启'), findsOneWidget);
+      expect(find.text('去授权'), findsNothing, reason: 'no picker on 11+');
+      expect(backend.requested, 0);
       await tester.tap(
-        find.byKey(const ValueKey('local-files-all-files-access')),
+        find.byKey(const ValueKey('local-storage-access-cancel')),
       );
+      await tester.pumpAndSettle();
+      expect(backend.requested, 0);
+      expect(
+        m.localStore.directory?.root.kind,
+        LocalRootKind.app,
+        reason: 'still in the app storage',
+      );
+      // 去设置 opens this app's page; back without the grant: no change.
+      await tester.tap(find.byKey(const ValueKey('local-roots')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('手机内部存储'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('local-storage-access-go')));
       await tester.pumpAndSettle();
       expect(backend.requested, 1);
-      // Back without the grant: the offer stays, nothing changed.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('local-files-grant-hint')),
-        findsOneWidget,
-      );
+      expect(m.localStore.directory?.root.kind, LocalRootKind.app);
       // The user turned it on in the settings page and came back.
       backend.access = AllFilesAccess(
         supported: true,
@@ -468,16 +704,12 @@ void main() {
       );
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('local-files-grant-hint')),
-        findsNothing,
-      );
       expect(m.localStore.directory?.root.kind, LocalRootKind.storage);
       expect(
         tester
             .widget<Text>(find.byKey(const ValueKey('local-current-root')))
             .data,
-        '内部存储',
+        '手机内部存储',
       );
       expect(row('Download'), findsOneWidget);
       expect(row('notes.txt'), findsOneWidget);
@@ -489,22 +721,28 @@ void main() {
       await tester.pumpAndSettle();
       expect(m.localStore.directory?.relative, 'Download');
       expect(m.localStore.directory?.path, '${backend.storage.path}/Download');
-      expect(
-        find.byKey(const ValueKey('local-parent-directory')),
-        findsOneWidget,
-      );
       await tester.tap(find.byKey(const ValueKey('local-up')));
       await tester.pumpAndSettle();
       expect(m.localStore.directory?.relative, isEmpty);
-      // The roots menu names both locations (the header shows the current
-      // one too); switching back to the app root is one tap.
+      // The location menu names both locations without the 未授权 mark;
+      // switching back to the app root is one tap.
       await tester.tap(find.byKey(const ValueKey('local-roots')));
       await tester.pumpAndSettle();
+      expect(find.text('未授权'), findsNothing);
       expect(find.text('应用内部存储'), findsWidgets);
-      expect(find.text('内部存储'), findsNWidgets(2));
       await tester.tap(find.text('应用内部存储').last);
       await tester.pumpAndSettle();
       expect(m.localStore.directory?.root.kind, LocalRootKind.app);
+      // With the grant the entry navigates at once: no dialog.
+      await tester.tap(find.byKey(const ValueKey('local-roots')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('手机内部存储').last);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('local-storage-access-dialog')),
+        findsNothing,
+      );
+      expect(m.localStore.directory?.root.kind, LocalRootKind.storage);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       m.dispose();
@@ -512,7 +750,7 @@ void main() {
   );
 
   testWidgets(
-    'Android 10 and below: first use offers only the directory picker',
+    'Android 10 and below: 手机内部存储 opens the dialog whose button launches the directory picker; 添加授权目录 lives in 更多',
     (tester) => onAndroid(() async {
       androidSafOverride = true;
       addTearDown(() => androidSafOverride = null);
@@ -524,19 +762,160 @@ void main() {
       await mount(tester, m);
       expect(
         find.byKey(const ValueKey('local-files-grant-hint')),
-        findsOneWidget,
-      );
-      expect(find.textContaining('请授权一个目录'), findsOneWidget);
-      expect(
-        find.byKey(const ValueKey('local-files-all-files-access')),
         findsNothing,
       );
-      expect(find.text('授权目录'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('local-add-root')),
+        findsNothing,
+        reason: 'no toolbar button any more',
+      );
+      // The phone's storage: the dialog explains the per-folder
+      // authorization and its button opens the system picker.
       await tester.tap(find.byKey(const ValueKey('local-roots')));
       await tester.pumpAndSettle();
-      expect(find.text('内部存储'), findsNothing);
+      expect(find.text('手机内部存储'), findsOneWidget);
+      expect(find.text('未授权'), findsOneWidget);
+      await tester.tap(find.text('手机内部存储'));
+      await tester.pumpAndSettle();
+      expect(find.text('需要授权目录'), findsOneWidget);
+      expect(find.textContaining('逐个授权'), findsOneWidget);
+      expect(find.text('去设置'), findsNothing);
+      expect(backend.picked, 0);
+      await tester.tap(find.byKey(const ValueKey('local-storage-access-go')));
+      await tester.pumpAndSettle();
+      expect(backend.picked, 1, reason: 'the SAF picker opened');
+      expect(m.localStore.directory?.root.kind, LocalRootKind.tree);
+      expect(m.localStore.directory?.root.name, '手机内部存储/Download');
+      expect(row('notes.txt'), findsOneWidget);
+      // The authorized folder is a location now; the way to add more, and
+      // to release one, is 更多 (no all-files setting on this version).
+      await tester.tap(find.byKey(const ValueKey('local-view-options')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('local-add-root')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('local-all-files-access')),
+        findsNothing,
+      );
+      expect(find.text('取消授权"手机内部存储/Download"'), findsOneWidget);
+      await tester.tap(find.text('添加授权目录…'));
+      await tester.pumpAndSettle();
+      expect(backend.picked, 2);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: the download-location picker browses with its own directory, enters folders on tap and returns the one shown; a location without a path is no target',
+    (tester) => onAndroid(() async {
+      androidSafOverride = true;
+      addTearDown(() => androidSafOverride = null);
+      final backend = _PathedMemory();
+      addTearDown(() => backend.dir.deleteSync(recursive: true));
+      final m = WorkbenchModel()..demo();
+      m.localStore = LocalFilesController(backend: backend);
+      await mount(tester, m);
+      expect(m.localStore.directory?.root.kind, LocalRootKind.app);
+      final picked = showLocalDirectoryPicker(
+        tester.element(find.byType(LocalFilesPanel)),
+        model: m,
+      );
+      await tester.pumpAndSettle();
+      // The built-in list, not a system picker: the two locations and the
+      // authorized folder, with the save bar under it.
+      expect(
+        find.byKey(const ValueKey('local-directory-picker')),
+        findsOneWidget,
+      );
+      expect(find.text('选择保存位置'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('local-picker-confirm')),
+        findsOneWidget,
+      );
+      expect(find.text('保存到：${backend.app.path}'), findsOneWidget);
+      // Inside the dialog: no queue, collapse or 新建文件 entries (the
+      // panel behind it keeps its own).
+      Finder inside(String key) => find.descendant(
+        of: find.byKey(const ValueKey('local-directory-picker')),
+        matching: find.byKey(ValueKey(key)),
+      );
+      expect(inside('local-queue'), findsNothing);
+      expect(inside('collapse-local-files'), findsNothing);
+      expect(inside('local-new-file'), findsNothing);
+      expect(inside('local-new-folder'), findsOneWidget);
+      // Rows of the dialog's own list (the panel behind shows the same
+      // names).
+      Finder inDialog(String key) => find.descendant(
+        of: find.byKey(const ValueKey('local-directory-picker')),
+        matching: find.byKey(ValueKey(key)),
+      );
+      // A file is no location: tapping it does nothing, and nothing is
+      // selected by a long press.
+      await tester.tapAt(
+        rowPoint(tester, inDialog('local-file-notes.txt')),
+        kind: PointerDeviceKind.touch,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('保存到：${backend.app.path}'), findsOneWidget);
+      await longPressAt(
+        tester,
+        rowPoint(tester, inDialog('local-file-notes.txt')),
+      );
+      expect(inDialog('local-selection-bar'), findsNothing);
+      expect(inDialog('local-toolbar'), findsOneWidget);
+      // A folder is entered on tap; the bar names where the files go.
+      await tester.tapAt(
+        rowPoint(tester, inDialog('local-file-Documents')),
+        kind: PointerDeviceKind.touch,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('保存到：${backend.app.path}/Documents'), findsOneWidget);
+      // Another location through the same menu.
+      await tester.tap(inDialog('local-roots'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('手机内部存储/Download').last);
+      await tester.pumpAndSettle();
+      expect(find.text('保存到：${backend.download.path}'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('local-picker-confirm')));
+      await tester.pumpAndSettle();
+      final result = await picked;
+      expect(result?.root.name, '手机内部存储/Download');
+      expect(result?.path, backend.download.path);
+      // The main panel stayed where it was.
+      expect(
+        find.byKey(const ValueKey('local-directory-picker')),
+        findsNothing,
+      );
+      expect(m.localStore.directory?.root.kind, LocalRootKind.app);
+      // Cancel returns nothing.
+      final cancelled = showLocalDirectoryPicker(
+        tester.element(find.byType(LocalFilesPanel)),
+        model: m,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('local-picker-cancel')));
+      await tester.pumpAndSettle();
+      expect(await cancelled, isNull);
+      // A location the queue cannot write by path: the button stays off
+      // and the bar says why.
+      final plain = WorkbenchModel()..demo();
+      await tester.pumpWidget(const SizedBox());
+      await mount(tester, plain);
+      final refused = showLocalDirectoryPicker(
+        tester.element(find.byType(LocalFilesPanel)),
+        model: plain,
+      );
+      await tester.pumpAndSettle();
+      final confirm = find.byKey(const ValueKey('local-picker-confirm'));
+      expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+      expect(find.textContaining('此位置只能通过系统授权访问'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('local-picker-close')));
+      await tester.pumpAndSettle();
+      expect(await refused, isNull);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      plain.dispose();
       m.dispose();
     }),
   );
@@ -547,7 +926,17 @@ void main() {
 class _AllFilesMemory extends MemoryLocalStorage {
   final storage = Directory.systemTemp.createTempSync('hspterm-all-files-');
   AllFilesAccess access = const AllFilesAccess(supported: true, granted: false);
-  int requested = 0;
+  int requested = 0, picked = 0;
+
+  /// The folder the system picker hands back (Download under the storage).
+  late final LocalRoot pickedTree = LocalRoot(
+    id: 'content://t/tree/primary%3ADownload',
+    name: '手机内部存储/Download',
+    kind: LocalRootKind.tree,
+    uri: 'content://t/tree/primary%3ADownload',
+    path: '${storage.path}/Download',
+  );
+  LocalRoot? _granted;
   _AllFilesMemory() {
     Directory('${storage.path}/Download').createSync();
     File('${storage.path}/notes.txt').writeAsStringSync('n');
@@ -567,21 +956,41 @@ class _AllFilesMemory extends MemoryLocalStorage {
     return true;
   }
 
+  /// The SAF picker: the user authorized Download.
+  @override
+  Future<LocalRoot?> pickRoot() async {
+    picked++;
+    return _granted ??= pickedTree;
+  }
+
   @override
   Future<List<LocalRoot>> roots() async => [
     appRoot,
     if (access.granted)
       LocalRoot(
         id: 'storage',
-        name: '内部存储',
+        name: '手机内部存储',
         kind: LocalRootKind.storage,
         path: access.root,
       ),
+    ?_granted,
   ];
 
-  /// Like the phone with the grant: the directories are read by path.
+  /// Like the phone with the grant: the directories are read by path; the
+  /// authorized folder lists through its document tree.
   @override
   Future<List<LocalEntry>> list(LocalDirectory directory) async {
+    if (directory.root.id == pickedTree.id && directory.relative.isEmpty) {
+      return [
+        LocalEntry(
+          name: 'notes.txt',
+          directory: false,
+          uri: 'content://t/tree/primary%3ADownload/document/primary%3ADownload%2Fnotes.txt',
+          path: '${storage.path}/Download/notes.txt',
+          mime: 'text/plain',
+        ),
+      ];
+    }
     final path = directory.path;
     if (path == null) return super.list(directory);
     return [
@@ -618,11 +1027,13 @@ class _PathedMemory extends MemoryLocalStorage {
     ),
     LocalRoot(
       id: 'demo',
-      name: '内部存储/Download',
+      name: '手机内部存储/Download',
       kind: LocalRootKind.tree,
       path: download.path,
     ),
   ];
+  @override
+  LocalRoot get appRoot => _roots.first;
   @override
   Future<List<LocalRoot>> roots() async => _roots;
 }

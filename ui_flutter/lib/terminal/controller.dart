@@ -1643,6 +1643,46 @@ class TerminalController extends ChangeNotifier {
     return out.toString();
   }
 
+  /// The whole selected text for copy: the same result as [selectedText] for
+  /// an on-screen selection, plus every highlighted row that scrolled out of
+  /// the viewport — the core reads the retained history by content row, so a
+  /// selection paged across the screen copies everything the user swept, not
+  /// only the rows the viewport still holds. Without a core terminal (no id
+  /// yet, or a backend without a grid) or when the core cannot map the
+  /// selection onto its grid (it changed under the frame), the visible text
+  /// is the fallback.
+  Future<String> selectionText() async {
+    final value = id, a = selectionStart, b = selectionEnd, frame = metadata;
+    if (value == null ||
+        a == null ||
+        b == null ||
+        frame == null ||
+        rows.isEmpty) {
+      return selectedText();
+    }
+    final core = backend;
+    if (core is! TerminalSelectionBackend) return selectedText();
+    final selection = core as TerminalSelectionBackend;
+    final reversed = a.y > b.y || (a.y == b.y && a.x > b.x);
+    final start = reversed ? b : a, end = reversed ? a : b;
+    // The selection endpoints live on content lines of the current frame;
+    // the core re-anchors them if the history limit dropped lines since.
+    int line(int row) => row + frame.historyLines - frame.displayOffset;
+    try {
+      return await selection.selectionText(
+        value,
+        startRow: line(start.y),
+        startColumn: start.x,
+        endRow: line(end.y),
+        endColumn: end.x,
+        frameHistoryLines: frame.historyLines,
+        frameOutputLines: frame.outputLines,
+      );
+    } catch (_) {
+      return selectedText();
+    }
+  }
+
   Future<void>? _shutdownFuture;
   bool _nativeClosed = false, _shutdownComplete = false;
 

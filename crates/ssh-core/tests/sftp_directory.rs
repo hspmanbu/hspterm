@@ -352,6 +352,7 @@ async fn batch_rename_metadata_cancel_and_errors_never_publish_a_partial_candida
             destination_name: None,
             error: Some("fixture conflict".into()),
             default_policy_pending: true,
+            created: false,
         }],
     });
     let before = serde_json::to_vec(&*plan).unwrap();

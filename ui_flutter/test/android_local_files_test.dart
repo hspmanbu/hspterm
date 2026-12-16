@@ -166,7 +166,7 @@ void main() {
           return [
             {
               'uri': 'content://com.android.externalstorage.documents/tree/primary%3ADownload',
-              'name': '内部存储/Download',
+              'name': '手机内部存储/Download',
               'path': '/storage/emulated/0/Download',
             },
           ];
@@ -175,7 +175,7 @@ void main() {
       }
     });
     final roots = await backend.roots();
-    expect(roots.map((r) => r.name), ['应用内部存储', '内部存储/Download']);
+    expect(roots.map((r) => r.name), ['应用内部存储', '手机内部存储/Download']);
     final tree = roots[1];
     final entries = await backend.list(LocalDirectory(tree, ''));
     expect(calls.last.method, 'listTree');
@@ -302,7 +302,7 @@ void main() {
           return [
             {
               'uri': 'content://com.android.externalstorage.documents/tree/primary%3ADownload',
-              'name': '内部存储/Download',
+              'name': '手机内部存储/Download',
               'path': '/storage/emulated/0/Download',
             },
           ];
@@ -318,7 +318,7 @@ void main() {
     expect(access.granted, isTrue);
     final roots = await backend.roots();
     expect(calls.map((c) => c.method), ['allFilesAccess', 'allFilesAccess']);
-    expect(roots.map((r) => r.name), ['应用内部存储', '内部存储']);
+    expect(roots.map((r) => r.name), ['应用内部存储', '手机内部存储']);
     final root = roots[1];
     expect(root.kind, LocalRootKind.storage);
     expect(root.uri, isNull, reason: 'dart:io, no document tree');
@@ -385,7 +385,7 @@ void main() {
           return [
             {
               'uri': 'content://com.android.externalstorage.documents/tree/primary%3ADownload',
-              'name': '内部存储/Download',
+              'name': '手机内部存储/Download',
               'path': '/storage/emulated/0/Download',
             },
           ];
@@ -398,7 +398,7 @@ void main() {
     expect(access.granted, isFalse);
     expect(access.root, '/storage/emulated/0');
     final roots = await backend.roots();
-    expect(roots.map((r) => r.name), ['应用内部存储', '内部存储/Download']);
+    expect(roots.map((r) => r.name), ['应用内部存储', '手机内部存储/Download']);
     expect(roots.where((r) => r.kind == LocalRootKind.storage), isEmpty);
     expect(await backend.requestAllFilesAccess(), isTrue);
     expect(calls.last.method, 'requestAllFilesAccess');
@@ -462,9 +462,9 @@ void main() {
     );
     await store.resumed();
     expect(store.access.granted, isTrue);
-    expect(store.roots.map((r) => r.name), ['应用内部存储', '内部存储']);
+    expect(store.roots.map((r) => r.name), ['应用内部存储', '手机内部存储']);
     expect(store.directory?.root.kind, LocalRootKind.storage);
-    expect(store.directory?.displayPath, '/内部存储');
+    expect(store.directory?.displayPath, '/手机内部存储');
     expect(store.entries.map((e) => e.name), ['Download']);
     // Turned off again (or the panel is inside it when the grant goes):
     // the root disappears and the panel is back in the app's own storage.
@@ -516,7 +516,7 @@ class _AccessBackend extends MemoryLocalStorage {
     if (access.granted)
       LocalRoot(
         id: 'storage',
-        name: '内部存储',
+        name: '手机内部存储',
         kind: LocalRootKind.storage,
         path: access.root,
       ),
@@ -548,7 +548,7 @@ DemoFile demoFile(String name) => DemoFile(
 class _WalkBackend extends MemoryLocalStorage {
   final treeRoot = LocalRoot(
     id: 'content://t/tree/primary',
-    name: '内部存储',
+    name: '手机内部存储',
     kind: LocalRootKind.tree,
     uri: 'content://t/tree/primary',
   );

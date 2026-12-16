@@ -9,12 +9,10 @@ import 'package:super_clipboard/super_clipboard.dart' as clipboard;
 import 'package:super_native_extensions/raw_clipboard.dart' as raw;
 
 import '../app_notice.dart';
+import '../prototype/model.dart' show LocalTransferRequest, terminalPasteOrigin;
 import '../src/rust/api.dart' as rust;
-import 'image_upload_task.dart';
+import '../src/rust/transfers.dart' as jobs;
 import 'model.dart';
-
-/// Matches `hspterm_ssh_core::clipboard_image::MAX_FILE_BYTES` (2 GiB).
-const maxClipboardFileBytes = 2 * 1024 * 1024 * 1024;
 
 /// Mirrors the Rust paste-side capacity bound for one file-paste batch.
 const maxClipboardFileCount = 128;
@@ -50,10 +48,11 @@ Future<List<Uri>> clipboardFileUris() async {
 }
 
 String clipboardFileName(Uri uri) {
-  final segment = uri.pathSegments.lastWhere(
-    (s) => s.isNotEmpty,
-    orElse: () => '',
-  );
+  // Only the final segment counts: `pathSegments` keeps the trailing empty
+  // segment of a URI ending in "/" (or "/."), which names a directory, and
+  // a normalized "/.." leaves the parent as the last real name.
+  final segments = uri.pathSegments;
+  final segment = segments.isEmpty ? '' : segments.last;
   if (segment.isEmpty ||
       utf8.encode(segment).length > 255 ||
       segment == '.' ||
@@ -65,60 +64,27 @@ String clipboardFileName(Uri uri) {
   return segment;
 }
 
-/// Bounded disk-backed copy of one clipboard file without holding the bytes
-/// in memory; the same contract as the image stream writer (cancellation +
-/// size checks), without the PNG floor so empty files stay valid.
-Future<void> writeClipboardFileStream(
-  Stream<List<int>> stream,
-  File target,
-  bool Function() current, {
-  int? total,
-}) async {
-  if (total != null && (total < 0 || total > maxClipboardFileBytes)) {
-    throw StateError('剪贴板文件须不超过2GiB');
-  }
-  final sink = target.openWrite();
-  var done = 0;
-  try {
-    await for (final chunk in stream) {
-      if (!current()) throw StateError('原终端已改变，文件粘贴已取消');
-      done += chunk.length;
-      if (done > maxClipboardFileBytes) {
-        throw StateError('剪贴板文件超过2GiB，未上传');
-      }
-      sink.add(chunk);
-      await sink.flush();
-    }
-    if (total != null && done != total) {
-      throw StateError('剪贴板文件内容不完整，未上传');
-    }
-  } finally {
-    await sink.close();
-  }
-}
-
 typedef ClipboardFileUris = Future<List<Uri>> Function();
 typedef ClipboardFileReader = Future<List<ClipboardFileEntry>> Function(
   List<Uri>,
-  Directory,
   bool Function(),
 );
-typedef ClipboardFileUploader = Future<String> Function(
-  int,
-  int,
-  String,
-  String,
-  String,
+
+/// Submits the batch through the model's one submission path; returns the
+/// accepted task IDs in request order.
+typedef ClipboardFileSubmitter = Future<List<String>> Function(
+  int generation,
+  List<LocalTransferRequest> requests,
 );
 typedef ClipboardFilePaster = Future<void> Function(int, int, List<String>);
-typedef ClipboardFileCanceller = Future<bool> Function(int, int, String);
 
-/// Copies every clipboard file into a fresh temp directory; each entry keeps
-/// its own basename (the remote target name) while the local copy is index
-/// prefixed so same-named files from different folders never collide.
+/// The clipboard files as transfer sources: each entry keeps its own basename
+/// (the remote target name) and the user's own file as the local source. The
+/// transfer engine reads it like any panel upload, so a pause, retry or
+/// restart needs no private copy to survive; a file that vanished before the
+/// paste is refused here with its name.
 Future<List<ClipboardFileEntry>> readClipboardFiles(
   List<Uri> uris,
-  Directory directory,
   bool Function() current,
 ) async {
   if (uris.length > maxClipboardFileCount) {
@@ -126,27 +92,84 @@ Future<List<ClipboardFileEntry>> readClipboardFiles(
   }
   final out = <ClipboardFileEntry>[];
   for (final uri in uris) {
+    if (!current()) throw StateError('原终端已改变，文件粘贴已取消');
     final name = clipboardFileName(uri);
-    final source = File(uri.toFilePath());
-    final target = File(
-      '${directory.path}${Platform.pathSeparator}${out.length}-$name',
-    );
-    await writeClipboardFileStream(
-      source.openRead(),
-      target,
-      current,
-      total: await source.length(),
-    );
-    out.add(ClipboardFileEntry(local: target, name: name));
+    final file = File(uri.toFilePath());
+    if (!await file.exists()) throw StateError('剪贴板文件“$name”已不存在，未上传');
+    out.add(ClipboardFileEntry(local: file, name: name));
   }
   return out;
 }
 
+/// `directory/name` as one absolute POSIX path.
+String remoteTarget(String directory, String name) =>
+    '${directory == '/' ? '' : directory}/$name';
+
+/// A remote path the terminal may receive: absolute, bounded, no control
+/// characters (the paste side refuses the same).
+bool typedRemotePath(String path) =>
+    path.startsWith('/') &&
+    path.length <= 4096 &&
+    !path.codeUnits.any((c) => c < 0x20 || c == 0x7f);
+
+/// Waits until every task of [ids] settled: finished, failed or cancelled (no
+/// longer busy), or its record left the queue. A paused task settles too — it
+/// never ends by itself and must not hold the paste; the user resumes it from
+/// the queue. [stop] ends the wait early (app closing, session gone); the
+/// last snapshots seen are returned either way. An ID a fresh read after the
+/// submission still does not list belongs to no record: its wait ends too
+/// instead of holding the paste forever.
+Future<List<jobs.TransferTaskView>> settleTransfers(
+  LiveWorkbenchModel model,
+  List<String> ids, {
+  required bool Function() stop,
+  Future<void> Function()? wait,
+}) async {
+  final wanted = ids.toSet();
+  final seen = <String, jobs.TransferTaskView>{};
+  final listed = <String>{};
+  var pending = ids.toSet();
+  // The submission's own refresh already lists its tasks; only an ID that
+  // survives one more fresh read without appearing is given up on.
+  var refreshed = false;
+  while (true) {
+    listed.clear();
+    for (final task in model.transferTasks) {
+      if (!wanted.contains(task.id)) continue;
+      seen[task.id] = task;
+      listed.add(task.id);
+    }
+    pending.removeWhere((id) {
+      final task = seen[id];
+      return task == null ? refreshed : !listed.contains(id) || !task.busy;
+    });
+    // A snapshot is always taken first, so a stop still returns what the
+    // queue last said.
+    if (pending.isEmpty || stop()) break;
+    if (wait != null) {
+      await wait();
+    } else {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+    if (model.isClosing) break;
+    await model.refreshTransfers();
+    refreshed = true;
+  }
+  return [
+    for (final id in ids)
+      if (seen[id] != null) seen[id]!,
+  ];
+}
+
 /// Right-click paste with files on the clipboard (Windows CF_HDROP, Linux
-/// text/uri-list): every file is collected, then uploaded under its own name
-/// into the session's CURRENT SFTP directory (never /tmp) through the same
-/// one-at-a-time admission, progress and cancellation machinery as the image
-/// paste. All files enqueue as their own task tile.
+/// text/uri-list): every file becomes an ordinary upload task — local: the
+/// clipboard file, remote: the session's CURRENT SFTP directory (never /tmp)
+/// plus the file name, origin `terminal_paste` — submitted through the same
+/// batch as the file panels and shown in the transfer queue like any upload.
+/// The paste waits for those tasks to settle and types the paths of the
+/// successful ones once; a failed or cancelled task keeps its record in the
+/// queue and types nothing. A focus switch after the uploads keeps the files
+/// and offers the paths as a copy action instead.
 ///
 /// Returns false when the clipboard holds no readable file URIs — including a
 /// failed probe, so the caller can quietly fall back to the ordinary
@@ -157,10 +180,9 @@ Future<bool> pasteClipboardFiles(
   LiveTerminalSession source, {
   ClipboardFileUris? uris,
   ClipboardFileReader? read,
-  ClipboardFileUploader? upload,
+  ClipboardFileSubmitter? submit,
   ClipboardFilePaster? paste,
-  ClipboardFileCanceller? cancel,
-  Future<String> Function(int, int, String)? progressReader,
+  Future<void> Function()? wait,
 }) async {
   final controller = source.controller;
   final id = controller.id, generation = controller.generation;
@@ -173,9 +195,8 @@ Future<bool> pasteClipboardFiles(
       controller.generation == generation;
 
   /// Uploads stay pinned to the original terminal/session: a focus switch
-  /// alone keeps the batch going (exactly one pinned upload path, like the
-  /// image flow's completed upload), while closing, removal, disconnect or a
-  /// generation change stops it hard.
+  /// alone keeps the batch going, while closing, removal, disconnect or a
+  /// generation change stops the wait.
   bool alive() =>
       !model.isClosing &&
       model.sessions.contains(source) &&
@@ -198,149 +219,68 @@ Future<bool> pasteClipboardFiles(
 
   final probed = await probe();
   if (probed.isEmpty) return false;
+  // The one-paste gate stays held until the paths are typed: a second paste
+  // (text, image or files) would otherwise interleave with this one's input.
   if (!model.beginImagePaste(source.id)) return true;
-  Directory? directory;
-  final tasks = <ImageUploadTask>[];
-  Timer? progressTimer;
-  Future<void>? progressWork;
-  var observing = true, polling = false, handled = true;
-  int activeIndex = -1;
-  bool uploading = false, cancellationAccepted = false;
-  Future<void> requestCancellation(String local) async {
-    if (!uploading || cancellationAccepted || local.isEmpty) return;
-    cancellationAccepted =
-        await (cancel?.call(id, generation, local) ??
-            rust.cancelClipboardImage(
-              id: id,
-              generation: generation,
-              localPath: local,
-            ));
-  }
-
-  void poll() {
-    final index = activeIndex;
-    if (!observing || polling || index < 0 || index >= tasks.length) return;
-    if (model.isClosing) {
-      progressTimer?.cancel();
-      return;
-    }
-    polling = true;
-    progressWork = () async {
-      try {
-        final task = tasks[index];
-        final local = task.pendingLocal;
-        if (task.ended || local == null) return;
-        final value =
-            await (progressReader?.call(id, generation, local) ??
-                rust.clipboardImageProgress(
-                  id: id,
-                  generation: generation,
-                  localPath: local,
-                ));
-        if (!observing || model.isClosing) return;
-        // The progress slot is keyed to the single active upload; only its
-        // own task may consume the snapshot.
-        task.apply(jsonDecode(value) as Map<String, dynamic>);
-        model.publishImageUpload(task);
-      } catch (_) {
-        // Progress is advisory; the owned upload remains the authority for
-        // completion/error. Keep the last acknowledged snapshot on failure.
-      } finally {
-        polling = false;
-      }
-    }();
-  }
-
+  var handled = true;
   try {
     await model.runTransferSubmission(() async {
-      directory = await Directory.systemTemp.createTemp(
-        'hspterm-clipboard-file-',
-      );
-      final entries = await (read ?? readClipboardFiles)(
-        probed,
-        directory!,
-        current,
-      );
+      final entries = await (read ?? readClipboardFiles)(probed, current);
       if (entries.isEmpty) {
         handled = false;
         return;
       }
       if (!current()) throw StateError('原终端已改变，未上传文件');
-      for (final entry in entries) {
-        final task = ImageUploadTask(
-          source.id,
-          source.host.name,
-          name: entry.name,
-        )..pendingLocal = entry.local.path;
-        task.total = await entry.local.length();
-        task.state = '等待上传';
-        task.onCancel = () async {
-          model.publishImageUpload(task);
-          if (activeIndex >= 0 && activeIndex < entries.length) {
-            await requestCancellation(entries[activeIndex].local.path);
-          }
-        };
-        tasks.add(task);
+      final directory = source.path;
+      final requests = [
+        for (final entry in entries)
+          LocalTransferRequest(
+            entry.local.path,
+            remoteTarget(directory, entry.name),
+          ),
+      ];
+      final ids =
+          await (submit ??
+              (generation, requests) => model.submitFileTransfers(
+                source,
+                requests,
+                generation: generation,
+                upload: true,
+                origin: terminalPasteOrigin,
+              ))(generation, requests);
+      if (ids.isEmpty) {
+        handled = false;
+        return;
       }
-      // The whole batch is enqueued up front: every file owns a tile even
-      // while earlier ones are still transferring.
-      for (final task in tasks) {
-        model.publishImageUpload(task);
-      }
-      if (upload == null || progressReader != null) {
-        progressTimer = Timer.periodic(
-          const Duration(milliseconds: 250),
-          (_) => poll(),
-        );
-      }
-      uploading = true;
-      final uploaded = <String>[];
-      for (var index = 0; index < entries.length; index++) {
-        final entry = entries[index], task = tasks[index];
-        if (task.cancelRequested) {
-          task.error = '已取消';
-          task.state = '已取消';
-          task.ended = true;
-          model.publishImageUpload(task);
-          continue;
+      // The queue owns the uploads from here: the paste only waits for them
+      // to settle and types what succeeded.
+      final settled = await settleTransfers(
+        model,
+        ids,
+        stop: () => model.isClosing || !alive(),
+        wait: wait,
+      );
+      final uploaded = [
+        for (final task in settled)
+          if ((task.state == 'Complete' || task.state == 'CompleteWithSkips') &&
+              typedRemotePath(task.remote))
+            task.remote,
+      ];
+      if (uploaded.isEmpty) {
+        // A failed upload deserves a pointer to the queue; cancelled tasks
+        // were the user's own doing, and a session that went away (or an app
+        // closing) leaves its paused tasks in the queue without a notice.
+        if (context.mounted &&
+            alive() &&
+            settled.any((task) => task.state != 'Cancelled')) {
+          showAppNotice(
+            context,
+            '文件上传未成功，未输入路径；请在传输队列查看',
+            level: AppNoticeLevel.warning,
+          );
         }
-        if (!alive()) throw StateError('原终端已改变，未上传文件');
-        activeIndex = index;
-        try {
-          final path =
-              await (upload?.call(
-                    id,
-                    generation,
-                    entry.local.path,
-                    entry.name,
-                    source.path,
-                  ) ??
-                  rust.uploadClipboardFile(
-                    id: id,
-                    generation: generation,
-                    localPath: entry.local.path,
-                    name: entry.name,
-                    directory: source.path,
-                  ));
-          if (!path.startsWith('/') ||
-              path.contains('\u0000') ||
-              path.contains('\n') ||
-              path.contains('\r')) {
-            throw StateError('远端返回的文件路径无效，未输入');
-          }
-          task.path = path;
-          task.done = task.total ?? 0;
-          task.state = task.cancelRequested ? '已上传，未输入' : '已上传';
-          task.ended = true;
-          model.publishImageUpload(task);
-          if (!task.cancelRequested) uploaded.add(path);
-        } finally {
-          activeIndex = -1;
-          cancellationAccepted = false;
-        }
+        return;
       }
-      uploading = false;
-      if (uploaded.isEmpty) return;
       if (!current()) {
         if (context.mounted) {
           showAppNotice(
@@ -369,43 +309,24 @@ Future<bool> pasteClipboardFiles(
             ));
       });
       if (context.mounted) {
-        showAppNotice(context, '文件已上传并填入路径，未执行', level: AppNoticeLevel.success);
+        final missed = settled.length - uploaded.length;
+        if (missed > 0) {
+          showAppNotice(
+            context,
+            '已填入 ${uploaded.length} 个文件路径，$missed 个未成功（见传输队列）；未执行',
+            level: AppNoticeLevel.warning,
+          );
+        } else {
+          showAppNotice(
+            context,
+            '文件已上传并填入路径，未执行',
+            level: AppNoticeLevel.success,
+          );
+        }
       }
     });
-  } catch (error) {
-    final pending = tasks.where((task) => !task.ended).toList();
-    // The first unfinished task is the one the error interrupted: when the
-    // user cancelled it, the rest of the batch stops as cancelled too; a
-    // genuine failure marks the remaining uploads as failed and rethrows.
-    final cancelled = pending.isNotEmpty && pending.first.cancelRequested;
-    for (final task in pending) {
-      task.error = cancelled || task.cancelRequested ? '已取消' : '上传失败';
-      task.state = task.error;
-      task.ended = true;
-    }
-    if (pending.isNotEmpty) model.publishImageUpload(pending.last);
-    if (!cancelled) rethrow;
   } finally {
-    uploading = false;
-    for (final task in tasks) {
-      task.onCancel = null;
-      if (!task.ended) {
-        task.ended = true;
-        model.publishImageUpload(task);
-      }
-    }
-    observing = false;
-    progressTimer?.cancel();
-    await progressWork;
-    try {
-      // The user's original files stay on disk; this paste's private temp
-      // copies always go away (no reveal/delete actions for file tiles).
-      if (directory != null) {
-        await directory!.delete(recursive: true);
-      }
-    } finally {
-      model.endImagePaste(source.id);
-    }
+    model.endImagePaste(source.id);
   }
   return handled;
 }

@@ -18,14 +18,18 @@ import 'queue.dart';
 import 'touch_downloads.dart';
 
 /// The "本地文件" pane: the SFTP panel's list (columns, sort, filter,
-/// long-press multi-select with an action bar) over the phone's own storage
-/// — the app's directory, the whole shared storage under Android 11+
-/// "所有文件访问权限" (the panel sends the user to the system settings page
-/// for it on first use), and the folders authorized through the Storage
-/// Access Framework as the fallback — plus the transfer queue page and the
-/// download line the SFTP pane has. Nothing here connects anything:
+/// long-press multi-select) over the phone's own storage — the app's
+/// directory, the whole shared storage under Android 11+ "所有文件访问权限"
+/// (tapping that location without the grant opens the dialog that sends the
+/// user to the system settings page; Android 10 and below authorize folders
+/// through the Storage Access Framework instead), and every authorized
+/// folder — plus the transfer queue page and the download line the SFTP
+/// pane has. One toolbar row serves both states: nothing selected shows
+/// 新建 and 粘贴, a selection switches the same row to 已选 N 项 + its
+/// actions, so the list never moves. Nothing here connects anything:
 /// "发送到 SFTP" hands the resolved local paths to the focused session's
-/// queue.
+/// queue. In [LocalFilesPanel.picker] mode the same list picks a download
+/// location (see `showLocalDirectoryPicker`).
 class LocalFilesSidebar extends StatelessWidget {
   const LocalFilesSidebar({super.key, required this.model, this.queueBuilder});
   final WorkbenchModel model;
@@ -94,8 +98,23 @@ class LocalFilesSidebar extends StatelessWidget {
 const _localColumnIds = ['name', 'size', 'modified', 'kind'];
 
 class LocalFilesPanel extends StatefulWidget {
-  const LocalFilesPanel({super.key, required this.model});
+  const LocalFilesPanel({
+    super.key,
+    required this.model,
+    this.store,
+    this.picker = false,
+  });
   final WorkbenchModel model;
+
+  /// A controller other than the workbench's own: the download-location
+  /// picker browses with its own directory and history, leaving the main
+  /// panel where it was.
+  final LocalFilesController? store;
+
+  /// Picker mode: no multi-select, a tap enters folders only, and no queue
+  /// or collapse entries — the host dialog's button returns the directory
+  /// shown (see `showLocalDirectoryPicker`).
+  final bool picker;
 
   @override
   State<LocalFilesPanel> createState() => _LocalFilesPanelState();
@@ -107,7 +126,8 @@ class LocalFilesPanel extends StatefulWidget {
 class _LocalFilesPanelState extends State<LocalFilesPanel>
     with WidgetsBindingObserver {
   WorkbenchModel get m => widget.model;
-  LocalFilesController get store => m.localStore;
+  LocalFilesController get store => widget.store ?? m.localStore;
+  bool get _picker => widget.picker;
   final _fileMenu = MenuController();
   final _fileMenuAnchor = GlobalKey();
   DemoFile? _menuFile;
@@ -144,6 +164,10 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
   }
 
   Future<void> _start() async {
+    if (_picker) {
+      await store.start();
+      return;
+    }
     final request = m.localFilesRequest;
     m.localFilesRequest = null;
     try {
@@ -225,6 +249,8 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
   }
 
   void _longPress(DemoFile f) {
+    // Picker mode selects nothing: a tap enters a folder, that is all.
+    if (_picker) return;
     if (!_multiSelect) {
       _multiSelect = true;
       selected
@@ -239,6 +265,12 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
   }
 
   void _tap(DemoFile f) {
+    if (_picker) {
+      // Only folders open; a file is not a download location.
+      final entry = f.folder ? _entryOf(f) : null;
+      if (entry != null) run(store.openEntry(entry));
+      return;
+    }
     if (_multiSelect) {
       _toggle(f);
       return;
@@ -300,6 +332,11 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
         if (single != null) await _rename(single);
       case 'delete':
         await _delete(entries);
+      case 'copy':
+      case 'cut':
+        _copyOrCut(entries, cut: action == 'cut');
+      case 'paste':
+        await _paste();
       case 'name':
         await Clipboard.setData(
           ClipboardData(text: entries.map((e) => e.name).join('\n')),
@@ -446,6 +483,115 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
     _refreshSelection();
   }
 
+  /// 复制 / 剪切: the selection goes to the panel's clipboard, the selection
+  /// closes at once and the toolbar's 粘贴 lights up — nothing more needs
+  /// to be selected to paste.
+  void _copyOrCut(List<LocalEntry> entries, {required bool cut}) {
+    if (entries.isEmpty) return;
+    store.copyEntries(entries, cut: cut);
+    _cancelSelection();
+    final text = '${cut ? '已剪切' : '已复制'} ${entries.length} 项，可粘贴';
+    if (touchShell) {
+      showTouchNotice(context, text);
+    } else {
+      notice(context, text, level: AppNoticeLevel.success);
+    }
+  }
+
+  /// 粘贴 into the directory shown: a cut moves, a copy copies; names the
+  /// directory already has are skipped, never overwritten.
+  Future<void> _paste() async {
+    if (!store.hasClipboard || _busy) return;
+    final cutting = store.clipboardIsCut;
+    setState(() => _busy = true);
+    try {
+      final result = await store.paste();
+      if (mounted) _reportPaste(result, cutting: cutting);
+    } on LocalPasteFailure catch (error) {
+      if (mounted) {
+        _reportPaste(error.result, cutting: cutting, error: error.message);
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _reportPaste(
+    LocalPasteResult result, {
+    required bool cutting,
+    String? error,
+  }) {
+    final parts = <String>[];
+    if (result.pasted > 0) {
+      parts.add('已${cutting ? '移动' : '粘贴'} ${result.pasted} 项');
+    }
+    if (result.skipped.isNotEmpty) {
+      parts.add('${result.skipped.length} 项同名已跳过（${result.skipped.join('、')}）');
+    }
+    if (result.failed.isNotEmpty) {
+      parts.add(
+        '${result.failed.length} 项未${cutting ? '移动' : '粘贴'}（${result.failed.join('、')}）',
+      );
+    }
+    final text = parts.isEmpty
+        ? '没有可粘贴的项目'
+        : '${parts.join('；')}${error == null ? '' : '：$error'}';
+    if (result.failed.isNotEmpty) {
+      notice(context, text, level: AppNoticeLevel.warning);
+    } else if (touchShell) {
+      showTouchNotice(context, text);
+    } else {
+      notice(context, text, level: AppNoticeLevel.success);
+    }
+  }
+
+  /// The location menu: the app's storage, the phone's storage and every
+  /// authorized folder. "手机内部存储" without its grant is the way to the
+  /// authorization, not a listing.
+  Future<void> _selectLocation(LocalRoot root) async {
+    if (root.kind == LocalRootKind.storage && !store.storageAvailable) {
+      await _requestStorageAccess();
+      return;
+    }
+    await store.navigate(LocalDirectory(root, ''));
+  }
+
+  /// "手机内部存储" without access: Android 11+ explains the "所有文件访问权限"
+  /// and 去设置 opens this app's own switch page; Android 10 and below have
+  /// no such setting, so the button opens the directory picker instead.
+  Future<void> _requestStorageAccess() async {
+    final supported = store.access.supported;
+    final go = await showAppDialog<bool>(
+      context: context,
+      builder: (_) => _StorageAccessDialog(supported: supported),
+    );
+    if (go != true || !mounted) return;
+    if (supported) {
+      await store.requestAllFilesAccess();
+    } else {
+      await store.addRoot();
+    }
+  }
+
+  Future<void> _newFile() async {
+    final name = await _askName(
+      title: '新建文件',
+      key: const ValueKey('local-new-file-field'),
+    );
+    if (name == null || name.isEmpty || !mounted) return;
+    if (_invalidName(name) || store.entries.any((e) => e.name == name)) {
+      notice(context, '名称无效或已存在', level: AppNoticeLevel.warning);
+      return;
+    }
+    await store.createFile(name);
+  }
+
+  static bool _invalidName(String name) =>
+      name == '.' ||
+      name == '..' ||
+      name.contains('/') ||
+      name.contains('\\u0000');
+
   Future<String?> _askName({
     required String title,
     String initial = '',
@@ -567,36 +713,62 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
 
   // --- widgets -------------------------------------------------------------
 
-  Widget _actionBar(BuildContext context) {
+  /// The one toolbar row. Nothing selected: 新建文件 / 新建文件夹 / 粘贴 (only
+  /// with something on the clipboard) / 更多 (view options). A selection
+  /// switches the same row, at the same height, to 已选 N 项 + 复制 / 剪切 /
+  /// 粘贴 / 重命名 / 删除 / 更多 (the file menu) / 取消 — the list below
+  /// never moves down for a separate selection bar.
+  Widget _toolbar(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     final files = visible.where((f) => selected.contains(f.id)).toList();
     final single = files.length == 1 ? files.first : null;
-    final scheme = Theme.of(context).colorScheme;
+    final selecting = !_picker && _multiSelect && selected.isNotEmpty;
+    final idle = store.loading || store.directory == null;
     return Container(
-      key: const ValueKey('local-selection-bar'),
-      height: 36,
+      key: selecting
+          ? const ValueKey('local-selection-bar')
+          : const ValueKey('local-toolbar'),
+      height: TouchToolbarRow.height,
       padding: const EdgeInsets.symmetric(horizontal: 5),
-      color: scheme.primary.withValues(alpha: .10),
-      child: Theme(
-        data: Theme.of(context).copyWith(
-          visualDensity: VisualDensity.compact,
-          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        ),
-        child: Row(
-          children: [
+      color: selecting ? scheme.primary.withValues(alpha: .10) : null,
+      child: TouchToolbarRow(
+        slots: selecting ? 7 : 4,
+        children: [
+          if (selecting) ...[
             Padding(
               padding: const EdgeInsets.only(right: 2),
               child: Text(
                 '已选 ${files.length}',
+                key: const ValueKey('local-selection-count'),
                 style: TextStyle(fontSize: 10, color: scheme.primary),
               ),
             ),
             Tool(
-              Icons.upload_file_outlined,
-              '发送到 SFTP',
-              files.isEmpty || _busy ? null : () => _action('send'),
-              key: const ValueKey('local-action-send'),
+              Icons.content_copy_outlined,
+              '复制',
+              files.isEmpty || _busy
+                  ? null
+                  : () => _copyOrCut(_selectedEntries, cut: false),
+              key: const ValueKey('local-action-copy'),
               size: 17,
             ),
+            Tool(
+              Icons.content_cut,
+              '剪切',
+              files.isEmpty || _busy
+                  ? null
+                  : () => _copyOrCut(_selectedEntries, cut: true),
+              key: const ValueKey('local-action-cut'),
+              size: 17,
+            ),
+            if (store.hasClipboard)
+              Tool(
+                Icons.content_paste,
+                '粘贴',
+                _busy ? null : _paste,
+                key: const ValueKey('local-action-paste'),
+                size: 17,
+              ),
             Tool(
               Icons.drive_file_rename_outline,
               '重命名',
@@ -634,7 +806,181 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
               key: const ValueKey('local-action-cancel'),
               size: 16,
             ),
+          ] else ...[
+            if (!_picker) ...[
+              Tool(
+                Icons.note_add_outlined,
+                '新建文件',
+                idle ? null : () => run(_newFile()),
+                key: const ValueKey('local-new-file'),
+              ),
+            ],
+            Tool(
+              Icons.create_new_folder_outlined,
+              '新建文件夹',
+              idle ? null : () => run(_newFolder()),
+              key: const ValueKey('local-new-folder'),
+            ),
+            if (!_picker && store.hasClipboard)
+              Tool(
+                Icons.content_paste,
+                '粘贴',
+                idle || _busy ? null : _paste,
+                key: const ValueKey('local-action-paste'),
+              ),
+            const Spacer(),
+            _viewOptions(),
           ],
+        ],
+      ),
+    );
+  }
+
+  /// 更多 of the unselected row: the view options, plus the entries that
+  /// need no selection — the folder authorization (Android 10 and below's
+  /// way in) and the filter.
+  Widget _viewOptions() => PopupMenuButton<String>(
+    key: const ValueKey('local-view-options'),
+    tooltip: '文件视图选项',
+    icon: const Icon(Icons.more_horiz, size: 17),
+    onSelected: (s) {
+      final directory = store.directory;
+      if (s == 'release' && directory != null) {
+        run(_releaseRoot(directory.root));
+        return;
+      }
+      if (s == 'all-files-access') {
+        run(store.requestAllFilesAccess());
+        return;
+      }
+      if (s == 'add-root') {
+        run(store.addRoot());
+        return;
+      }
+      setState(() {
+        if (s == 'hidden') hidden = !hidden;
+        if (s == 'compact') compact = !compact;
+        if (s == 'folders-first') foldersFirst = !foldersFirst;
+        if (s == 'filter') filtering = !filtering;
+      });
+    },
+    itemBuilder: (_) => [
+      if (androidSafSupported)
+        DeskMenuItem(
+          value: 'add-root',
+          key: const ValueKey('local-add-root'),
+          child: const Text('添加授权目录…'),
+        ),
+      // Android 11+ without the grant: the way back to the settings page,
+      // which the panel re-checks on resume.
+      if (androidSafSupported &&
+          store.access.supported &&
+          !store.access.granted)
+        DeskMenuItem(
+          value: 'all-files-access',
+          key: const ValueKey('local-all-files-access'),
+          child: const Text('开启"所有文件访问权限"…'),
+        ),
+      if (androidSafSupported &&
+          store.directory != null &&
+          store.directory!.root.kind == LocalRootKind.tree)
+        DeskMenuItem(
+          value: 'release',
+          key: const ValueKey('local-release-root'),
+          child: Text('取消授权"${store.directory!.root.name}"'),
+        ),
+      DeskCheckedMenuItem(
+        value: 'filter',
+        key: const ValueKey('local-filter'),
+        checked: filtering,
+        child: const Text('筛选当前目录'),
+      ),
+      DeskCheckedMenuItem(value: 'folders-first', child: Text('目录优先')),
+      DeskCheckedMenuItem(value: 'hidden', child: Text('显示隐藏文件')),
+      DeskCheckedMenuItem(value: 'compact', child: Text('紧凑列表')),
+    ],
+  );
+
+  /// The location menu, visibly a dropdown: the current name on a tinted
+  /// pill with a caret. It always offers 应用内部存储 and 手机内部存储
+  /// (Android), then every authorized folder.
+  Widget _locationsMenu(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final directory = store.directory;
+    return PopupMenuButton<LocalRoot>(
+      key: const ValueKey('local-roots'),
+      tooltip: '存储位置',
+      // The pill below is its own chrome; the button adds no padding.
+      padding: EdgeInsets.zero,
+      onSelected: (root) => run(_selectLocation(root)),
+      itemBuilder: (_) => [
+        for (final root in store.locations)
+          DeskMenuItem(
+            value: root,
+            enabled: root.id != directory?.root.id,
+            child: Row(
+              children: [
+                Icon(switch (root.kind) {
+                  LocalRootKind.app => Icons.phone_android_outlined,
+                  LocalRootKind.storage => Icons.sd_storage_outlined,
+                  LocalRootKind.tree => Icons.folder_shared_outlined,
+                }, size: 15),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    root.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                if (root.kind == LocalRootKind.storage &&
+                    !store.storageAvailable)
+                  Text(
+                    '未授权',
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: Theme.of(context).hintColor,
+                    ),
+                  ),
+                if (root.id == directory?.root.id)
+                  const Icon(Icons.check, size: 15),
+              ],
+            ),
+          ),
+      ],
+      child: Container(
+        key: const ValueKey('local-roots-trigger'),
+        padding: const EdgeInsets.fromLTRB(6, 2, 3, 2),
+        decoration: BoxDecoration(
+          color: scheme.onSurfaceVariant.withValues(alpha: .10),
+          borderRadius: BorderRadius.circular(5),
+        ),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 112),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Flexible(
+                child: Text(
+                  directory?.root.name ?? '',
+                  key: const ValueKey('local-current-root'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 1),
+              Icon(
+                Icons.arrow_drop_down,
+                key: const ValueKey('local-roots-caret'),
+                size: 14,
+                color: scheme.onSurfaceVariant,
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -738,16 +1084,6 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
     final parts =
         directory?.relative.split('/').where((s) => s.isNotEmpty).toList() ??
         const <String>[];
-    // First use on a phone: only the app's own storage is visible until
-    // the user opens the rest. Android 11+ has the settings page for
-    // "所有文件访问权限" (the shared-storage root and its first-level
-    // folders; the SAF picker refuses both); the directory picker stays as
-    // the fallback there and is the only way on Android 10 and below.
-    final firstUse =
-        androidSafSupported && store.ready && store.roots.length <= 1;
-    final accessHint =
-        firstUse && store.access.supported && !store.access.granted;
-    final grantHint = firstUse && !accessHint;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -764,58 +1100,18 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
                 const SizedBox(width: 10),
                 const Icon(Icons.phone_android_outlined, size: 16),
                 const SizedBox(width: 7),
-                const Text(
-                  '本地文件',
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                Text(
+                  _picker ? '保存位置' : '本地文件',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
                 const SizedBox(width: 7),
-                // Roots: the app's storage and every authorized directory.
-                PopupMenuButton<LocalRoot>(
-                  key: const ValueKey('local-roots'),
-                  tooltip: '存储位置',
-                  onSelected: (root) =>
-                      run(store.navigate(LocalDirectory(root, ''))),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 96),
-                    child: Text(
-                      directory?.root.name ?? '',
-                      key: const ValueKey('local-current-root'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 10,
-                        color: Theme.of(context).hintColor,
-                      ),
-                    ),
-                  ),
-                  itemBuilder: (_) => [
-                    for (final root in store.roots)
-                      DeskMenuItem(
-                        value: root,
-                        child: Row(
-                          children: [
-                            Icon(switch (root.kind) {
-                              LocalRootKind.app => Icons.phone_android_outlined,
-                              LocalRootKind.storage =>
-                                Icons.sd_storage_outlined,
-                              LocalRootKind.tree =>
-                                Icons.folder_shared_outlined,
-                            }, size: 15),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                root.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                            if (root.id == directory?.root.id)
-                              const Icon(Icons.check, size: 15),
-                          ],
-                        ),
-                      ),
-                  ],
-                ),
+                // Locations: the app's storage, the phone's storage (the way
+                // to its authorization where not granted) and every
+                // authorized folder — visibly a dropdown.
+                _locationsMenu(context),
                 // 上级 / 刷新 / 队列 / 收起 fit a 360dp phone beside the root
                 // name; the breadcrumb and the parent row cover the rest of
                 // the navigation (back/forward stay on the controller).
@@ -838,7 +1134,7 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
                   key: const ValueKey('local-refresh'),
                   size: 16,
                 ),
-                if (touchShell)
+                if (touchShell && !_picker)
                   Tool(
                     Icons.swap_vert,
                     '传输队列',
@@ -846,12 +1142,13 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
                     key: const ValueKey('local-queue'),
                     size: 17,
                   ),
-                Tool(
-                  Icons.chevron_left,
-                  '收起本地文件',
-                  m.toggleSidebar,
-                  key: const ValueKey('collapse-local-files'),
-                ),
+                if (!_picker)
+                  Tool(
+                    Icons.chevron_left,
+                    '收起本地文件',
+                    m.toggleSidebar,
+                    key: const ValueKey('collapse-local-files'),
+                  ),
               ],
             ),
           ),
@@ -873,75 +1170,6 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
                   key: const ValueKey('local-files-retry'),
                   onPressed: store.loading ? null : () => run(store.refresh()),
                   child: const Text('重试', style: TextStyle(fontSize: 11)),
-                ),
-              ],
-            ),
-          ),
-        // First use on a phone: only the app's own storage is visible
-        // until more is opened. Android 11+: "去设置" sends the user to the
-        // system page for "所有文件访问权限" (the panel re-checks on resume);
-        // "授权单个目录" is the fallback. Android 10 and below: the SAF
-        // directory picker only.
-        if (accessHint || grantHint)
-          Container(
-            key: const ValueKey('local-files-grant-hint'),
-            margin: const EdgeInsets.fromLTRB(8, 4, 8, 2),
-            padding: const EdgeInsets.fromLTRB(10, 6, 4, 0),
-            decoration: BoxDecoration(
-              color: Theme.of(context).colorScheme.surfaceContainerHighest
-                  .withValues(alpha: .5),
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(
-                      accessHint
-                          ? Icons.sd_storage_outlined
-                          : Icons.folder_shared_outlined,
-                      size: 16,
-                      color: Theme.of(context).colorScheme.primary,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        accessHint
-                            ? '要浏览手机存储的根目录和 Download 等一级目录，请在系统设置中开启"所有文件访问权限"。'
-                            : '要浏览手机存储（如 Download），请授权一个目录；授权长期有效，可随时取消。',
-                        key: const ValueKey('local-files-grant-text'),
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                Wrap(
-                  spacing: 4,
-                  children: [
-                    if (accessHint)
-                      TextButton(
-                        key: const ValueKey('local-files-all-files-access'),
-                        onPressed: store.loading
-                            ? null
-                            : () => run(store.requestAllFilesAccess()),
-                        child: const Text(
-                          '去设置',
-                          style: TextStyle(fontSize: 11),
-                        ),
-                      ),
-                    TextButton(
-                      key: const ValueKey('local-files-grant'),
-                      onPressed: () => run(store.addRoot()),
-                      child: Text(
-                        accessHint ? '授权单个目录' : '授权目录',
-                        style: const TextStyle(fontSize: 11),
-                      ),
-                    ),
-                  ],
                 ),
               ],
             ),
@@ -1014,89 +1242,7 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
             ],
           ),
         ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 5),
-          child: Row(
-            children: [
-              Tool(
-                Icons.create_new_folder_outlined,
-                '新建文件夹',
-                store.loading || directory == null
-                    ? null
-                    : () => run(_newFolder()),
-                key: const ValueKey('local-new-folder'),
-              ),
-              Tool(
-                Icons.search,
-                '筛选文件',
-                () => setState(() => filtering = !filtering),
-                key: const ValueKey('local-filter'),
-              ),
-              if (androidSafSupported)
-                Tool(
-                  Icons.folder_shared_outlined,
-                  '添加授权目录',
-                  () => run(store.addRoot()),
-                  key: const ValueKey('local-add-root'),
-                ),
-              const Spacer(),
-              PopupMenuButton<String>(
-                key: const ValueKey('local-view-options'),
-                tooltip: '文件视图选项',
-                icon: const Icon(Icons.more_horiz, size: 17),
-                onSelected: (s) {
-                  if (s == 'release' && directory != null) {
-                    run(_releaseRoot(directory.root));
-                  }
-                  if (s == 'all-files-access') {
-                    run(store.requestAllFilesAccess());
-                  }
-                  setState(() {
-                    if (s == 'hidden') hidden = !hidden;
-                    if (s == 'compact') compact = !compact;
-                    if (s == 'folders-first') foldersFirst = !foldersFirst;
-                  });
-                },
-                itemBuilder: (_) => [
-                  // Android 11+ without the grant (after first use, or
-                  // after the user declined it): the way back to the
-                  // settings page, which the panel re-checks on resume.
-                  if (androidSafSupported &&
-                      store.access.supported &&
-                      !store.access.granted)
-                    DeskMenuItem(
-                      value: 'all-files-access',
-                      key: const ValueKey('local-all-files-access'),
-                      child: const Text('开启"所有文件访问权限"…'),
-                    ),
-                  if (androidSafSupported &&
-                      directory != null &&
-                      directory.root.kind == LocalRootKind.tree)
-                    DeskMenuItem(
-                      value: 'release',
-                      key: const ValueKey('local-release-root'),
-                      child: Text('取消授权“${directory.root.name}”'),
-                    ),
-                  DeskCheckedMenuItem(
-                    value: 'folders-first',
-                    checked: foldersFirst,
-                    child: const Text('目录优先'),
-                  ),
-                  DeskCheckedMenuItem(
-                    value: 'hidden',
-                    checked: hidden,
-                    child: const Text('显示隐藏文件'),
-                  ),
-                  DeskCheckedMenuItem(
-                    value: 'compact',
-                    checked: compact,
-                    child: const Text('紧凑列表'),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
+        _toolbar(context),
         if (filtering)
           Padding(
             padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
@@ -1113,7 +1259,6 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
               ),
             ),
           ),
-        if (_multiSelect && selected.isNotEmpty) _actionBar(context),
         Expanded(
           child: Stack(
             children: [
@@ -1272,9 +1417,15 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
                                         return GestureDetector(
                                           behavior: HitTestBehavior.opaque,
                                           onTap: () => _tap(f),
-                                          onLongPress: () => _longPress(f),
-                                          onSecondaryTapUp: (d) =>
-                                              _openMenu(d.globalPosition, f),
+                                          onLongPress: _picker
+                                              ? null
+                                              : () => _longPress(f),
+                                          onSecondaryTapUp: _picker
+                                              ? null
+                                              : (d) => _openMenu(
+                                                  d.globalPosition,
+                                                  f,
+                                                ),
                                           child: content,
                                         );
                                       },
@@ -1303,11 +1454,8 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
       key: const ValueKey('local-new-folder-field'),
     );
     if (name == null || name.isEmpty || !mounted) return;
-    if (name == '.' ||
-        name == '..' ||
-        name.contains('/') ||
-        name.contains('\\u0000')) {
-      notice(context, '名称无效', level: AppNoticeLevel.warning);
+    if (_invalidName(name) || store.entries.any((e) => e.name == name)) {
+      notice(context, '名称无效或已存在', level: AppNoticeLevel.warning);
       return;
     }
     await store.createFolder(name);
@@ -1383,6 +1531,50 @@ class _NameDialogState extends State<_NameDialog> {
       FilledButton(
         onPressed: () => Navigator.pop(context, _controller.text),
         child: const Text('确定'),
+      ),
+    ],
+  );
+}
+
+/// "手机内部存储" tapped without access. Android 11+ ([supported]): the
+/// user must turn on "所有文件访问权限"; 去设置 opens this app's own switch
+/// page and the panel picks the grant up on resume. Android 10 and below:
+/// the setting does not exist, so the button opens the system directory
+/// picker for a folder to authorize instead.
+class _StorageAccessDialog extends StatelessWidget {
+  const _StorageAccessDialog({required this.supported});
+  final bool supported;
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    key: const ValueKey('local-storage-access-dialog'),
+    scrollable: true,
+    title: Text(
+      supported ? '需要"所有文件访问权限"' : '需要授权目录',
+      style: const TextStyle(fontSize: 17),
+    ),
+    content: Text(
+      supported
+          ? '浏览"手机内部存储"的根目录和 Download 等一级目录，需要在系统设置中为本应用开启"所有文件访问权限"。\n\n'
+                '点"去设置"打开本应用的开关页，打开后返回本应用即可浏览。未开启时也可以在"更多"里逐个授权目录。'
+          : '此 Android 版本不能一次授权整个手机存储，需要逐个授权要浏览的目录。\n\n'
+                '点"去授权"打开系统的目录选择器，选择一个文件夹（例如 Download）。授权长期有效，可随时在"更多"里取消。',
+      key: const ValueKey('local-storage-access-text'),
+      style: TextStyle(
+        fontSize: 13,
+        color: Theme.of(context).colorScheme.onSurfaceVariant,
+      ),
+    ),
+    actions: [
+      TextButton(
+        key: const ValueKey('local-storage-access-cancel'),
+        onPressed: () => Navigator.pop(context, false),
+        child: const Text('取消'),
+      ),
+      FilledButton(
+        key: const ValueKey('local-storage-access-go'),
+        onPressed: () => Navigator.pop(context, true),
+        child: Text(supported ? '去设置' : '去授权'),
       ),
     ],
   );

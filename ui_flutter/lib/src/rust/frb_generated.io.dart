@@ -31,7 +31,6 @@ import 'shortcut_settings.dart';
 import 'tmux.dart';
 import 'transfers.dart';
 import 'transfers/explorer.dart';
-import 'transfers/export_cleanup.dart';
 
 abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   RustLibApiImplPlatform({
@@ -194,19 +193,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   EditorSummary dco_decode_editor_summary(dynamic raw);
 
   @protected
-  ExportCleanupResult dco_decode_export_cleanup_result(dynamic raw);
-
-  @protected
-  ExportCleanupReview dco_decode_export_cleanup_review(dynamic raw);
-
-  @protected
   ExportDescriptor dco_decode_export_descriptor(dynamic raw);
-
-  @protected
-  ExportFile dco_decode_export_file(dynamic raw);
-
-  @protected
-  ExportTicket dco_decode_export_ticket(dynamic raw);
 
   @protected
   ExternalEditorFile dco_decode_external_editor_file(dynamic raw);
@@ -799,23 +786,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   EditorSummary sse_decode_editor_summary(SseDeserializer deserializer);
 
   @protected
-  ExportCleanupResult sse_decode_export_cleanup_result(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  ExportCleanupReview sse_decode_export_cleanup_review(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   ExportDescriptor sse_decode_export_descriptor(SseDeserializer deserializer);
-
-  @protected
-  ExportFile sse_decode_export_file(SseDeserializer deserializer);
-
-  @protected
-  ExportTicket sse_decode_export_ticket(SseDeserializer deserializer);
 
   @protected
   ExternalEditorFile sse_decode_external_editor_file(
@@ -1576,28 +1547,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_editor_summary(EditorSummary self, SseSerializer serializer);
 
   @protected
-  void sse_encode_export_cleanup_result(
-    ExportCleanupResult self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_export_cleanup_review(
-    ExportCleanupReview self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_export_descriptor(
     ExportDescriptor self,
     SseSerializer serializer,
   );
-
-  @protected
-  void sse_encode_export_file(ExportFile self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_export_ticket(ExportTicket self, SseSerializer serializer);
 
   @protected
   void sse_encode_external_editor_file(

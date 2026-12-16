@@ -2727,6 +2727,59 @@ pub async fn copy_terminal_command_at(
     .await;
     crate::public_errors::finish(outcome)
 }
+/// Copy text of a terminal selection on content rows (row 0 = oldest retained
+/// history line, columns inclusive), including rows scrolled out of the
+/// viewport; wide and combining characters are copied as characters, soft
+/// wraps add no newline. `frame_history_lines` / `frame_output_lines` are the
+/// scalars of the frame the coordinates came from, so lines the history limit
+/// dropped since then shift the rows. Ordinary disconnected history remains
+/// readable; a terminal that no longer exists refuses. Nothing is sent to the
+/// remote program.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "One FRB call carries the whole inclusive selection with its frame anchoring; splitting it would race the grid between the parts."
+)]
+pub async fn terminal_selection_text(
+    id: u32,
+    start_row: u32,
+    start_column: u16,
+    end_row: u32,
+    end_column: u16,
+    frame_history_lines: u32,
+    frame_output_lines: u64,
+) -> Result<String> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        let entry = entry(id)?;
+        if entry.closed.load(Ordering::Acquire) {
+            bail!("终端已关闭");
+        }
+        let gate = entry.search_gate.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            let text = entry.session.selection_text(
+                hspterm_term_core::TextPoint {
+                    row: start_row,
+                    column: start_column,
+                },
+                hspterm_term_core::TextPoint {
+                    row: end_row,
+                    column: end_column,
+                },
+                frame_history_lines as usize,
+                frame_output_lines,
+            )?;
+            ensure!(
+                text.len() <= hspterm_term_core::MAX_CLIPBOARD_BYTES,
+                "选区超过10MiB剪贴板上限，请使用文本导出"
+            );
+            Ok(text)
+        })
+        .await?
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
 pub async fn navigate_terminal_command(
     id: u32,
     generation: u64,
@@ -3913,51 +3966,18 @@ pub async fn shutdown_editors() -> Result<()> {
         crate::public_errors::guard(async move { crate::editors::shutdown().await }).await;
     crate::public_errors::finish(outcome)
 }
-pub use crate::transfers::explorer::{ExportDescriptor, ExportFile, ExportTicket};
+pub use crate::transfers::explorer::ExportDescriptor;
 pub use crate::transfers::{TransferFailure, TransferTaskView};
 
-pub use crate::transfers::export_cleanup::{ExportCleanupResult, ExportCleanupReview};
-
-pub async fn prepare_explorer_cache_cleanup(
-    cache_directory: String,
-) -> Result<ExportCleanupReview> {
-    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
-    let outcome: Result<_> = crate::public_errors::guard(async move {
-        let scope = with_vault(|v| Ok(v.instance_id().to_owned()))?;
-        tokio::task::spawn_blocking(move || {
-            crate::transfers::export_cleanup::prepare(cache_directory, scope)
-        })
-        .await?
-    })
-    .await;
-    crate::public_errors::finish(outcome)
-}
-pub async fn apply_explorer_cache_cleanup(ticket: String) -> Result<ExportCleanupResult> {
-    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
-    let outcome: Result<_> = crate::public_errors::guard(async move {
-        tokio::task::spawn_blocking(move || crate::transfers::export_cleanup::apply(ticket)).await?
-    })
-    .await;
-    crate::public_errors::finish(outcome)
-}
-pub async fn release_explorer_cache_cleanup(ticket: String) -> Result<()> {
-    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
-    let outcome: Result<_> = crate::public_errors::guard(async move {
-        tokio::task::spawn_blocking(move || crate::transfers::export_cleanup::release(ticket))
-            .await?;
-        Ok(())
-    })
-    .await;
-    crate::public_errors::finish(outcome)
-}
-
+/// Starts one drag task per selected root: a metadata-only enumeration of the
+/// remote tree. Nothing is downloaded until the shell asks for a file.
 pub async fn begin_explorer_export(
     id: u32,
     generation: u64,
-    cache_directory: String,
     path: String,
     name: String,
-) -> Result<ExportTicket> {
+    folder: bool,
+) -> Result<String> {
     /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
     let outcome: Result<_> = crate::public_errors::guard(async move {
         let connection = transfer_connection(id)?;
@@ -3965,76 +3985,82 @@ pub async fn begin_explorer_export(
             bail!("导出所属SSH代次已过期");
         }
         validate_remote_path(&path)?;
-        let scope = with_vault(|v| Ok(v.instance_id().to_owned()))?;
         tokio::task::spawn_blocking(move || {
-            crate::transfers::explorer::enqueue(connection, cache_directory, path, name, scope)
+            crate::transfers::explorer::enqueue(connection, path, name, folder)
         })
         .await?
     })
     .await;
     crate::public_errors::finish(outcome)
 }
-pub async fn attach_explorer_export(task: String) -> Result<ExportTicket> {
+/// Waits for the enumeration and returns the FILEDESCRIPTORW inventory. The
+/// caller must hold the pointer until this resolves; large trees take time.
+pub async fn explorer_export_inventory(task: String) -> Result<Vec<ExportDescriptor>> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> =
+        crate::public_errors::guard(
+            async move { crate::transfers::explorer::inventory(task).await },
+        )
+        .await;
+    crate::public_errors::finish(outcome)
+}
+/// The native drag starts now. Explorer controls the pace from here on.
+#[flutter_rust_bridge::frb(sync)]
+pub fn begin_explorer_delivery(task: String) -> Result<()> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> =
+        crate::public_errors::guard_sync(move || crate::transfers::explorer::begin_delivery(task));
+    crate::public_errors::finish(outcome)
+}
+/// The shell requested one file's contents. Returns a stream identifier valid
+/// until `close_explorer_stream`; the remote handle is opened read-only.
+pub async fn open_explorer_stream(task: String, node: u32) -> Result<String> {
     /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
     let outcome: Result<_> = crate::public_errors::guard(async move {
-        let scope = with_vault(|v| Ok(v.instance_id().to_owned()))?;
-        tokio::task::spawn_blocking(move || crate::transfers::explorer::attach_ready(task, scope))
-            .await?
+        crate::transfers::explorer::open_stream(task, node).await
     })
     .await;
     crate::public_errors::finish(outcome)
 }
-pub async fn explorer_export_inventory(
+/// Positional chunk read (at most 64 KiB) through the shared download limiter.
+/// An empty result is EOF; any failure ends the native stream with an error.
+pub async fn read_explorer_stream(stream: String, offset: u64, length: u32) -> Result<Vec<u8>> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        crate::transfers::explorer::read_stream(stream, offset, length).await
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
+pub async fn close_explorer_stream(stream: String) -> Result<()> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        crate::transfers::explorer::close_stream(stream).await
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
+/// Explorer released the data object (or never took it). `outcome` is one of
+/// complete/cancelled/failed; the engine derives the record from its own byte
+/// accounting rather than trusting the drop effect alone.
+pub async fn finish_explorer_export(
     task: String,
-    lease: String,
-) -> Result<Vec<ExportDescriptor>> {
+    outcome: String,
+    error: Option<String>,
+) -> Result<()> {
     /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
     let outcome: Result<_> = crate::public_errors::guard(async move {
-        crate::transfers::explorer::inventory(task, lease).await
+        crate::transfers::explorer::finish(task, outcome, error).await
     })
     .await;
     crate::public_errors::finish(outcome)
 }
-pub async fn prepare_explorer_export_file(
-    task: String,
-    lease: String,
-    node: u32,
-) -> Result<ExportFile> {
+/// Explicit end from the queue or exit. In-flight reads fail afterwards.
+pub async fn cancel_explorer_export(task: String) -> Result<()> {
     /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
-    let outcome: Result<_> = crate::public_errors::guard(async move {
-        crate::transfers::explorer::prepare(task, lease, node).await
-    })
-    .await;
-    crate::public_errors::finish(outcome)
-}
-pub async fn release_explorer_export_file(task: String, lease: String, read: String) -> Result<()> {
-    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
-    let outcome: Result<_> = crate::public_errors::guard(async move {
-        tokio::task::spawn_blocking(move || {
-            crate::transfers::explorer::release_file(task, lease, read)
-        })
-        .await?
-    })
-    .await;
-    crate::public_errors::finish(outcome)
-}
-pub async fn cancel_explorer_export(task: String, lease: String) -> Result<()> {
-    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
-    let outcome: Result<_> = crate::public_errors::guard(async move {
-        crate::transfers::explorer::cancel(task, lease).await
-    })
-    .await;
-    crate::public_errors::finish(outcome)
-}
-pub async fn release_explorer_export(task: String, lease: String, delivered: bool) -> Result<()> {
-    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
-    let outcome: Result<_> = crate::public_errors::guard(async move {
-        tokio::task::spawn_blocking(move || {
-            crate::transfers::explorer::release(task, lease, delivered)
-        })
-        .await?
-    })
-    .await;
+    let outcome: Result<_> =
+        crate::public_errors::guard(async move { crate::transfers::explorer::cancel(task).await })
+            .await;
     crate::public_errors::finish(outcome)
 }
 
@@ -4551,12 +4577,27 @@ pub async fn clear_ended_remote_copies() -> Result<()> {
     .await;
     crate::public_errors::finish(outcome)
 }
+/// Removes one ended remote copy/move record from the queue. A running task,
+/// an unconfirmed move result (its record is the only audit) or a task whose
+/// cleanup still needs an owner keeps its record; nothing on either server is
+/// touched.
+pub fn remove_remote_copy(task_id: String) -> Result<()> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> =
+        crate::public_errors::guard_sync(move || crate::remote_transfers::remove_task(&task_id));
+    crate::public_errors::finish(outcome)
+}
+/// `origin` records where the task came from: `None` for the explicit file
+/// panels, `"terminal_paste"` for clipboard files a terminal paste uploads
+/// into the session's SFTP directory. Any other marker is refused here, so
+/// it never reaches a checkpoint.
 pub async fn enqueue_transfer(
     id: u32,
     local: String,
     remote: String,
     upload: bool,
     expected_generation: Option<u64>,
+    origin: Option<String>,
 ) -> Result<String> {
     /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
     let outcome: Result<_> = crate::public_errors::guard(async move {
@@ -4566,8 +4607,13 @@ pub async fn enqueue_transfer(
                 expected_generation.is_none_or(|expected| expected == connection.generation),
                 "原传输SSH会话代次已变化，请重新选择文件"
             );
+            let origin = match origin.as_deref() {
+                None => None,
+                Some(crate::transfers::TERMINAL_PASTE) => Some(crate::transfers::TERMINAL_PASTE),
+                Some(_) => bail!("任务来源无效"),
+            };
             tokio::task::spawn_blocking(move || {
-                crate::transfers::enqueue(connection, local, remote, upload)
+                crate::transfers::enqueue(connection, local, remote, upload, origin)
             })
             .await?
         }
@@ -4638,6 +4684,38 @@ pub async fn clear_ended_transfers() -> Result<()> {
         Ok(())
     })
     .await;
+    crate::public_errors::finish(outcome)
+}
+/// Cancel a transfer task through its own session: ends it for good and
+/// deletes the destinations the task created (partially downloaded local
+/// files, uploaded remote files and the directories made for them; never a
+/// file that existed before the task). A running task removes them as it
+/// stops; a paused, failed or restored task needs this connection to reach
+/// an upload's remote files. A pause keeps everything for the resume.
+pub async fn cancel_transfer(
+    id: u32,
+    task_id: String,
+    expected_generation: Option<u64>,
+) -> Result<()> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        let connection = transfer_connection(id)?;
+        ensure!(
+            expected_generation.is_none_or(|expected| expected == connection.generation),
+            "原传输SSH会话代次已变化，请重新选择文件"
+        );
+        crate::transfers::cancel_with_connection(task_id, connection).await
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
+/// Removes one ended transfer record from the queue. A running task, one with
+/// IO still retiring, or an unfinished one keeps its record; nothing on disk
+/// or on the server is touched.
+pub fn remove_transfer_task(task_id: String) -> Result<()> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> =
+        crate::public_errors::guard_sync(move || crate::transfers::remove_task(&task_id));
     crate::public_errors::finish(outcome)
 }
 #[derive(Clone)]

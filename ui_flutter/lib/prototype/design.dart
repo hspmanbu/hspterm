@@ -237,6 +237,54 @@ abstract final class Desk {
   }
 }
 
+/// A touch toolbar row whose tools always fit: with the count label and
+/// [slots] tools on a 360dp phone the Material 40dp buttons overflow, so
+/// every tool's target shrinks to what the width allows (never under 32dp,
+/// never over 40dp). Both states use the same height, so switching from
+/// the quick bar to the selection's actions never moves the list.
+class TouchToolbarRow extends StatelessWidget {
+  const TouchToolbarRow({
+    super.key,
+    required this.slots,
+    required this.children,
+  });
+
+  /// How many tools the row shows at most (the 取消 button after the
+  /// Spacer included, the count label not).
+  final int slots;
+  final List<Widget> children;
+
+  static const height = 36.0;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) {
+      final label = 44.0;
+      final width = ((box.maxWidth - 10 - label) / slots).clamp(32.0, 40.0);
+      final scheme = Theme.of(context).colorScheme;
+      return Theme(
+        data: Theme.of(context).copyWith(
+          visualDensity: VisualDensity.compact,
+          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          iconButtonTheme: IconButtonThemeData(
+            style: IconButton.styleFrom(
+              foregroundColor: scheme.onSurfaceVariant,
+              minimumSize: Size(width, height + 8),
+              maximumSize: Size(width, height + 8),
+              padding: EdgeInsets.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+          ),
+        ),
+        child: SizedBox(
+          height: height,
+          child: Row(children: children),
+        ),
+      );
+    },
+  );
+}
+
 class Tool extends StatelessWidget {
   const Tool(
     this.icon,

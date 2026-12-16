@@ -842,6 +842,108 @@ impl Terminal {
             self.history.fault_checker(),
         ))
     }
+    /// Plain text of an inclusive cell range on content rows for copy. Row 0 is
+    /// the oldest retained history line, so a selection reaching rows that
+    /// scrolled out of the viewport copies those rows too. Wide-glyph spacers
+    /// are skipped and combining marks stay with their base cell; a soft wrap
+    /// adds no newline, a hard-wrapped intermediate row is trimmed and joined
+    /// with `\n`, and the final row keeps its padding only when the selection
+    /// stops before the last column — the same text the on-screen copy produced.
+    /// `frame_history_lines` / `frame_output_lines` describe the frame the
+    /// caller's row coordinates came from: lines the history limit dropped
+    /// since then shift the content rows down by that count. Rows outside the
+    /// retained content are skipped, never invented.
+    pub fn selection_text(
+        &self,
+        start: TextPoint,
+        end: TextPoint,
+        frame_history_lines: usize,
+        frame_output_lines: u64,
+    ) -> Result<String, TerminalError> {
+        self.history.check()?;
+        let invalid = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "选区范围无效或位于宽字符内部",
+            )
+            .into()
+        };
+        if start.column >= self.size.columns
+            || end.column >= self.size.columns
+            || (start.row, start.column) > (end.row, end.column)
+        {
+            return Err(invalid());
+        }
+        let grid = self.term.grid();
+        let history = grid.history_size();
+        let total = grid.total_lines() as i64;
+        let grew = history as i64 - frame_history_lines as i64;
+        let scrolled =
+            i64::try_from(self.output_lines.saturating_sub(frame_output_lines)).unwrap_or(i64::MAX);
+        let dropped = if grew < 0 {
+            -grew
+        } else {
+            (scrolled - grew).max(0)
+        };
+        let columns = usize::from(self.size.columns);
+        let mut utf8 = [0u8; 4];
+        let mut out = String::new();
+        let first = i64::from(start.row) - dropped;
+        let last = i64::from(end.row) - dropped;
+        for row in first..=last {
+            if row < 0 || row >= total {
+                continue;
+            }
+            let cells = &grid[Line(row as i32 - history as i32)];
+            if cells.len() != columns {
+                return Err(invalid());
+            }
+            let begin = if row == first {
+                usize::from(start.column)
+            } else {
+                0
+            };
+            let limit = if row == last {
+                (usize::from(end.column) + 1).min(columns)
+            } else {
+                columns
+            };
+            // The Dart selection snaps its start off a wide glyph's trailing
+            // half; landing on one means the grid changed under the frame.
+            if cells[Column(begin)]
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                return Err(invalid());
+            }
+            let wrap = cells
+                .last()
+                .is_some_and(|c| c.flags.contains(Flags::WRAPLINE));
+            let mut text = String::new();
+            for cell in &cells[Column(begin)..Column(limit)] {
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                text.push_str(cell.c.encode_utf8(&mut utf8));
+                if let Some(chars) = cell.zerowidth() {
+                    for character in chars {
+                        text.push_str(character.encode_utf8(&mut utf8));
+                    }
+                }
+            }
+            if !wrap && limit == columns {
+                text.truncate(text.trim_end_matches(' ').len());
+            }
+            out.push_str(&text);
+            if row < last && !wrap && row + 1 < total {
+                out.push('\n');
+            }
+        }
+        Ok(out)
+    }
     pub fn seek(&mut self, top_row: usize) -> Result<(), TerminalError> {
         let history = self.term.grid().history_size();
         let target = history.saturating_sub(top_row.min(history));
@@ -1183,6 +1285,87 @@ mod tests {
         assert!(!t.snapshot().alternate_screen);
         assert!(!t.application_cursor());
         assert!(!t.bracketed_paste());
+    }
+
+    #[test]
+    fn selection_text_copies_history_rows_with_wide_and_combining_cells() {
+        let mut t = Terminal::new(Size::new(20, 4).unwrap(), 100).unwrap();
+        t.feed("h0\r\nh1 中文e\u{301}\r\nh2   \r\nh3 wrap\r\nh4".as_bytes())
+            .unwrap();
+        // Content rows: 0 "h0", 1 "h1 中文e\u{301}", 2 "h2", 3 "h3 wrap",
+        // 4 "h4"; the screen (4 rows) shows rows 1..4, row 0 is history.
+        let frame = t.snapshot();
+        assert_eq!((frame.history_lines, frame.display_offset), (1, 0));
+        let text = |start: (u32, u16), end: (u32, u16)| {
+            t.selection_text(
+                TextPoint {
+                    row: start.0,
+                    column: start.1,
+                },
+                TextPoint {
+                    row: end.0,
+                    column: end.1,
+                },
+                frame.history_lines,
+                frame.output_lines,
+            )
+        };
+        // Rows scrolled out of the viewport are part of the copy.
+        assert_eq!(
+            text((0, 0), (4, 1)).unwrap(),
+            "h0\nh1 中文e\u{301}\nh2\nh3 wrap\nh4"
+        );
+        // A wide glyph is one character: its lead cell copies the glyph, the
+        // trailing spacer cell alone copies nothing, and starting inside the
+        // glyph (a grid that changed under the frame) is refused.
+        assert_eq!(text((1, 3), (1, 4)).unwrap(), "中");
+        assert!(text((1, 4), (1, 4)).is_err());
+        assert!(text((1, 4), (1, 6)).is_err());
+        // The combining mark stays with its base cell ("中" "文" are cols
+        // 3-4 and 5-6; "e" with its mark is col 7).
+        assert_eq!(text((1, 5), (1, 6)).unwrap(), "文");
+        assert_eq!(text((1, 7), (1, 7)).unwrap(), "e\u{301}");
+        // An intermediate row is trimmed; the final row keeps its padding
+        // unless the selection reaches the last column.
+        assert_eq!(text((2, 0), (2, 3)).unwrap(), "h2  ");
+        assert_eq!(text((1, 0), (2, 19)).unwrap(), "h1 中文e\u{301}\nh2");
+        // Coordinates outside the retained content are skipped, never invented.
+        assert_eq!(
+            text((0, 1), (9, 1)).unwrap(),
+            "0\nh1 中文e\u{301}\nh2\nh3 wrap\nh4"
+        );
+        assert!(text((3, 2), (1, 2)).is_err(), "reversed ranges are refused");
+    }
+
+    #[test]
+    fn selection_text_follows_history_the_limit_dropped_since_the_frame() {
+        let mut t = Terminal::new(Size::new(10, 2).unwrap(), 3).unwrap();
+        t.feed(b"a\r\nb\r\nc\r\nd\r\ne\r\nf").unwrap();
+        let frame = t.snapshot();
+        assert_eq!((frame.history_lines, frame.output_lines), (3, 4));
+        let text = |t: &Terminal, history: usize, output: u64| {
+            t.selection_text(
+                TextPoint { row: 0, column: 0 },
+                TextPoint { row: 4, column: 0 },
+                history,
+                output,
+            )
+            .unwrap()
+        };
+        // Content rows at the frame: 0 "b", 1 "c", 2 "d", 3 "e", 4 "f".
+        assert_eq!(
+            text(&t, frame.history_lines, frame.output_lines),
+            "b\nc\nd\ne\nf"
+        );
+        // Two more scrolls at the full limit drop the two oldest lines; the
+        // frame's content rows now point two rows down.
+        t.feed(b"\r\ng\r\nh").unwrap();
+        assert_eq!(text(&t, frame.history_lines, frame.output_lines), "d\ne\nf");
+        let now = t.snapshot();
+        assert_eq!(
+            text(&t, now.history_lines, now.output_lines),
+            "d\ne\nf\ng\nh"
+        );
     }
 
     #[test]

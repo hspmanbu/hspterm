@@ -68,7 +68,6 @@ Future<TransferConnections?> showTransferConnections(
                 'Complete',
                 'CompleteWithSkips',
                 'Cancelled',
-                'ExportReady',
               }.contains(currentTask.state) &&
               currentTask.remoteMovePhase != 'Intent' &&
               currentTask.remoteOperation == task.remoteOperation;

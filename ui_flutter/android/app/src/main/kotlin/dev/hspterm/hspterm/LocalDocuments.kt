@@ -56,7 +56,7 @@ object LocalDocuments {
             .filter { it.isReadPermission && it.uri.pathSegments?.firstOrNull() == "tree" }
             .map { TreeRoot(it.uri.toString(), treeName(it.uri), treePath(it.uri)) }
 
-    /** `内部存储/Download/HSPTerm` for `primary:Download/HSPTerm`. */
+    /** `手机内部存储/Download/HSPTerm` for `primary:Download/HSPTerm`. */
     fun treeName(tree: Uri): String {
         val id = try {
             DocumentsContract.getTreeDocumentId(tree)
@@ -65,7 +65,7 @@ object LocalDocuments {
         }
         val volume = id.substringBefore(':', "")
         val relative = id.substringAfter(':', "")
-        val volumeName = if (volume == "primary") "内部存储" else volume.ifEmpty { "存储" }
+        val volumeName = if (volume == "primary") "手机内部存储" else volume.ifEmpty { "存储" }
         return if (relative.isEmpty()) volumeName else "$volumeName/$relative"
     }
 

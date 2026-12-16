@@ -827,15 +827,17 @@ class TerminalViewState extends State<TerminalView>
   }
 
   Future<void> copy() async {
-    final text = c.selectedText();
+    final text = await c.selectionText();
     if (text.isNotEmpty) await Clipboard.setData(ClipboardData(text: text));
   }
 
   void _copySelectionIfWanted() {
     if (!c.copyOnSelection) return;
-    final text = c.selectedText();
-    if (text.isEmpty || text.trim().isEmpty) return;
-    _run(Clipboard.setData(ClipboardData(text: text)));
+    _run(() async {
+      final text = await c.selectionText();
+      if (text.isEmpty || text.trim().isEmpty) return;
+      await Clipboard.setData(ClipboardData(text: text));
+    }());
   }
 
   Future<void> paste() async {

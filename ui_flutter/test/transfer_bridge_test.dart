@@ -848,8 +848,119 @@ Future<void> exerciseTransfers() async {
     );
     await waitTask(cancelled, (t) => t.busy && t.acknowledged > 0);
     await rust.stopTransfer(taskId: cancelled, cancel: true);
-    expect((await waitTask(cancelled, (t) => !t.busy)).state, 'Cancelled');
-    expect(await cancelPath.length(), greaterThan(0));
+    // A running upload removes the remote file it created as it stops; the
+    // record says how many files went with it and nothing failed.
+    final cancelledView = await waitTask(cancelled, (t) => !t.busy);
+    expect(cancelledView.state, 'Cancelled');
+    expect(await cancelPath.exists(), false);
+    expect(cancelledView.discarded, 1);
+    expect(cancelledView.error, isNull);
+
+    // A paused upload keeps its file for the resume; cancelling through the
+    // connected original session (cancel_transfer) deletes that file.
+    final pausedPath = File('${server.directory.path}/paused-cancel.bin');
+    final pausedCancel = await rust.enqueueTransfer(
+      id: c.id!,
+      local: source.path,
+      remote: pausedPath.path,
+      upload: true,
+    );
+    await waitTask(pausedCancel, (t) => t.busy && t.acknowledged > 0);
+    await rust.stopTransfer(taskId: pausedCancel, cancel: false);
+    expect((await waitTask(pausedCancel, (t) => !t.busy)).state, 'Paused');
+    expect(await pausedPath.exists(), true);
+    await rust.cancelTransfer(
+      id: c.id!,
+      taskId: pausedCancel,
+      expectedGeneration: c.generation,
+    );
+    final pausedView = await waitTask(pausedCancel, (t) => !t.busy);
+    expect(pausedView.state, 'Cancelled');
+    expect(
+      await pausedPath.exists(),
+      false,
+      reason:
+          'discarded=${pausedView.discarded} created=${pausedView.createdFiles} error=${pausedView.error}',
+    );
+    expect(pausedView.discarded, 1);
+    expect(pausedView.error, isNull);
+
+    // A download's partial files and the directories made for them go the
+    // same way; a rate of one byte per second keeps the files in flight.
+    await rust.saveTransferPreferences(
+      value: const jobs.TransferPreferences(
+        concurrency: 2,
+        uploadBytesPerSecond: 1,
+        downloadBytesPerSecond: 1,
+      ),
+    );
+    final downloadCancel = Directory(
+      '${server.directory.path}/download-cancel',
+    );
+    expect(await downloadCancel.exists(), false);
+    final downloadCancelId = await rust.enqueueTransfer(
+      id: c.id!,
+      local: downloadCancel.path,
+      remote: target.path,
+      upload: false,
+    );
+    final downloading = await waitTask(
+      downloadCancelId,
+      (t) => t.busy && t.acknowledged > 0,
+    );
+    expect(downloading.createdFiles, greaterThan(0));
+    expect(await downloadCancel.exists(), true);
+    await rust.stopTransfer(taskId: downloadCancelId, cancel: true);
+    final downloadView = await waitTask(downloadCancelId, (t) => !t.busy);
+    expect(downloadView.state, 'Cancelled');
+    expect(
+      await downloadCancel.exists(),
+      false,
+      reason: 'the root and every directory the task made are removed',
+    );
+    expect(downloadView.discarded, greaterThan(0));
+    expect(downloadView.error, isNull);
+
+    // A file that existed before the task (an explicit overwrite) is never
+    // removed: the cancelled task only forgets its own record.
+    final overwriteRemote = File('${server.directory.path}/overwrite.bin');
+    await overwriteRemote.writeAsString('keep original');
+    final overwriteId = await rust.enqueueTransfer(
+      id: c.id!,
+      local: source.path,
+      remote: overwriteRemote.path,
+      upload: true,
+    );
+    expect((await waitTask(overwriteId, (t) => !t.busy)).conflicts, 1);
+    await rust.resumeTransfer(
+      id: c.id!,
+      taskId: overwriteId,
+      decision: 'overwrite',
+    );
+    final overwriting = await waitTask(
+      overwriteId,
+      (t) => t.busy && t.acknowledged > 0,
+    );
+    expect(overwriting.createdFiles, 0);
+    await rust.stopTransfer(taskId: overwriteId, cancel: false);
+    expect((await waitTask(overwriteId, (t) => !t.busy)).state, 'Paused');
+    await rust.cancelTransfer(
+      id: c.id!,
+      taskId: overwriteId,
+      expectedGeneration: c.generation,
+    );
+    final overwriteView = await waitTask(overwriteId, (t) => !t.busy);
+    expect(overwriteView.state, 'Cancelled');
+    expect(await overwriteRemote.exists(), true);
+    expect(overwriteView.discarded, 0);
+    expect(overwriteView.error, isNull);
+    await rust.saveTransferPreferences(
+      value: const jobs.TransferPreferences(
+        concurrency: 2,
+        uploadBytesPerSecond: 0,
+        downloadBytesPerSecond: 0,
+      ),
+    );
     // Active jobs must stop and checkpoint before explicit disconnect returns.
     final interruptedPath = '${server.directory.path}/disconnected.bin';
     final interrupted = await rust.enqueueTransfer(
@@ -869,7 +980,26 @@ Future<void> exerciseTransfers() async {
     expect(restored.id, interrupted);
     expect(restored.state, 'Paused');
     expect(restored.busy, false);
-    await rust.stopTransfer(taskId: interrupted, cancel: true);
+    // The paused upload still owns the remote file it wrote. Without a
+    // connected original session the cancel refuses and leaves the task as
+    // it was (no auto-connect); through the explicitly reconnected session
+    // the cancel deletes that file.
+    await expectLater(
+      rust.stopTransfer(taskId: interrupted, cancel: true),
+      throwsA(anything),
+    );
+    expect((await rust.listTransferTasks()).single.state, 'Paused');
+    expect(await File(interruptedPath).exists(), true);
+    await c.connect(profile.id);
+    await waitFor(() => c.connected, 'transfer SSH reconnected');
+    await rust.cancelTransfer(
+      id: c.id!,
+      taskId: interrupted,
+      expectedGeneration: c.generation,
+    );
+    final interruptedView = await waitTask(interrupted, (t) => !t.busy);
+    expect(interruptedView.state, 'Cancelled');
+    expect(await File(interruptedPath).exists(), false);
     await rust.clearEndedTransfers();
     await rust.unlockVault(path: vault, password: master);
     expect(await rust.listTransferTasks(), isEmpty);

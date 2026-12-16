@@ -320,6 +320,22 @@ impl ManagedSession {
     pub fn document(&self) -> Result<hspterm_term_core::SearchDocument, SshError> {
         Ok(self.terminal.lock().document()?)
     }
+    /// Copy text of a selection on content rows, including rows scrolled out
+    /// of the viewport; see [`hspterm_term_core::Terminal::selection_text`].
+    pub fn selection_text(
+        &self,
+        start: hspterm_term_core::TextPoint,
+        end: hspterm_term_core::TextPoint,
+        frame_history_lines: usize,
+        frame_output_lines: u64,
+    ) -> Result<String, SshError> {
+        Ok(self.terminal.lock().selection_text(
+            start,
+            end,
+            frame_history_lines,
+            frame_output_lines,
+        )?)
+    }
     pub fn content_revision(&self) -> u64 {
         self.terminal.lock().content_revision()
     }

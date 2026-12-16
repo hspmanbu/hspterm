@@ -5,6 +5,7 @@ use super::{NodeKind, NodeState, TransferNode, TreeStats};
 pub(crate) struct Contribution {
     kind: NodeKind,
     state: NodeState,
+    created: bool,
     size: u64,
     acknowledged: u64,
 }
@@ -13,6 +14,7 @@ impl From<&TransferNode> for Contribution {
         Self {
             kind: node.kind,
             state: node.state,
+            created: node.created,
             size: node.size,
             acknowledged: node.acknowledged,
         }
@@ -63,6 +65,9 @@ impl Accumulator {
         if node.kind != NodeKind::File && node.state == NodeState::Failed {
             adjust(&mut self.unknown);
         }
+        if node.created && node.kind == NodeKind::File {
+            adjust(&mut self.counts.created);
+        }
         if add {
             self.total += u128::from(node.size);
             self.acknowledged += u128::from(node.acknowledged);
@@ -108,6 +113,7 @@ mod tests {
                     destination_name: None,
                     error: None,
                     default_policy_pending: true,
+                    created: false,
                 })
                 .collect(),
         }
@@ -139,6 +145,9 @@ mod tests {
                 3 => NodeState::Skipped,
                 _ => NodeState::Conflict,
             };
+            // A created destination outlives its state (complete, failed or
+            // pending); only the file kind counts, a directory never does.
+            node.created = round % 7 == 0;
             node.size = round;
             node.acknowledged = round / 2;
             stats.replace(before, Contribution::from(&*node));

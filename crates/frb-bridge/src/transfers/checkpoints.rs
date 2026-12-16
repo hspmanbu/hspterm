@@ -142,36 +142,6 @@ pub(super) fn decode(value: TaskCheckpoint) -> Result<(Header, Option<TreeTransf
     Ok((metadata.header, plan))
 }
 
-/// Cache-protection only. A root header remains protected even if a body chunk
-/// is missing. Never feed this into task execution without full load/validate.
-pub(super) fn protected_local_reference(
-    vault: &mut hspterm_storage_sync::Vault,
-    id: &str,
-) -> Result<PathBuf> {
-    use hspterm_storage_sync::local_tasks::CheckpointMetadata;
-    let metadata = LocalTaskJournal::new(vault)
-        .load_metadata(id)?
-        .context("任务检查点已不存在")?;
-    let header = match metadata {
-        CheckpointMetadata::Legacy(raw) => {
-            let (header, _): (Header, serde::de::IgnoredAny) =
-                serde_json::from_slice(&raw).context("旧任务检查点格式无效")?;
-            header
-        }
-        CheckpointMetadata::Partitioned(raw) => {
-            let metadata: Metadata = serde_json::from_slice(&raw).context("任务元数据格式无效")?;
-            if metadata.version != 1 {
-                bail!("不支持的任务检查点版本");
-            }
-            metadata.header
-        }
-    };
-    if header.version != 1 || header.id != id || !header.local.is_absolute() {
-        bail!("任务检查点格式或版本无效");
-    }
-    Ok(header.local)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,38 +182,13 @@ mod tests {
         super::super::update(&job, &restored, None);
         assert_eq!(super::super::view(&job).conflicts, 0);
     }
-    #[test]
-    fn cache_reference_reads_header_without_authorizing_missing_body_resume() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut vault = Vault::create(
-            &temp.path().join("cache-reference.vault"),
-            b"synthetic-cache-reference",
-        )
-        .unwrap();
-        let (header, plan) = fixture(2);
-        Encoded::encode(&header, Some(&plan), None)
-            .unwrap()
-            .replace(&mut vault, &header.id)
-            .unwrap();
-        vault
-            .delete(&format!("local-transfer-{}-part-0", header.id))
-            .unwrap();
-        assert_eq!(
-            protected_local_reference(&mut vault, &header.id).unwrap(),
-            header.local
-        );
-        assert!(
-            LocalTaskJournal::new(&mut vault)
-                .load_parts(&header.id)
-                .is_err()
-        );
-    }
 
     fn fixture(count: usize) -> (Header, TreeTransfer) {
         let local = std::env::temp_dir().join("hspterm-checkpoint-fixture");
         let remote = "/checkpoint-fixture".to_owned();
         let header = Header {
             export_name: None,
+            origin: None,
             version: 1,
             id: "task-00000000000000000000000000000009".into(),
             target: Target {
@@ -287,6 +232,7 @@ mod tests {
                     destination_name: None,
                     error: None,
                     default_policy_pending: true,
+                    created: false,
                 })
                 .collect(),
         };

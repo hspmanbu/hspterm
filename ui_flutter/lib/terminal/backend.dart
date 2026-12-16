@@ -140,6 +140,24 @@ abstract interface class TerminalReconnectNoticeBackend {
   Future<String?> reconnectNotice(int id);
 }
 
+/// Copy text of a whole selection, including the rows that scrolled out of
+/// the viewport: the core reads the retained history by content row. The
+/// row/column pairs are inclusive cells on content rows (row 0 = oldest
+/// retained line) of the frame whose `historyLines` / `outputLines` are
+/// passed along, so lines the history limit dropped since shift correctly.
+/// Backends without a real terminal grid do not implement it.
+abstract interface class TerminalSelectionBackend {
+  Future<String> selectionText(
+    int id, {
+    required int startRow,
+    required int startColumn,
+    required int endRow,
+    required int endColumn,
+    required int frameHistoryLines,
+    required int frameOutputLines,
+  });
+}
+
 abstract interface class TerminalSshPreferencesBackend {
   Future<SshNetworkDefaults> sshPreferences();
 }
@@ -159,11 +177,30 @@ class NativeTerminalBackend
         TerminalBackend,
         TerminalSshPreferencesBackend,
         TerminalCommandsBackend,
+        TerminalSelectionBackend,
         TerminalTmuxHistoryBackend,
         TerminalTmuxPointerBackend,
         TerminalReconnectNoticeBackend,
         TerminalSuggestionsBackend,
         TerminalExportDirectoryBackend {
+  @override
+  Future<String> selectionText(
+    int id, {
+    required int startRow,
+    required int startColumn,
+    required int endRow,
+    required int endColumn,
+    required int frameHistoryLines,
+    required int frameOutputLines,
+  }) => rust.terminalSelectionText(
+    id: id,
+    startRow: startRow,
+    startColumn: startColumn,
+    endRow: endRow,
+    endColumn: endColumn,
+    frameHistoryLines: frameHistoryLines,
+    frameOutputLines: frameOutputLines,
+  );
   @override
   Future<String?> exportDirectory() => rust.loadExportLastDirectory();
   @override

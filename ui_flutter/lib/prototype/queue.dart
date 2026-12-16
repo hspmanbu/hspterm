@@ -1,8 +1,19 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../platform/touch_shell.dart';
+import '../workbench/queue_groups.dart';
 import 'design.dart';
 import 'model.dart';
+
+/// The queue category of a mock transfer (the mock keeps its finer states).
+QueueGroup demoTransferGroup(TransferState state) => switch (state) {
+  TransferState.active || TransferState.waiting => QueueGroup.active,
+  TransferState.paused => QueueGroup.paused,
+  TransferState.failed || TransferState.partial => QueueGroup.failed,
+  TransferState.cancelled => QueueGroup.cancelled,
+  TransferState.complete => QueueGroup.completed,
+};
 
 class TransferQueue extends StatefulWidget {
   const TransferQueue({super.key, required this.model});
@@ -14,21 +25,33 @@ class TransferQueue extends StatefulWidget {
 class _TransferQueueState extends State<TransferQueue> {
   final selected = <String>{};
   String? expanded, hovered, anchor;
-  bool completedOpen = false;
   WorkbenchModel get m => widget.model;
   Color color(DemoTransfer t) => switch (t.state) {
     TransferState.failed || TransferState.partial => Desk.danger,
     TransferState.paused => Desk.warning,
     TransferState.complete => Desk.accent,
+    TransferState.cancelled => Theme.of(context).colorScheme.outline,
     _ => Theme.of(context).colorScheme.primary,
   };
+
+  /// Same rule as the live queue: "已完成" starts open, the rest closed, a
+  /// hand toggle is remembered per category for the session, and "进行中"
+  /// is open while it has tasks.
+  bool groupOpen(QueueGroup group, int count) =>
+      m.queueSectionsOpen[group.name] ??
+      (group == QueueGroup.completed ||
+          (group == QueueGroup.active && count > 0));
+  void toggleGroup(QueueGroup group, int count) => setState(() {
+    m.queueSectionsOpen[group.name] = !groupOpen(group, count);
+  });
   Future<void> cancel(Iterable<String> ids) async {
     final values = ids.toList();
     if (await confirm(
           context,
           '取消 ${values.length} 个模拟任务？',
-          '只停止剩余工作；正式操作也保留已成功传输和已写入的数据。\n本次不会操作真实文件。',
-          accept: '取消任务',
+          '正式操作会停止剩余工作并删除本任务已产生的文件（本地已下载的部分文件、远端已上传的文件或临时文件），只删本任务创建的文件。\n本次不会操作真实文件。',
+          accept: '取消并删除',
+          danger: true,
         ) &&
         mounted) {
       m.setTransfer(values, TransferState.cancelled);
@@ -55,8 +78,13 @@ class _TransferQueueState extends State<TransferQueue> {
     setState(() {});
   }
 
+  /// The mock task menu mirrors the live queue's: the items follow the
+  /// task's category (进行中 → 暂停/取消, 等待中 → 取消, 已暂停 → 继续/取消,
+  /// 失败 → 重试/取消并清理, 已完成 → 移除记录, 已取消 → 移除记录/重新开始)
+  /// plus the demo state switches; a long-press on the touch shell opens it.
   Future<void> menu(Offset position, DemoTransfer t) async {
     if (!selected.contains(t.id)) select(t);
+    final group = demoTransferGroup(t.state);
     final value = await showMenu<String>(
       context: context,
       position: RelativeRect.fromLTRB(
@@ -65,14 +93,26 @@ class _TransferQueueState extends State<TransferQueue> {
         position.dx,
         position.dy,
       ),
-      items: const [
-        DeskMenuItem(value: 'pause', child: Text('暂停选中任务')),
-        DeskMenuItem(value: 'resume', child: Text('继续 / 重试选中任务')),
-        DeskMenuItem(value: 'cancel', child: Text('取消选中任务')),
-        DeskMenuDivider(),
-        DeskMenuItem(value: 'complete', child: Text('演示：切换为已完成')),
-        DeskMenuItem(value: 'failed', child: Text('演示：切换为失败')),
-        DeskMenuItem(value: 'partial', child: Text('演示：切换为部分完成')),
+      items: [
+        if (group == QueueGroup.active && t.state != TransferState.waiting)
+          const DeskMenuItem(value: 'pause', child: Text('暂停任务')),
+        if (group == QueueGroup.paused)
+          const DeskMenuItem(value: 'resume', child: Text('继续任务')),
+        if (group == QueueGroup.failed)
+          const DeskMenuItem(value: 'resume', child: Text('重试')),
+        if (!groupEnded(group))
+          DeskMenuItem(
+            value: 'cancel',
+            child: Text(group == QueueGroup.failed ? '取消并清理' : '取消任务'),
+          ),
+        if (group == QueueGroup.completed || group == QueueGroup.cancelled)
+          const DeskMenuItem(value: 'remove', child: Text('移除记录')),
+        if (group == QueueGroup.cancelled)
+          const DeskMenuItem(value: 'restart', child: Text('重新开始')),
+        const DeskMenuDivider(),
+        const DeskMenuItem(value: 'complete', child: Text('演示：切换为已完成')),
+        const DeskMenuItem(value: 'failed', child: Text('演示：切换为失败')),
+        const DeskMenuItem(value: 'partial', child: Text('演示：切换为部分完成')),
       ],
     );
     if (!mounted || value == null) return;
@@ -83,6 +123,11 @@ class _TransferQueueState extends State<TransferQueue> {
         m.setTransfer(selected, TransferState.active);
       case 'cancel':
         await cancel(selected);
+      case 'remove':
+        m.transfers.removeWhere((x) => selected.contains(x.id));
+        m.changed();
+      case 'restart':
+        m.setTransfer([t.id], TransferState.waiting);
       case 'complete':
         m.setTransfer(selected, TransferState.complete);
       case 'failed':
@@ -92,9 +137,22 @@ class _TransferQueueState extends State<TransferQueue> {
     }
   }
 
+  /// The status glyph before the name: a waiting task reads as waiting, a
+  /// completed one carries a check; the tooltip spells it out.
+  (IconData, String) statusIcon(DemoTransfer t) => switch (t.state) {
+    TransferState.waiting => (Icons.hourglass_empty, '等待中'),
+    TransferState.active => (Icons.sync, '传输中'),
+    TransferState.paused => (Icons.pause_circle_outline, '已暂停'),
+    TransferState.failed ||
+    TransferState.partial => (Icons.error_outline, '失败'),
+    TransferState.complete => (Icons.check_circle_outline, '已完成'),
+    TransferState.cancelled => (Icons.cancel_outlined, '已取消'),
+  };
+
   Widget item(DemoTransfer t) {
     final active = selected.contains(t.id),
         showActions = active || hovered == t.id;
+    final (status, tip) = statusIcon(t);
     return Column(
       children: [
         MouseRegion(
@@ -104,10 +162,17 @@ class _TransferQueueState extends State<TransferQueue> {
             behavior: HitTestBehavior.opaque,
             onTap: () => select(t),
             onSecondaryTapDown: (d) => menu(d.globalPosition, t),
+            onLongPressStart: touchShell
+                ? (d) => menu(d.globalPosition, t)
+                : null,
             child: Container(
               key: ValueKey('transfer-${t.name}'),
-              height: 50,
-              padding: const EdgeInsets.fromLTRB(7, 2, 6, 3),
+              // The row grows with its content like the live queue's tile:
+              // a fixed height made the icon row plus the progress lines
+              // overflow the 50px box by a few pixels. Horizontal padding
+              // only; the icon buttons carry the vertical spacing.
+              constraints: const BoxConstraints(minHeight: 50),
+              padding: const EdgeInsets.only(left: 7, right: 6),
               color: active
                   ? Theme.of(context).colorScheme.primary.withValues(alpha: .09)
                   : null,
@@ -132,9 +197,19 @@ class _TransferQueueState extends State<TransferQueue> {
                         color: color(t),
                       ),
                       const SizedBox(width: 5),
+                      SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: Tooltip(
+                          message: tip,
+                          child: Icon(status, size: 13, color: color(t)),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
                       Expanded(
                         child: Text(
                           t.name,
+                          maxLines: 1,
                           style: const TextStyle(fontSize: 11),
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -281,29 +356,27 @@ class _TransferQueueState extends State<TransferQueue> {
     // queue renders the reversed list; a transfer added later shows on top.
     final tasks = m.visibleTransfers.reversed.toList();
     selected.removeWhere((id) => !tasks.any((t) => t.id == id));
-    final activity = tasks
-        .where(
-          (t) => [
-            TransferState.active,
-            TransferState.waiting,
-            TransferState.paused,
-          ].contains(t.state),
-        )
-        .toList();
-    final errors = tasks
-        .where(
-          (t) =>
-              [TransferState.failed, TransferState.partial].contains(t.state),
-        )
-        .toList();
-    final done = tasks
-        .where(
-          (t) => [
-            TransferState.complete,
-            TransferState.cancelled,
-          ].contains(t.state),
-        )
-        .toList();
+    // The five categories of the live queue; 进行中 always shows (folded
+    // when empty), the others only while they hold tasks.
+    final byGroup = <QueueGroup, List<DemoTransfer>>{
+      for (final group in QueueGroup.values)
+        group: tasks.where((t) => demoTransferGroup(t.state) == group).toList(),
+    };
+    final activity = byGroup[QueueGroup.active]!;
+    final errors = byGroup[QueueGroup.failed]!;
+    Widget heading(QueueGroup group, List<DemoTransfer> list) => InkWell(
+      key: ValueKey('queue-group-${group.name}'),
+      onTap: () => toggleGroup(group, list.length),
+      child: SectionHeading(
+        groupTitle(group, list.length, open: groupOpen(group, list.length)),
+        trailing: groupEnded(group) && list.isNotEmpty
+            ? Tool(Icons.playlist_remove, '清理${groupLabel(group)}记录', () {
+                m.transfers.removeWhere((t) => list.contains(t));
+                m.changed();
+              }, size: 14)
+            : null,
+      ),
+    );
     return Column(
       children: [
         SizedBox(
@@ -395,29 +468,17 @@ class _TransferQueueState extends State<TransferQueue> {
                 )
               : ListView(
                   children: [
-                    if (activity.isNotEmpty) ...[
-                      SectionHeading('活动与等待 · ${activity.length}'),
+                    heading(QueueGroup.active, activity),
+                    if (groupOpen(QueueGroup.active, activity.length))
                       ...activity.map(item),
-                    ],
-                    if (errors.isNotEmpty) ...[
-                      SectionHeading('需要处理 · ${errors.length}'),
-                      ...errors.map(item),
-                    ],
-                    if (done.isNotEmpty) ...[
-                      InkWell(
-                        key: const ValueKey('completed-group'),
-                        onTap: () =>
-                            setState(() => completedOpen = !completedOpen),
-                        child: SectionHeading(
-                          '${completedOpen ? '▾' : '▸'} 已结束 · ${done.length}',
-                          trailing: Tool(Icons.playlist_remove, '清理已结束任务', () {
-                            m.transfers.removeWhere((t) => done.contains(t));
-                            m.changed();
-                          }, size: 14),
-                        ),
-                      ),
-                      if (completedOpen) ...done.map(item),
-                    ],
+                    for (final group in QueueGroup.values.where(
+                      (g) => g != QueueGroup.active,
+                    ))
+                      if (byGroup[group]!.isNotEmpty) ...[
+                        heading(group, byGroup[group]!),
+                        if (groupOpen(group, byGroup[group]!.length))
+                          ...byGroup[group]!.map(item),
+                      ],
                   ],
                 ),
         ),

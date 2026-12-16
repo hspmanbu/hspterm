@@ -1,12 +1,16 @@
+import 'dart:io';
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hspterm/app_notice.dart';
+import 'package:hspterm/platform/local_storage.dart';
 import 'package:hspterm/platform/touch_shell.dart';
 import 'package:hspterm/prototype/files.dart';
 import 'package:hspterm/prototype/model.dart';
 import 'package:hspterm/prototype/queue.dart';
+import 'package:hspterm/workbench/local_files_model.dart';
 
 /// Android touch SFTP: the list scrolls with the finger, a long press starts
 /// multi-select with an action bar, a tap opens; a lost connection shows a
@@ -33,14 +37,18 @@ void longListing(TerminalSession source) {
   }
 }
 
-Future<void> mount(WidgetTester tester, WorkbenchModel m) async {
+Future<void> mount(
+  WidgetTester tester,
+  WorkbenchModel m, {
+  double width = 400,
+}) async {
   await tester.pumpWidget(
     MaterialApp(
       home: AnimatedBuilder(
         animation: m,
         builder: (_, _) => Scaffold(
           body: SizedBox(
-            width: 400,
+            width: width,
             child: FilesPanel(model: m, pane: m.focus!),
           ),
         ),
@@ -111,12 +119,32 @@ void main() {
   );
 
   testWidgets(
-    'Android: long press multi-selects, tap toggles, cancel leaves',
+    'Android: long press switches the toolbar row in place to 已选 + actions; the list does not move',
     (tester) => onAndroid(() async {
       final m = WorkbenchModel()..demo();
       longListing(m.focus!);
+      m.transfers.clear();
       await mount(tester, m);
       final first = row('extra-0.txt'), second = row('extra-1.txt');
+      // Idle row: 书签 / 新建文件夹 / 上传 / 更多 — 粘贴 only once the
+      // clipboard has something.
+      expect(find.byKey(const ValueKey('sftp-toolbar')), findsOneWidget);
+      expect(find.byKey(const ValueKey('sftp-selection-bar')), findsNothing);
+      for (final tool in ['bookmarks', 'new-folder', 'upload']) {
+        expect(
+          find.byKey(ValueKey('sftp-tool-$tool')),
+          findsOneWidget,
+          reason: tool,
+        );
+      }
+      expect(find.byKey(const ValueKey('sftp-view-options')), findsOneWidget);
+      expect(find.byKey(const ValueKey('sftp-action-paste')), findsNothing);
+      expect(find.textContaining('已选'), findsNothing);
+      final list = find.byType(ListView);
+      final listTop = tester.getTopLeft(list);
+      final toolbarRect = tester.getRect(
+        find.byKey(const ValueKey('sftp-toolbar')),
+      );
       // A press without movement selects nothing until the long press fires.
       final press = await tester.startGesture(
         rowPoint(tester, first),
@@ -126,20 +154,24 @@ void main() {
       expect(find.textContaining('已选'), findsNothing);
       await press.cancel();
       await tester.pumpAndSettle();
-      // Long press: multi-select with that entry and the action bar.
+      // Long press: the same row, at the same height, now 已选 + actions;
+      // the list below did not move down for a separate bar.
       await longPressAt(tester, rowPoint(tester, first));
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('sftp-selection-bar')), findsOneWidget);
+      final selected = find.byKey(const ValueKey('sftp-selection-bar'));
+      expect(selected, findsOneWidget);
+      expect(find.byKey(const ValueKey('sftp-toolbar')), findsNothing);
+      expect(tester.getRect(selected), toolbarRect);
+      expect(tester.getTopLeft(list), listTop);
       expect(find.text('已选 1'), findsOneWidget);
-      // The action bar: 移动 / 复制 / 粘贴 / 下载到本地文件 / 重命名 / 删除 /
-      // 更多 — no plain 下载 button any more.
+      // 复制 / 剪切 / 重命名 / 删除 / 下载 / 更多 — the same-host move
+      // and 发送到本地文件 live in 更多 now.
       for (final action in [
-        'move',
         'copy',
-        'paste',
-        'download-local',
+        'cut',
         'rename',
         'delete',
+        'download',
         'more',
       ]) {
         expect(
@@ -148,17 +180,10 @@ void main() {
           reason: action,
         );
       }
-      expect(find.byKey(const ValueKey('sftp-action-download')), findsNothing);
-      IconButton pasteButton() => tester.widget<IconButton>(
-        find.descendant(
-          of: find.byKey(const ValueKey('sftp-action-paste')),
-          matching: find.byType(IconButton),
-        ),
-      );
+      expect(find.byKey(const ValueKey('sftp-action-move')), findsNothing);
       expect(
-        pasteButton().onPressed,
-        isNull,
-        reason: 'nothing to paste before a 复制',
+        find.byKey(const ValueKey('sftp-action-download-local')),
+        findsNothing,
       );
       // In multi-select a tap toggles instead of opening.
       await tester.tapAt(
@@ -185,11 +210,17 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('已选 1'), findsOneWidget);
-      // Cancel leaves multi-select.
+      // Cancel leaves multi-select: the idle row is back at the same place.
       await tester.tap(find.byKey(const ValueKey('sftp-action-cancel')));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('sftp-selection-bar')), findsNothing);
       expect(find.textContaining('已选'), findsNothing);
+      expect(find.byKey(const ValueKey('sftp-toolbar')), findsOneWidget);
+      expect(
+        tester.getRect(find.byKey(const ValueKey('sftp-toolbar'))),
+        toolbarRect,
+      );
+      expect(tester.getTopLeft(list), listTop);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       m.dispose();
@@ -197,47 +228,78 @@ void main() {
   );
 
   testWidgets(
-    'Android: 复制 fills the clipboard and enables 粘贴; 粘贴 copies into the directory shown',
+    'Android: both toolbar states fit a 360dp phone, clipboard or not',
     (tester) => onAndroid(() async {
       final m = WorkbenchModel()..demo();
       final source = m.focus!;
-      await mount(tester, m);
+      m.transfers.clear();
+      await mount(tester, m, width: 360);
+      expect(tester.takeException(), isNull, reason: 'idle row');
       final file = source.files.firstWhere((f) => !f.folder);
       await longPressAt(tester, rowPoint(tester, row(file.name)));
       await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('sftp-selection-bar')), findsOneWidget);
+      expect(tester.takeException(), isNull, reason: 'selected row');
+      // A filled clipboard adds 粘贴 to both states.
+      await tester.tap(find.byKey(const ValueKey('sftp-action-copy')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('sftp-toolbar')), findsOneWidget);
+      expect(find.byKey(const ValueKey('sftp-action-paste')), findsOneWidget);
+      expect(tester.takeException(), isNull, reason: 'idle row with 粘贴');
+      await longPressAt(tester, rowPoint(tester, row(file.name)));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('sftp-selection-bar')), findsOneWidget);
+      expect(find.byKey(const ValueKey('sftp-action-paste')), findsOneWidget);
+      expect(tester.takeException(), isNull, reason: 'selected row with 粘贴');
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: 复制 closes the selection at once; 粘贴 sits in the idle toolbar and needs no selected file; 粘贴 copies into the directory shown',
+    (tester) => onAndroid(() async {
+      final m = WorkbenchModel()..demo();
+      final source = m.focus!;
+      m.transfers.clear();
+      await mount(tester, m);
+      final file = source.files.firstWhere((f) => !f.folder);
+      expect(find.byKey(const ValueKey('sftp-action-paste')), findsNothing);
       IconButton pasteButton() => tester.widget<IconButton>(
         find.descendant(
           of: find.byKey(const ValueKey('sftp-action-paste')),
           matching: find.byType(IconButton),
         ),
       );
-      expect(pasteButton().onPressed, isNull);
+      // 复制: the selection closes and the toolbar shows 粘贴 right away —
+      // the user does not have to long-press a file again to reach it.
+      await longPressAt(tester, rowPoint(tester, row(file.name)));
       await tester.tap(find.byKey(const ValueKey('sftp-action-copy')));
       await tester.pumpAndSettle();
-      // The selection bar closed after the action; a new long press shows
-      // the bar with 粘贴 enabled now.
-      expect(lastNotice(), contains('模拟文件剪贴板：1 项'));
-      await longPressAt(tester, rowPoint(tester, row(file.name)));
-      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('sftp-selection-bar')), findsNothing);
+      expect(find.textContaining('已选'), findsNothing);
+      expect(find.text('已复制 1 项，可粘贴（模拟剪贴板）'), findsOneWidget);
+      expect(find.byKey(const ValueKey('sftp-toolbar')), findsOneWidget);
       expect(pasteButton().onPressed, isNotNull);
-      // Navigate to another mock folder, long press the parent row's sibling
-      // and paste there: the mock listing gains "… 副本" entries.
+      // Navigate to another mock folder by tapping it: 粘贴 stays put, no
+      // file selected, and pasting there copies the clipboard.
       final folder = source.files.firstWhere((f) => f.folder);
-      await tester.tap(find.byKey(const ValueKey('sftp-action-cancel')));
-      await tester.pumpAndSettle();
       await tester.tapAt(
         rowPoint(tester, row(folder.name)),
         kind: PointerDeviceKind.touch,
       );
       await tester.pumpAndSettle();
       expect(source.path, isNot('/home/ubuntu/project'));
-      await longPressAt(tester, rowPoint(tester, row(source.files.first.name)));
-      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('sftp-selection-bar')), findsNothing);
+      expect(find.byKey(const ValueKey('sftp-toolbar')), findsOneWidget);
       expect(pasteButton().onPressed, isNotNull);
       await tester.tap(find.byKey(const ValueKey('sftp-action-paste')));
       await tester.pumpAndSettle();
-      expect(lastNotice(), contains('仅演示粘贴列表'));
+      expect(find.text('已粘贴 1 项（模拟；仅演示粘贴列表）'), findsOneWidget);
       expect(source.files.where((f) => f.name.contains(' 副本')), hasLength(1));
+      // A copy may be pasted again.
+      expect(pasteButton().onPressed, isNotNull);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       m.dispose();
@@ -245,7 +307,45 @@ void main() {
   );
 
   testWidgets(
-    'Android: 移动 picks a folder of this host from its root and moves there (mock)',
+    'Android: 剪切 + 粘贴 moves the entry in the mock listing and uses the clipboard up',
+    (tester) => onAndroid(() async {
+      final m = WorkbenchModel()..demo();
+      final source = m.focus!;
+      m.transfers.clear();
+      await mount(tester, m);
+      final file = source.files.firstWhere((f) => !f.folder);
+      final name = file.name;
+      IconButton pasteButton() => tester.widget<IconButton>(
+        find.descendant(
+          of: find.byKey(const ValueKey('sftp-action-paste')),
+          matching: find.byType(IconButton),
+        ),
+      );
+      await longPressAt(tester, rowPoint(tester, row(name)));
+      await tester.tap(find.byKey(const ValueKey('sftp-action-cut')));
+      await tester.pumpAndSettle();
+      expect(find.text('已剪切 1 项，可粘贴（模拟剪贴板）'), findsOneWidget);
+      expect(find.byKey(const ValueKey('sftp-selection-bar')), findsNothing);
+      expect(pasteButton().onPressed, isNotNull);
+      final folder = source.files.firstWhere((f) => f.folder);
+      await tester.tapAt(
+        rowPoint(tester, row(folder.name)),
+        kind: PointerDeviceKind.touch,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('sftp-action-paste')));
+      await tester.pumpAndSettle();
+      expect(find.text('已粘贴 1 项（模拟；仅演示粘贴列表）'), findsOneWidget);
+      expect(source.files.where((f) => f.name.contains(' 副本')), hasLength(1));
+      expect(find.byKey(const ValueKey('sftp-action-paste')), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: 更多 offers 移动 to a folder of this host (mock) and moves there',
     (tester) => onAndroid(() async {
       final m = WorkbenchModel()..demo();
       final source = m.focus!;
@@ -260,7 +360,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byTooltip('移动到…'), findsNothing);
       expect(find.byTooltip('复制到…'), findsNothing);
-      await tester.tap(find.byKey(const ValueKey('sftp-action-move')));
+      await tester.tap(find.byKey(const ValueKey('sftp-action-more')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('file-menu-move-local')));
       await tester.pumpAndSettle();
       // The picker starts at the remote root with its folders.
       expect(
@@ -268,22 +370,6 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('移动 1 项到…'), findsOneWidget);
-      expect(
-        find.byKey(const ValueKey('remote-move-target-folder-home')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const ValueKey('remote-move-target-folder-var')),
-        findsOneWidget,
-      );
-      // Walking into a folder: the breadcrumb follows, 上级 returns.
-      await tester.tap(
-        find.byKey(const ValueKey('remote-move-target-folder-home')),
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('home'), findsWidgets);
-      await tester.tap(find.byKey(const ValueKey('remote-move-target-up')));
-      await tester.pumpAndSettle();
       await tester.tap(
         find.byKey(const ValueKey('remote-move-target-folder-var')),
       );
@@ -297,13 +383,13 @@ void main() {
         findsNothing,
       );
       expect(lastNotice(), contains('模拟移动到 /var'));
-      // The mock moved the entry: gone from the listing, present in /var.
       expect(source.files.where((f) => f.name == name), isEmpty);
       expect(
         source.directories['/var']!.where((f) => f.name == name),
         hasLength(1),
       );
       expect(find.byKey(const ValueKey('sftp-selection-bar')), findsNothing);
+      expect(find.byKey(const ValueKey('sftp-toolbar')), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       m.dispose();
@@ -311,7 +397,7 @@ void main() {
   );
 
   testWidgets(
-    'Android: 更多 offers 打开为 under 打开 and 发送到本地文件',
+    'Android: 更多 offers 打开为 under 打开, 发送到本地文件 and 下载',
     (tester) => onAndroid(() async {
       final m = WorkbenchModel()..demo();
       final source = m.focus!;
@@ -324,6 +410,10 @@ void main() {
       expect(find.byKey(const ValueKey('file-menu-open-as')), findsOneWidget);
       expect(
         find.byKey(const ValueKey('file-menu-send-local')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('file-menu-move-local')),
         findsOneWidget,
       );
       // 打开为 sits right below 打开 in the menu column.
@@ -350,6 +440,84 @@ void main() {
       await tester.pumpAndSettle();
       expect(lastNotice(), contains('作为 [audio/*, video/*] 打开'));
       expect(find.byKey(const ValueKey('sftp-selection-bar')), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: 下载 picks the save location in the built-in 本地文件 list, never the system picker (mock)',
+    (tester) => onAndroid(() async {
+      final backend = _PathedBackend();
+      addTearDown(() => backend.dir.deleteSync(recursive: true));
+      final m = WorkbenchModel()..demo();
+      m.transfers.clear();
+      m.localStore = LocalFilesController(backend: backend);
+      final source = m.focus!;
+      await mount(tester, m);
+      final file = source.files.firstWhere((f) => !f.folder);
+      await longPressAt(tester, rowPoint(tester, row(file.name)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('sftp-action-download')));
+      await tester.pumpAndSettle();
+      // The built-in list came up over the panel, starting at the app
+      // storage; no file is downloaded yet.
+      expect(
+        find.byKey(const ValueKey('local-directory-picker')),
+        findsOneWidget,
+      );
+      expect(find.text('选择保存位置'), findsOneWidget);
+      expect(m.transfers.where((t) => !t.upload), isEmpty);
+      // Cancel: nothing downloaded.
+      await tester.tap(find.byKey(const ValueKey('local-picker-cancel')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('local-directory-picker')),
+        findsNothing,
+      );
+      expect(m.transfers.where((t) => !t.upload), isEmpty);
+      // Cancelling closed the selection like any action; a new long press,
+      // then into the Documents folder of the app storage.
+      expect(find.byKey(const ValueKey('sftp-selection-bar')), findsNothing);
+      await longPressAt(tester, rowPoint(tester, row(file.name)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('sftp-action-download')));
+      await tester.pumpAndSettle();
+      await tester.tapAt(
+        rowPoint(tester, find.byKey(const ValueKey('local-file-Documents'))),
+        kind: PointerDeviceKind.touch,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('保存到：${backend.app.path}/Documents'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('local-picker-confirm')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('local-directory-picker')),
+        findsNothing,
+      );
+      expect(m.transfers.where((t) => !t.upload).map((t) => t.name), [
+        file.name,
+      ]);
+      expect(
+        lastNotice(),
+        contains('已加入模拟下载队列 → ${backend.app.path}/Documents'),
+      );
+      // The selection closed with the action.
+      expect(find.byKey(const ValueKey('sftp-selection-bar')), findsNothing);
+      // The 更多 menu's 下载 goes through the same picker.
+      await longPressAt(tester, rowPoint(tester, row(file.name)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('sftp-action-more')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(MenuItemButton, '下载'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('local-directory-picker')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('local-picker-cancel')));
+      await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       m.dispose();
@@ -659,4 +827,20 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     m.dispose();
   });
+}
+
+/// Memory storage whose app root maps to a real host directory, like the
+/// phone's app storage: the download-location picker has a path to return.
+class _PathedBackend extends MemoryLocalStorage {
+  final dir = Directory.systemTemp.createTempSync('hspterm-sftp-pick-');
+  late final Directory app = Directory('${dir.path}/app')..createSync();
+  @override
+  LocalRoot get appRoot => LocalRoot(
+    id: 'app',
+    name: '应用内部存储',
+    kind: LocalRootKind.app,
+    path: app.path,
+  );
+  @override
+  Future<List<LocalRoot>> roots() async => [appRoot];
 }

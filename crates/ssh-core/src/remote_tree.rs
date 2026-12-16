@@ -266,6 +266,7 @@ impl RemoteTree {
                     destination_name: None,
                     error: None,
                     default_policy_pending: true,
+                    created: false,
                 };
                 let inspection = async {
                     guard_parent(source_sftp, &path).await?;
@@ -371,6 +372,7 @@ impl RemoteTree {
                     destination_name: None,
                     error: None,
                     default_policy_pending: true,
+                    created: false,
                 }],
                 stages: vec![StagingPhase::Absent],
             };
@@ -401,6 +403,7 @@ impl RemoteTree {
                     destination_name: None,
                     error: None,
                     default_policy_pending: true,
+                    created: false,
                 };
                 let inspection = async {
                     guard_parent(source_sftp, &path).await?;
@@ -537,6 +540,7 @@ impl RemoteTree {
                                     destination_name: None,
                                     error: None,
                                     default_policy_pending: true,
+                                    created: false,
                                 });
                                 merged.stages.push(StagingPhase::Absent);
                                 positions.insert(child.clone(), position);
@@ -1051,6 +1055,7 @@ mod tests {
             destination_name: None,
             error: None,
             default_policy_pending: true,
+            created: false,
         }
     }
     fn fixture() -> RemoteTree {

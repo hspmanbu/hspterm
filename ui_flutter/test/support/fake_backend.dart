@@ -5,7 +5,18 @@ import 'package:hspterm/src/rust/api.dart' as rust;
 import 'package:hspterm/src/rust/tmux.dart' as tmx;
 import 'package:hspterm/terminal/backend.dart';
 
-class FakeBackend implements TerminalBackend {
+/// One selection the controller asked the fake core for: inclusive content
+/// row/column pairs plus the frame geometry it mapped them from.
+typedef SelectionRequest = ({
+  int startRow,
+  int startColumn,
+  int endRow,
+  int endColumn,
+  int historyLines,
+  int outputLines,
+});
+
+class FakeBackend implements TerminalBackend, TerminalSelectionBackend {
   final events = StreamController<rust.BridgeEvent>.broadcast();
   final clipboardReplies = <String>[];
   final keys = <rust.KeyboardInput>[];
@@ -19,6 +30,60 @@ class FakeBackend implements TerminalBackend {
   Future<void>? closeWait;
   int connects = 0, closes = 0, frames = 0, resizes = 0;
   bool shown = true;
+
+  /// Cell texts of the content rows this fake core retains, oldest retained
+  /// line first — the rows the Rust core reads (`content row = screen row +
+  /// historyLines - displayOffset`). A fake without a grid models a core that
+  /// cannot map the selection onto its grid; the controller then falls back
+  /// to the visible text, which is what frame-injecting fixtures show. A
+  /// fake with a grid answers with the whole selection, the rows that
+  /// scrolled out of the viewport included.
+  List<List<String>>? grid;
+
+  /// Every selection the controller asked the core for, in order.
+  final selectionRequests = <SelectionRequest>[];
+
+  @override
+  Future<String> selectionText(
+    int id, {
+    required int startRow,
+    required int startColumn,
+    required int endRow,
+    required int endColumn,
+    required int frameHistoryLines,
+    required int frameOutputLines,
+  }) async {
+    selectionRequests.add((
+      startRow: startRow,
+      startColumn: startColumn,
+      endRow: endRow,
+      endColumn: endColumn,
+      historyLines: frameHistoryLines,
+      outputLines: frameOutputLines,
+    ));
+    final rows = grid;
+    if (rows == null) {
+      throw StateError('fake core has no grid behind this selection');
+    }
+    // The core's rules: rows outside the retained content are skipped, an
+    // intermediate row is trimmed and joined with a newline, the final row
+    // keeps its padding unless the selection reaches the last column.
+    final out = StringBuffer();
+    for (var row = startRow; row <= endRow; row++) {
+      if (row < 0 || row >= rows.length) continue;
+      final cells = rows[row];
+      final begin = row == startRow ? startColumn : 0;
+      final limit = row == endRow
+          ? (endColumn + 1).clamp(0, cells.length)
+          : cells.length;
+      var text = cells.sublist(begin.clamp(0, cells.length), limit).join();
+      if (limit == cells.length) text = text.replaceFirst(RegExp(r' +$'), '');
+      if (out.isNotEmpty) out.write('\n');
+      out.write(text);
+    }
+    return out.toString();
+  }
+
   @override
   Future<int> create() async => 1;
   @override

@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
@@ -33,6 +34,42 @@ Future<Map<String, Object?>> captureClipboard(
 }
 
 void main() {
+  test(
+    'the copy reads the grid the core retains, not the viewport alone',
+    () async {
+      // The frame shows the default two-row fixture; the fake core retains
+      // other content rows. What the copy returns therefore proves it came
+      // from the core's content rows (the cross-screen path), with the
+      // controller mapping screen cells onto them.
+      final b = FakeBackend()
+        ..grid = [
+          for (final line in ['core-row-0', 'core-row-1']) line.split(''),
+        ];
+      final c = TerminalController(b);
+      await c.start();
+      c.phase = 'Connected';
+      c.applyFrame(fixture());
+      try {
+        c.select(const Point(3, 0), const Point(5, 0));
+        expect(c.selectedText(), 'abc');
+        expect(await c.selectionText(), 'e-r');
+        final request = b.selectionRequests.single;
+        expect(
+          (
+            request.startRow,
+            request.startColumn,
+            request.endRow,
+            request.endColumn,
+          ),
+          (0, 3, 0, 5),
+        );
+        expect((request.historyLines, request.outputLines), (0, 0));
+      } finally {
+        c.dispose();
+      }
+    },
+  );
+
   testWidgets(
     'Escape blocks unsolicited hover until the next intentional action',
     (tester) async {

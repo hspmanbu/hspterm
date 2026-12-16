@@ -47,6 +47,28 @@ Future<bool> openLocalUri(Uri uri, {bool? directory}) async {
 /// A `Uri.directory` keeps its trailing slash; a plain file URI has none.
 bool _looksLikeDirectory(Uri uri) => uri.path.endsWith('/');
 
+/// Shows the system's "打开方式" picker for a local file whose type has no
+/// association the app can trust (an unknown suffix): Windows opens its
+/// shell picker for the path; elsewhere there is no picker to summon, so the
+/// plain system launch is the best available and reports its own failure.
+Future<void> showSystemOpenWith(String path) async {
+  if (!Platform.isWindows) {
+    final opened = await launchUrl(
+      Uri.file(normalizeLocalPath(path)),
+      mode: LaunchMode.externalApplication,
+    );
+    if (!opened) throw StateError('没有可用的系统关联程序；可使用下载另存');
+    return;
+  }
+  final result = await Process.run('rundll32', [
+    'shell32.dll,OpenAs_RunDLL',
+    normalizeLocalPath(path),
+  ]);
+  if (result.exitCode != 0) {
+    throw StateError('系统未能显示“打开方式”选择；可使用下载另存');
+  }
+}
+
 /// Android: a file is shared through the FileProvider `content://` URI and
 /// opened with `ACTION_VIEW` ([mimes] for "打开为"; guessed from the name
 /// otherwise). A folder opens in the system file manager when it is on

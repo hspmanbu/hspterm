@@ -36,10 +36,6 @@ pub(crate) fn restore(connection: Connection, scope: &str) -> Result<Report> {
             // One explicit reconnect gets at most one attempt. A disabled
             // preference must not preserve stale permission for later edits.
             d.reconnect_candidate = false;
-            if d.header.export_name.is_some() && j.export_readers.load(Ordering::Acquire) != 0 {
-                report.deferred += 1;
-                continue;
-            }
             if !settings.resume_on_reconnect {
                 continue;
             }

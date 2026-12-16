@@ -10,6 +10,8 @@ add_executable(${BINARY_NAME} WIN32
   "flutter_window.cpp"
   "secure_unlock.cpp"
   "explorer_drop.cpp"
+  "explorer_export.cpp"
+  "explorer_export_data.cpp"
   "main.cpp"
   "utils.cpp"
   "win32_window.cpp"

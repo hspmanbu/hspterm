@@ -552,6 +552,7 @@ async fn parallel_channel_failure_drains_siblings_and_keeps_every_acknowledged_s
                 destination_name: None,
                 error: None,
                 default_policy_pending: false,
+                created: false,
             })
             .collect(),
         stages: vec![StagingPhase::Absent; 5],

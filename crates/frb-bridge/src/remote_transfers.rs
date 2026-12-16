@@ -445,6 +445,11 @@ fn view(job: &CopyJob) -> TransferTaskView {
         failed: s.failed as u32,
         conflicts: s.conflicts as u32,
         skipped: s.skipped as u32,
+        // Server-to-server tasks never own a local or single-channel
+        // destination; their staging cleanup is a separate review.
+        created_files: 0,
+        discarded: 0,
+        origin: None,
         acknowledged: s.acknowledged,
         total: d
             .stats
@@ -1595,6 +1600,33 @@ pub(crate) fn clear_ended() -> Result<()> {
             }
             d.header.operation == CopyOperation::Move && d.header.move_phase == MovePhase::Intent
         });
+        Ok(())
+    })
+}
+/// Drops one ended record from the queue under the same rules as
+/// [`clear_ended`]: a retained journal keeps its cleanup owner (the record
+/// goes hidden, not ownerless), an unconfirmed move keeps its audit record,
+/// and a busy or unfinished task keeps everything.
+pub(crate) fn remove_task(id: &str) -> Result<()> {
+    transfers::with_relay_resources(|_, _, _, _| {
+        let mut state = registry().lock();
+        let current = job(&state, id)?;
+        let durable = with_vault(|v| Ok(LocalTaskJournal::remote_copies(v).list()?))?
+            .contains(&id.to_owned());
+        let mut d = current.data.lock();
+        if d.busy || !current.io_empty() || !d.header.state.ended() {
+            bail!("只能移除已结束且没有在用资源的任务记录");
+        }
+        if durable {
+            // Only an actual retained journal requires a cleanup owner.
+            d.cleanup_only = true;
+            return Ok(());
+        }
+        if d.header.operation == CopyOperation::Move && d.header.move_phase == MovePhase::Intent {
+            bail!("移动结果未确认的唯一记录不能移除；请先检查移动结果");
+        }
+        drop(d);
+        state.jobs.retain(|j| !Arc::ptr_eq(j, &current));
         Ok(())
     })
 }

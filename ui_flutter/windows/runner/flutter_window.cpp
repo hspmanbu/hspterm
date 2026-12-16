@@ -216,6 +216,10 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), flutter_controller_->view()->GetNativeWindow());
   if (!explorer_drop_->IsReady()) return false;
   RegisterPlugins(flutter_controller_->engine());
+  // Outgoing virtual files: the runner's own IDataObject/DoDragDrop, so no
+  // plugin drop context competes with the inbound target reserved above.
+  explorer_export_ = std::make_unique<ExplorerExportBridge>(
+      flutter_controller_->engine()->messenger(), flutter_controller_->view()->GetNativeWindow());
   secure_unlock_ = CreateSecureUnlockChannel(flutter_controller_->engine()->messenger());
   window_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       flutter_controller_->engine()->messenger(), "hspterm/prototype_window",
@@ -589,6 +593,9 @@ void FlutterWindow::OnDestroy() {
     RemoveWindowSubclass(flutter_controller_->view()->GetNativeWindow(), ChildWindowProc, 1);
     child_subclassed_ = false;
   }
+  // An OLE drag in progress ends here: late shell reads fail instead of
+  // reaching a destroyed engine, and the Dart side records the failure.
+  explorer_export_.reset();
   explorer_drop_.reset();
   if (secure_unlock_) { secure_unlock_->SetMethodCallHandler(nullptr); secure_unlock_ = nullptr; }
   if (window_channel_) {

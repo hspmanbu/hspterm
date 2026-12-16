@@ -1,6 +1,9 @@
-//! Private, persistent source snapshots for delayed Windows virtual-file reads.
-//! Dropping a lease closes its lock but NEVER deletes partial download data.
-//! Only explicit retirement of a task with no native readers removes its tree.
+//! Legacy private source snapshots from older builds, which downloaded whole
+//! trees into this cache before offering them to Explorer. Current drag-outs
+//! stream on demand and never allocate here; only retirement remains, so a
+//! journal written by an older build can still retire its copy safely.
+//! Dropping a lease closes its lock but NEVER deletes data; only an explicit
+//! retirement with no readers removes the tree.
 use fs2::FileExt;
 use std::{
     fs::{self, File, OpenOptions},
@@ -195,17 +198,32 @@ fn lock_file(path: &Path, create: bool) -> io::Result<File> {
     }
     Ok(file)
 }
-pub fn allocate(base: &Path) -> io::Result<ExportSlot> {
-    allocate_marker(base, MARKER)
+/// Both markers ever written are accepted so every legacy copy can retire.
+fn owned_marker(owner: &str) -> io::Result<Vec<u8>> {
+    if owner.len() != 32
+        || !owner
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(invalid());
+    }
+    Ok(format!("{OWNED_MARKER}{owner}\n").into_bytes())
+}
+fn valid_marker(bytes: &[u8]) -> bool {
+    if bytes == MARKER {
+        return true;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    text.strip_prefix(OWNED_MARKER)
+        .and_then(|s| s.strip_suffix('\n'))
+        .is_some_and(|owner| owned_marker(owner).is_ok())
 }
 
-/// The random owner is stored only in this device's encrypted Vault. It must
-/// never be copied into configuration backups/cloud payloads.
-pub fn allocate_for_owner(base: &Path, owner: &str) -> io::Result<ExportSlot> {
-    let marker = owned_marker(owner)?;
-    allocate_marker(base, &marker)
-}
-fn allocate_marker(base: &Path, contents: &[u8]) -> io::Result<ExportSlot> {
+/// Creates the on-disk shape of a legacy snapshot; fixtures only.
+#[cfg(test)]
+fn allocate_legacy(base: &Path) -> io::Result<ExportSlot> {
     if !base.is_absolute() {
         return Err(invalid());
     }
@@ -232,8 +250,6 @@ fn allocate_marker(base: &Path, contents: &[u8]) -> io::Result<ExportSlot> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // tempfile defaults to 0777 for directories. Set private creation mode
-        // before creating plaintext snapshots; lease() enforces the same mode.
         slots.permissions(fs::Permissions::from_mode(0o700));
     }
     let directory = slots.tempdir_in(root)?;
@@ -244,161 +260,12 @@ fn allocate_marker(base: &Path, contents: &[u8]) -> io::Result<ExportSlot> {
         .create_new(true)
         .open(directory.path().join("marker"))?;
     use io::Write;
-    marker.write_all(contents)?;
+    marker.write_all(MARKER)?;
     marker.sync_all()?;
     Ok(ExportSlot {
         directory: directory.keep(),
         owner: Some(owner),
     })
-}
-
-/// Distinct device-local owners for different Vault file locations, including
-/// copies of a database. No absolute filename leaves the encrypted repository.
-/// Moving a database deliberately leaves the old namespace unreclaimed.
-pub fn vault_owner(
-    vault: &mut crate::Vault,
-    create: bool,
-) -> Result<Option<String>, crate::StorageError> {
-    use sha2::{Digest, Sha256};
-    let file: String = vault.db.query_row(
-        "SELECT file FROM pragma_database_list WHERE name='main'",
-        [],
-        |r| r.get(0),
-    )?;
-    let file = fs::canonicalize(file)?;
-    let mut hash = Sha256::new();
-    hash.update(b"HSPTerm/device/export-owner/location/v1\0");
-    // Encode OsStr losslessly on each target; never merge distinct paths by
-    // Unicode replacement. These records are deliberately not portable.
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::MetadataExt;
-        hash.update(file.as_os_str().as_bytes());
-        let metadata = fs::metadata(&file)?;
-        hash.update(metadata.dev().to_le_bytes());
-        hash.update(metadata.ino().to_le_bytes());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        for unit in file.as_os_str().encode_wide() {
-            hash.update(unit.to_le_bytes());
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    hash.update(file.to_string_lossy().as_bytes());
-    let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    let key = format!("local-explorer-owner-v1-{digest}");
-    if let Some(raw) = vault.get_bounded(&key, 32)? {
-        let owner = String::from_utf8(raw.to_vec()).map_err(|_| crate::StorageError::Format)?;
-        owned_marker(&owner).map_err(|_| crate::StorageError::Format)?;
-        return Ok(Some(owner));
-    }
-    if !create {
-        return Ok(None);
-    }
-    let owner = format!("{:032x}", rand::random::<u128>());
-    vault.put(&key, owner.as_bytes())?;
-    Ok(Some(owner))
-}
-
-fn owned_marker(owner: &str) -> io::Result<Vec<u8>> {
-    if owner.len() != 32
-        || !owner
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(invalid());
-    }
-    Ok(format!("{OWNED_MARKER}{owner}\n").into_bytes())
-}
-fn valid_marker(bytes: &[u8]) -> bool {
-    if bytes == MARKER {
-        return true;
-    }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    text.strip_prefix(OWNED_MARKER)
-        .and_then(|s| s.strip_suffix('\n'))
-        .is_some_and(|owner| owned_marker(owner).is_ok())
-}
-fn owner_matches(path: &Path, owner: &str) -> io::Result<bool> {
-    let expected = owned_marker(owner)?;
-    let marker = path.parent().ok_or_else(invalid)?.join("marker");
-    let metadata = fs::symlink_metadata(&marker)?;
-    if !metadata.is_file() || reparse(&metadata) || metadata.len() != expected.len() as u64 {
-        return Ok(false);
-    }
-    Ok(fs::read(marker)? == expected)
-}
-
-/// A bounded local review batch. Live locks, another Vault's markers, old v1
-/// unowned slots, and every journal-referenced payload are always retained.
-/// This is explicit UI cleanup, never startup/periodic reclamation.
-pub fn orphan_candidates(
-    base: &Path,
-    owner: &str,
-    retained: &std::collections::HashSet<PathBuf>,
-) -> io::Result<Vec<PathBuf>> {
-    owned_marker(owner)?;
-    let root = fs::canonicalize(base)?.join(root_name());
-    match fs::symlink_metadata(&root) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-        Ok(_) => private_directory(&root)?,
-    }
-    let mut result = Vec::new();
-    // The owner lock is the cross-process liveness proof. Registry acquisition
-    // is performed by lease; never recursively lock the same registry handle.
-    for entry in fs::read_dir(root)?.take(10_000) {
-        let entry = entry?;
-        let name = entry.file_name();
-        if !name.to_str().is_some_and(|s| s.starts_with("export-")) {
-            continue;
-        }
-        let directory = entry.path();
-        if private_directory(&directory).is_err() {
-            continue;
-        }
-        let path = directory.join("payload");
-        if retained.contains(&path) || !owner_matches(&path, owner)? {
-            continue;
-        }
-        match ExportSlot::lease(&path) {
-            Ok(_lease) => result.push(path),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(e) => return Err(e),
-        }
-        if result.len() == 128 {
-            break;
-        }
-    }
-    result.sort();
-    Ok(result)
-}
-
-/// Confirmation must supply the original owner again and recheck the journal
-/// before calling. A candidate is never deleted merely because it was listed.
-pub fn retire_orphan(path: &Path, owner: &str) -> io::Result<bool> {
-    let mut slot = match ExportSlot::lease(path) {
-        Ok(slot) => slot,
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::WouldBlock
-            ) =>
-        {
-            return Ok(false);
-        }
-        Err(e) => return Err(e),
-    };
-    if !owner_matches(path, owner)? {
-        return Ok(false);
-    }
-    slot.remove()?;
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -407,7 +274,7 @@ mod tests {
     #[test]
     fn partial_trees_survive_drop_but_are_exclusively_leased_and_explicitly_retired() {
         let base = tempfile::tempdir().unwrap();
-        let slot = allocate(base.path()).unwrap();
+        let slot = allocate_legacy(base.path()).unwrap();
         let path = slot.path();
         fs::create_dir(&path).unwrap();
         fs::create_dir(path.join("空目录")).unwrap();
@@ -422,70 +289,27 @@ mod tests {
     #[test]
     fn unknown_siblings_and_foreign_paths_are_never_deleted() {
         let base = tempfile::tempdir().unwrap();
-        let mut slot = allocate(base.path()).unwrap();
+        let mut slot = allocate_legacy(base.path()).unwrap();
         fs::write(slot.directory.join("unknown"), b"preserve").unwrap();
         assert!(slot.remove().is_err());
         assert!(slot.directory.join("unknown").exists());
         assert!(ExportSlot::lease(&base.path().join("payload")).is_err());
     }
     #[test]
-    fn orphan_review_preserves_live_referenced_foreign_and_legacy_slots() {
+    fn owned_markers_of_older_builds_still_lease_and_retire() {
         let base = tempfile::tempdir().unwrap();
-        let owner = "0123456789abcdef0123456789abcdef";
-        let other = "1123456789abcdef0123456789abcdef";
-        let live = allocate_for_owner(base.path(), owner).unwrap();
-        let kept = allocate_for_owner(base.path(), owner).unwrap();
-        let kept_path = kept.path();
-        drop(kept);
-        let foreign = allocate_for_owner(base.path(), other).unwrap();
-        let foreign_path = foreign.path();
-        drop(foreign);
-        let legacy = allocate(base.path()).unwrap();
-        let legacy_path = legacy.path();
-        drop(legacy);
-        let orphan = allocate_for_owner(base.path(), owner).unwrap();
-        let orphan_path = orphan.path();
-        fs::write(&orphan_path, b"private fixture").unwrap();
-        drop(orphan);
-        let retained = std::collections::HashSet::from([kept_path.clone()]);
-        assert_eq!(
-            orphan_candidates(base.path(), owner, &retained).unwrap(),
-            vec![orphan_path.clone()]
-        );
-        assert!(!retire_orphan(&orphan_path, other).unwrap());
-        let reopened = ExportSlot::lease(&orphan_path).unwrap();
-        assert!(!retire_orphan(&orphan_path, owner).unwrap());
-        drop(reopened);
-        assert!(retire_orphan(&orphan_path, owner).unwrap());
-        assert!(!orphan_path.exists());
-        assert!(live.directory.exists());
-        assert!(kept_path.parent().unwrap().exists());
-        assert!(foreign_path.parent().unwrap().exists());
-        assert!(legacy_path.parent().unwrap().exists());
-    }
-    #[test]
-    fn cache_ownership_is_local_persistent_and_distinct_for_a_copied_vault_file() {
-        let temp = tempfile::tempdir().unwrap();
-        let first_path = temp.path().join("first.vault");
-        let second_path = temp.path().join("second.vault");
-        let mut first =
-            crate::Vault::create(&first_path, b"synthetic-export-owner-master").unwrap();
-        assert!(vault_owner(&mut first, false).unwrap().is_none());
-        let owner = vault_owner(&mut first, true).unwrap().unwrap();
-        assert_eq!(
-            vault_owner(&mut first, false).unwrap().as_deref(),
-            Some(owner.as_str())
-        );
-        drop(first);
-        fs::copy(&first_path, &second_path).unwrap();
-        let mut original =
-            crate::Vault::open(&first_path, b"synthetic-export-owner-master").unwrap();
-        assert_eq!(
-            vault_owner(&mut original, false).unwrap().as_deref(),
-            Some(owner.as_str())
-        );
-        let mut copy = crate::Vault::open(&second_path, b"synthetic-export-owner-master").unwrap();
-        assert!(vault_owner(&mut copy, false).unwrap().is_none());
-        assert_ne!(vault_owner(&mut copy, true).unwrap().unwrap(), owner);
+        let slot = allocate_legacy(base.path()).unwrap();
+        let directory = slot.directory.clone();
+        drop(slot);
+        let owner = format!("{}{}", "0123456789abcdef", "0123456789abcdef");
+        fs::write(directory.join("marker"), format!("{OWNED_MARKER}{owner}\n")).unwrap();
+        let mut leased = ExportSlot::lease(&directory.join("payload")).unwrap();
+        leased.remove().unwrap();
+        assert!(!directory.exists());
+        let slot = allocate_legacy(base.path()).unwrap();
+        let directory = slot.directory.clone();
+        drop(slot);
+        fs::write(directory.join("marker"), format!("{OWNED_MARKER}nothex\n")).unwrap();
+        assert!(ExportSlot::lease(&directory.join("payload")).is_err());
     }
 }

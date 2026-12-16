@@ -21,6 +21,13 @@ class PagedBackend extends FakeBackend {
   bool mouseReporting = false;
   final scrolls = <int>[];
 
+  PagedBackend() {
+    // The fake core retains the same ten content rows the frames show
+    // (each padded to the frame's eight columns), so a copy reads the rows
+    // that scrolled out of the viewport like the Rust core does.
+    grid = [for (final line in lines) line.padRight(8).split('')];
+  }
+
   rust.RenderFrame snapshot() => pagedFrame(
     lines,
     history: history,
@@ -112,6 +119,11 @@ Future<void> settleFrames(
   expect(c.metadata?.revision, backend.revision);
 }
 
+/// The whole sweep across the paged screen, from the first retained line to
+/// the last: what the copy of a selection that crossed the viewport returns.
+const allRows =
+    'row-00\nrow-01\nrow-02\nrow-03\nrow-04\nrow-05\nrow-06\nrow-07\nrow-08\nrow-09';
+
 Future<String?> captureClipboard(
   WidgetTester tester,
   Future<void> Function() action,
@@ -199,14 +211,32 @@ void main() {
         await settleFrames(tester, c, b);
         expect(c.metadata!.displayOffset, 6);
         expect(c.selectedText(), 'row-00\nrow-01\nrow-02\nrow-03');
-        // Releasing copies what is highlighted, nothing stale.
+        // Releasing copies the whole selection, read from the core's
+        // content rows: the viewport shows row-00..row-03 only, but the
+        // user swept from row-09 (now three rows past the bottom edge) up
+        // to row-00 — every highlighted row, visible or not, is copied.
+        expect(c.selectionStart, const Point(5, 9));
+        expect(c.selectionEnd, const Point(0, 0));
         final copied = await captureClipboard(tester, () async {
           await mouse.up();
           await tester.pumpAndSettle();
         });
-        expect(copied, 'row-00\nrow-01\nrow-02\nrow-03');
+        expect(copied, allRows);
+        final request = b.selectionRequests.single;
+        expect(
+          (request.startRow, request.startColumn),
+          (0, 0),
+          reason: 'the focus row 0 is content row 0 at offset 6',
+        );
+        expect(
+          (request.endRow, request.endColumn),
+          (9, 5),
+          reason: 'the anchor three rows past the bottom is content row 9',
+        );
+        expect((request.historyLines, request.outputLines), (6, 0));
         // The finished selection stays on its content lines: wheeling back
-        // down brings its end back on screen with the same text.
+        // down brings its end back on screen with the same text, and the
+        // copy still names the whole sweep, not just the visible four rows.
         await tester.sendEventToBinding(
           PointerScrollEvent(
             position: at(0, 0),
@@ -218,6 +248,7 @@ void main() {
         expect(c.selectionStart, const Point(5, 6));
         expect(c.selectionEnd, const Point(0, -3));
         expect(c.selectedText(), 'row-03\nrow-04\nrow-05\nrow-06');
+        expect(await c.selectionText(), allRows);
         await tester.sendEventToBinding(
           PointerScrollEvent(
             position: at(0, 0),
@@ -229,6 +260,9 @@ void main() {
         expect(c.selectionStart, const Point(5, 3));
         expect(c.selectionEnd, const Point(0, -6));
         expect(c.selectedText(), 'row-06\nrow-07\nrow-08\nrow-09');
+        expect(await c.selectionText(), allRows);
+        expect(b.selectionRequests.last.startRow, 0);
+        expect(b.selectionRequests.last.endRow, 9);
         expect(tester.takeException(), isNull);
       } finally {
         await mouse.removePointer();

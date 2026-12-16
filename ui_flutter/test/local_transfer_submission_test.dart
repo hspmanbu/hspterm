@@ -4,7 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hspterm/prototype/model.dart';
 
 class SubmissionModel extends WorkbenchModel {
-  final accepted = <(TerminalSession, String, String, bool, int?)>[];
+  final accepted = <(TerminalSession, String, String, bool, int?, String?)>[];
   final gate = Completer<void>();
   @override
   Future<String> enqueueFileTransfer(
@@ -13,8 +13,9 @@ class SubmissionModel extends WorkbenchModel {
     String remote,
     bool upload, {
     int? expectedGeneration,
+    String? origin,
   }) async {
-    accepted.add((source, local, remote, upload, expectedGeneration));
+    accepted.add((source, local, remote, upload, expectedGeneration, origin));
     if (accepted.length == 1) await gate.future;
     return 'synthetic-${accepted.length}';
   }
@@ -89,6 +90,50 @@ void main() {
       throwsStateError,
     );
     expect(model.accepted, isEmpty);
+    model.dispose();
+  });
+  test('the terminal paste origin reaches every enqueued task; other markers refuse the batch', () async {
+    final model = SubmissionModel()..demo();
+    final source = model.focus!..disconnected = false;
+    model.gate.complete();
+    expect(
+      await model.submitFileTransfers(
+        source,
+        const [
+          LocalTransferRequest('/local/a', '/remote/a'),
+          LocalTransferRequest('/local/b', '/remote/b'),
+        ],
+        generation: source.connectionGeneration,
+        upload: true,
+        origin: terminalPasteOrigin,
+      ),
+      ['synthetic-1', 'synthetic-2'],
+    );
+    expect(model.accepted.map((r) => r.$6), everyElement('terminal_paste'));
+    expect(model.accepted.map((r) => r.$4), everyElement(true));
+    // The file panels pass no origin at all.
+    expect(
+      await model.submitFileTransfers(
+        source,
+        const [LocalTransferRequest('/local/p', '/remote/p')],
+        generation: source.connectionGeneration,
+        upload: true,
+      ),
+      ['synthetic-3'],
+    );
+    expect(model.accepted.last.$6, isNull);
+    // An unknown marker never reaches the core.
+    await expectLater(
+      model.submitFileTransfers(
+        source,
+        const [LocalTransferRequest('/local/c', '/remote/c')],
+        generation: source.connectionGeneration,
+        upload: true,
+        origin: 'image_upload',
+      ),
+      throwsStateError,
+    );
+    expect(model.accepted, hasLength(3));
     model.dispose();
   });
 }

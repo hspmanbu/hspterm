@@ -163,6 +163,7 @@ mod tests {
             destination_name: None,
             error: None,
             default_policy_pending: false,
+            created: false,
         }
     }
     fn plan(nodes: Vec<TransferNode>) -> TreeTransfer {

@@ -66,6 +66,11 @@ pub struct TransferNode {
     /// Explicit user decisions and old checkpoints never silently opt in.
     #[serde(default)]
     pub default_policy_pending: bool,
+    /// This task created the destination (file opened CreateNew, directory
+    /// made by `ensure_directory`). Cancelling deletes only these; a file that
+    /// existed before the task (explicit overwrite) is never removed.
+    #[serde(default)]
+    pub created: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,6 +98,8 @@ pub struct TreeStats {
     pub failed: usize,
     pub conflicts: usize,
     pub skipped: usize,
+    /// Files whose destination this task created (cancel removes them).
+    pub created: usize,
     pub acknowledged: u64,
     pub total: u64,
     pub total_known: bool,
@@ -105,6 +112,15 @@ pub struct TreeProgress {
     pub index: usize,
     pub current: Option<usize>,
     pub stats: TreeStats,
+}
+/// Outcome of [`TreeTransfer::discard_created`]: how many destinations this
+/// task created were removed, and the bounded list of failures.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscardOutcome {
+    pub files: usize,
+    pub directories: usize,
+    /// `(relative path, error)` of destinations that could not be removed.
+    pub failed: Vec<(String, String)>,
 }
 #[derive(thiserror::Error, Debug)]
 pub enum TreeError {
@@ -184,6 +200,10 @@ fn blocked_parent(relative: &str, blocked: &HashSet<String>) -> bool {
         }
     }
     false
+}
+/// Whether a failed remote removal means the path was already gone.
+fn missing_remote(error: &RemoteError) -> bool {
+    matches!(error, RemoteError::Status(s) if s.status_code == StatusCode::NoSuchFile)
 }
 pub(crate) fn numbered_name(original: &str, number: usize) -> String {
     match original.rsplit_once('.') {
@@ -280,6 +300,7 @@ impl TreeTransfer {
                     destination_name: None,
                     error: None,
                     default_policy_pending: true,
+                    created: false,
                 };
                 match inspected {
                     Ok((kind, size)) => {
@@ -468,6 +489,7 @@ impl TreeTransfer {
                                     destination_name: None,
                                     error: None,
                                     default_policy_pending: true,
+                                    created: false,
                                 });
                                 positions.insert(next.clone(), index);
                             }
@@ -625,6 +647,9 @@ impl TreeTransfer {
                 NodeState::Skipped => s.skipped += 1,
                 NodeState::Conflict => s.conflicts += 1,
                 _ => {}
+            }
+            if node.created && node.kind == NodeKind::File {
+                s.created += 1;
             }
             s.total = s.total.saturating_add(node.size);
             s.acknowledged = s.acknowledged.saturating_add(node.acknowledged);
@@ -841,6 +866,104 @@ impl TreeTransfer {
         .await
     }
 
+    /// The destination of one node exactly as the transfer writes it:
+    /// `(mapped relative for the local path check, local path, remote path)`,
+    /// applying an explicit rename of the destination name.
+    fn destination(&self, index: usize) -> Result<(String, PathBuf, String)> {
+        let node = self.nodes.get(index).ok_or(TreeError::InvalidPlan)?;
+        let relative = &node.relative;
+        let mapped = if self.direction == Direction::Download && !relative.is_empty() {
+            match &node.destination_name {
+                Some(name) => relative
+                    .rsplit_once('/')
+                    .map_or_else(|| name.clone(), |(parent, _)| format!("{parent}/{name}")),
+                None => relative.clone(),
+            }
+        } else {
+            relative.clone()
+        };
+        let mut remote = remote_join(&self.remote, relative);
+        let mut local = local_join(&self.local, &mapped);
+        if let Some(name) = &node.destination_name {
+            match self.direction {
+                Direction::Upload => {
+                    let parent = remote.rsplit_once('/').ok_or(TreeError::InvalidPlan)?.0;
+                    remote = format!("{parent}/{name}");
+                }
+                Direction::Download if relative.is_empty() => {
+                    local = local.parent().ok_or(TreeError::InvalidPlan)?.join(name)
+                }
+                Direction::Download => {}
+            }
+        }
+        Ok((mapped, local, remote))
+    }
+
+    /// Cancel semantics: remove every destination this task created — the
+    /// partially downloaded local files, the uploaded remote files and the
+    /// directories made for them — children before parents. A destination
+    /// that existed before the task (an explicit overwrite) and anything the
+    /// task did not create is never touched. Uploads need the task's SFTP
+    /// channel; downloads only touch local paths. Failures are collected,
+    /// not abortive: one undeletable file must not hide the others.
+    pub async fn discard_created(&mut self, sftp: Option<&SftpSession>) -> Result<DiscardOutcome> {
+        self.validate()?;
+        if self.direction == Direction::Upload && sftp.is_none() {
+            return Err(TreeError::InvalidPlan);
+        }
+        let mut outcome = DiscardOutcome::default();
+        let limit = self.nodes.len();
+        for offset in 0..limit {
+            let index = limit - 1 - offset;
+            if !self.nodes[index].created {
+                continue;
+            }
+            let (_, local, remote) = self.destination(index)?;
+            let relative = self.nodes[index].relative.clone();
+            let directory = self.nodes[index].kind == NodeKind::Directory;
+            // (already gone, error text): a remote NoSuchFile and a local
+            // NotFound mean the destination is no longer there to remove.
+            let result: std::result::Result<(), (bool, String)> = match self.direction {
+                Direction::Download if directory => fs::remove_dir(&local)
+                    .await
+                    .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+                Direction::Download => fs::remove_file(&local)
+                    .await
+                    .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string())),
+                Direction::Upload if directory => sftp
+                    .expect("upload discard checks the channel")
+                    .remove_dir(&remote)
+                    .await
+                    .map_err(|e| (missing_remote(&e), e.to_string())),
+                Direction::Upload => sftp
+                    .expect("upload discard checks the channel")
+                    .remove_file(&remote)
+                    .await
+                    .map_err(|e| (missing_remote(&e), e.to_string())),
+            };
+            match result {
+                Ok(()) => {
+                    self.nodes[index].created = false;
+                    if directory {
+                        outcome.directories += 1;
+                    } else {
+                        outcome.files += 1;
+                    }
+                }
+                // Already gone: the user or another program removed it; the
+                // task's own bookkeeping no longer owes a deletion.
+                Err((true, _)) => {
+                    self.nodes[index].created = false;
+                }
+                Err((_, error)) if outcome.failed.len() < 16 => {
+                    outcome.failed.push((relative, error));
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(outcome)
+    }
+
     /// Caller owns task scheduling and durable checkpoints. Notifications are
     /// synchronous metadata only; never copy payloads or block on UI decisions.
     pub async fn run(
@@ -917,17 +1040,7 @@ impl TreeTransfer {
                 );
             };
             let relative = self.nodes[index].relative.clone();
-            let mapped = if self.direction == Direction::Download && !relative.is_empty() {
-                if let Some(name) = &self.nodes[index].destination_name {
-                    relative
-                        .rsplit_once('/')
-                        .map_or_else(|| name.clone(), |(parent, _)| format!("{parent}/{name}"))
-                } else {
-                    relative.clone()
-                }
-            } else {
-                relative.clone()
-            };
+            let (mapped, local, remote) = self.destination(index)?;
             if !crate::local_path::supported_relative(&mapped) {
                 let node = &mut self.nodes[index];
                 node.state = NodeState::Failed;
@@ -937,20 +1050,6 @@ impl TreeTransfer {
                 }
                 notify(self, None);
                 continue;
-            }
-            let mut remote = remote_join(&self.remote, &relative);
-            let mut local = local_join(&self.local, &mapped);
-            if let Some(name) = &self.nodes[index].destination_name {
-                match self.direction {
-                    Direction::Upload => {
-                        let parent = remote.rsplit_once('/').ok_or(TreeError::InvalidPlan)?.0;
-                        remote = format!("{parent}/{name}");
-                    }
-                    Direction::Download if relative.is_empty() => {
-                        local = local.parent().ok_or(TreeError::InvalidPlan)?.join(name)
-                    }
-                    Direction::Download => {}
-                }
             }
             // A failed destination parent must not allow children to follow a
             // symlink or create contents outside this task's directory tree.
@@ -971,7 +1070,12 @@ impl TreeTransfer {
                 }
                 let node = &mut self.nodes[index];
                 match result {
-                    Ok(()) => node.state = NodeState::Complete,
+                    Ok(created) => {
+                        node.state = NodeState::Complete;
+                        // A directory made here is this task's own; one that
+                        // already existed (or a reused checkpoint) is not.
+                        node.created = created;
+                    }
                     Err(e) => {
                         node.state = NodeState::Failed;
                         node.error = Some(e.to_string());
@@ -1002,6 +1106,11 @@ impl TreeTransfer {
                 self.nodes[index].started = true;
                 self.nodes[index].size = p.total;
                 self.nodes[index].acknowledged = p.acknowledged;
+                // First progress means the destination opened: CreateNew
+                // proved it did not exist, so this task created it.
+                if matches!(mode, FileDisposition::CreateNew) {
+                    self.nodes[index].created = true;
+                }
                 notify(self, Some(index));
             };
             let result = match direction {
@@ -1069,23 +1178,27 @@ async fn ensure_directory(
     sftp: &SftpSession,
     local: &Path,
     remote: &str,
-) -> Result<()> {
+) -> Result<bool> {
     if direction == Direction::Download && !crate::local_path::supported(local) {
         return Err(TreeError::InvalidLocalPath);
     }
     match direction {
         Direction::Upload => match sftp.symlink_metadata(remote).await {
-            Ok(m) if m.is_dir() && !m.is_symlink() => Ok(()),
+            Ok(m) if m.is_dir() && !m.is_symlink() => Ok(false),
             Ok(_) => Err(TreeError::InvalidPlan),
             Err(RemoteError::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
-                Ok(sftp.create_dir(remote).await?)
+                sftp.create_dir(remote).await?;
+                Ok(true)
             }
             Err(e) => Err(e.into()),
         },
         Direction::Download => match fs::symlink_metadata(local).await {
-            Ok(m) if m.is_dir() && !m.is_symlink() => Ok(()),
+            Ok(m) if m.is_dir() && !m.is_symlink() => Ok(false),
             Ok(_) => Err(TreeError::InvalidPlan),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(fs::create_dir(local).await?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(local).await?;
+                Ok(true)
+            }
             Err(e) => Err(e.into()),
         },
     }
@@ -1106,6 +1219,7 @@ mod tests {
             destination_name: None,
             error: None,
             default_policy_pending: true,
+            created: false,
         }
     }
     fn plan() -> TreeTransfer {
@@ -1240,5 +1354,166 @@ mod tests {
         assert!(p.retry(1, ConflictDecision::Overwrite).is_err());
         p.version = 2;
         assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn old_checkpoints_without_the_created_flag_still_load() {
+        let mut p = plan();
+        p.nodes.push(TransferNode {
+            kind: NodeKind::File,
+            size: 10,
+            started: true,
+            acknowledged: 4,
+            ..directory("file")
+        });
+        let mut old = serde_json::to_value(&p).unwrap();
+        for node in old["nodes"].as_array_mut().unwrap() {
+            node.as_object_mut().unwrap().remove("created");
+        }
+        let loaded: TreeTransfer = serde_json::from_value(old).unwrap();
+        assert!(!loaded.nodes.iter().any(|n| n.created));
+        assert_eq!(loaded.stats().created, 0);
+    }
+
+    #[tokio::test]
+    async fn discard_created_removes_only_this_tasks_destinations_children_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target");
+        fs::create_dir(&root).await.unwrap();
+        fs::create_dir(root.join("nested")).await.unwrap();
+        for name in ["keep.txt", "other.txt"] {
+            fs::write(root.join(name), b"pre-existing").await.unwrap();
+        }
+        // "gone.txt" is booked as created but already removed elsewhere.
+        fs::write(root.join("nested").join("part.bin"), b"partial")
+            .await
+            .unwrap();
+        let mut p =
+            TreeTransfer::new(Direction::Download, root.clone(), "/fixture".into()).unwrap();
+        // The root and keep.txt existed before the task; the task made
+        // nested/ and nested/part.bin, and nothing else.
+        p.nodes.push(directory(""));
+        p.nodes[0].created = false;
+        p.nodes.push(directory("nested"));
+        p.nodes[1].created = true;
+        p.nodes.push(TransferNode {
+            kind: NodeKind::File,
+            size: 7,
+            started: true,
+            acknowledged: 3,
+            created: true,
+            ..directory("nested/part.bin")
+        });
+        p.nodes.push(TransferNode {
+            kind: NodeKind::File,
+            size: 12,
+            started: true,
+            acknowledged: 12,
+            decision: ConflictDecision::Overwrite,
+            state: NodeState::Complete,
+            ..directory("keep.txt")
+        });
+        p.nodes.push(TransferNode {
+            kind: NodeKind::File,
+            size: 11,
+            started: true,
+            acknowledged: 11,
+            state: NodeState::Complete,
+            ..directory("other.txt")
+        });
+        p.nodes.push(TransferNode {
+            kind: NodeKind::File,
+            size: 11,
+            created: true,
+            ..directory("gone.txt")
+        });
+        p.validate().unwrap();
+        assert_eq!(p.stats().created, 2);
+        let outcome = p.discard_created(None).await.unwrap();
+        assert_eq!(
+            outcome,
+            DiscardOutcome {
+                files: 1,
+                directories: 1,
+                failed: Vec::new()
+            }
+        );
+        assert!(
+            !root.join("nested").exists(),
+            "task-made directory goes after its child"
+        );
+        assert!(
+            root.join("keep.txt").exists(),
+            "explicit overwrite is not this task's file"
+        );
+        assert!(
+            root.join("other.txt").exists(),
+            "an untouched destination stays"
+        );
+        assert!(root.exists(), "a pre-existing root is never removed");
+        assert!(!root.join("gone.txt").exists());
+        assert_eq!(
+            p.stats().created,
+            0,
+            "removed or already-gone files no longer count"
+        );
+        // A second pass has nothing left to do.
+        assert_eq!(
+            p.discard_created(None).await.unwrap(),
+            DiscardOutcome::default()
+        );
+        // Uploads refuse to discard without the task's SFTP channel.
+        let mut upload = TreeTransfer::new(Direction::Upload, root, "/fixture".into()).unwrap();
+        upload.nodes.push(directory(""));
+        upload.nodes[0].created = true;
+        assert!(matches!(
+            upload.discard_created(None).await,
+            Err(TreeError::InvalidPlan)
+        ));
+    }
+
+    #[test]
+    fn destination_paths_apply_explicit_renames_like_the_transfer() {
+        let mut single = TreeTransfer::new(
+            Direction::Download,
+            PathBuf::from("/tmp/queue-fixture/file.txt"),
+            "/remote/file.txt".into(),
+        )
+        .unwrap();
+        single.nodes.push(TransferNode {
+            kind: NodeKind::File,
+            size: 1,
+            destination_name: Some("renamed.txt".into()),
+            ..directory("")
+        });
+        assert_eq!(
+            single.destination(0).unwrap(),
+            (
+                String::new(),
+                PathBuf::from("/tmp/queue-fixture/renamed.txt"),
+                "/remote/file.txt".to_owned()
+            )
+        );
+        let mut upload = TreeTransfer::new(
+            Direction::Upload,
+            PathBuf::from("/tmp/queue-fixture/src"),
+            "/remote/dst".into(),
+        )
+        .unwrap();
+        upload.nodes.push(directory(""));
+        upload.nodes.push(TransferNode {
+            kind: NodeKind::File,
+            size: 1,
+            destination_name: Some("renamed.txt".into()),
+            ..directory("nested/a.txt")
+        });
+        assert_eq!(
+            upload.destination(1).unwrap(),
+            (
+                "nested/a.txt".to_owned(),
+                PathBuf::from("/tmp/queue-fixture/src/nested/a.txt"),
+                "/remote/dst/nested/renamed.txt".to_owned()
+            )
+        );
     }
 }

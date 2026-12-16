@@ -3,6 +3,7 @@ import 'transfer_eta.dart';
 import 'local_file_actions.dart';
 import 'staging_cleanup.dart';
 import 'transfer_connections.dart';
+import 'queue_groups.dart';
 
 import 'dart:async';
 import 'dart:io';
@@ -14,15 +15,15 @@ import 'package:flutter/services.dart';
 import '../platform/android_file.dart';
 import '../platform/touch_shell.dart';
 import '../prototype/design.dart';
+import '../prototype/model.dart' show DemoFile;
 
 import '../run_log.dart';
 import '../src/rust/api.dart' as rust;
 import '../src/rust/transfers.dart' as jobs;
+import 'file_preview.dart' show openAsMimes, openCachedFileAs;
 import 'local_edit_launch.dart';
 import 'model.dart';
 import 'move_resolution.dart';
-import 'explorer_export.dart';
-import 'explorer_cache_cleanup.dart';
 import '../app_notice.dart';
 
 class LiveTransferQueue extends StatefulWidget {
@@ -36,7 +37,20 @@ class LiveTransferQueue extends StatefulWidget {
 class _LiveTransferQueueState extends State<LiveTransferQueue> {
   final selected = <String>{};
   String? expanded, anchor;
-  bool completedOpen = false, imagesOpen = true, editsOpen = true;
+  bool imagesOpen = true, editsOpen = true;
+
+  /// Whether a category shows its tasks. A hand toggle is remembered per
+  /// category for the session (the model owns the memory, so it survives pane
+  /// switches); otherwise "已完成" starts open and the rest closed, and
+  /// "进行中" is open exactly while it has tasks (it folds itself when the
+  /// last active task leaves, and opens again when the next one arrives).
+  bool groupOpen(QueueGroup group, int count) =>
+      m.queueSectionsOpen[group.name] ??
+      (group == QueueGroup.completed ||
+          (group == QueueGroup.active && count > 0));
+  void toggleGroup(QueueGroup group, int count) => setState(() {
+    m.queueSectionsOpen[group.name] = !groupOpen(group, count);
+  });
   LiveWorkbenchModel get m => widget.model;
 
   /// Last-activity stamps (microseconds) driving the dynamic section order:
@@ -297,11 +311,15 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
     await _openLocalDirectory(dir);
   }
 
-  /// Opens a local folder with the system; on the touch shell a folder the
-  /// system file manager cannot show (app-private) falls back to the
-  /// "本地文件" pane at that path.
+  /// Opens a local folder with the system; on the touch shell the "本地文件"
+  /// pane shows the folder directly — the phone has no desktop to reveal
+  /// into, and an app-private folder is invisible to every file manager.
   Future<void> _openLocalDirectory(String path) async {
-    if (touchShell && androidSafSupported) {
+    if (touchShell) {
+      if (mounted && !m.isClosing) m.showLocalFiles(path);
+      return;
+    }
+    if (androidSafSupported) {
       bool opened;
       try {
         opened = await openLocalUri(
@@ -326,11 +344,65 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
     if (!opened) throw StateError('系统未打开本地文件或目录');
   }
 
+  /// "打开文件" of a downloaded file. A suffix the app can classify opens
+  /// with its association; an unknown one never goes to the system's guess
+  /// (Android would hand it to the package installer): the touch shell asks
+  /// "打开为" (text / audio-video / package / other) and reuses the preview
+  /// opener's MIME candidates, Windows shows the system "打开方式" picker.
+  Future<void> _openLocalFile(String path) async {
+    if (unknownFileSuffix(path.split(RegExp(r'[\\/]')).last)) {
+      if (touchShell && androidSafSupported) {
+        final choice = await _chooseOpenAs(path);
+        if (choice == null || !mounted) return;
+        await openCachedFileAs(
+          path,
+          openAsMimes(choice, DemoFile('', path.split(RegExp(r'[\\/]')).last)),
+        );
+        return;
+      }
+      if (Platform.isWindows) {
+        await showSystemOpenWith(path);
+        return;
+      }
+    }
+    await _launchLocal(localFileUri(path));
+  }
+
+  /// The touch shell's "打开为" chooser for a file the system cannot
+  /// classify; null when dismissed.
+  Future<String?> _chooseOpenAs(String path) => showAppDialog<String>(
+    context: context,
+    builder: (dialog) => AlertDialog(
+      scrollable: true,
+      title: Text('打开为…'),
+      content: Text(
+        '不知道该用什么应用打开“${path.split(RegExp(r'[\\/]')).last}”。请选择一种类型：',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialog),
+          child: const Text('取消'),
+        ),
+        for (final (value, label) in const [
+          ('text', '文本文件'),
+          ('media', '音视频文件'),
+          ('package', '安装包'),
+          ('other', '其他'),
+        ])
+          TextButton(
+            key: ValueKey('queue-open-as-$value'),
+            onPressed: () => Navigator.pop(dialog, value),
+            child: Text(label),
+          ),
+      ],
+    ),
+  );
+
   bool _canOpenDownload(jobs.TransferTaskView task) =>
       !task.upload &&
       !task.busy &&
       task.sourceRemote == null &&
-      task.remoteTransport != 'explorer_snapshot' &&
+      task.remoteTransport != 'explorer_drag' &&
       (task.state == 'Complete' ||
           task.folder && task.state == 'CompleteWithSkips');
 
@@ -350,7 +422,7 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
     } else if (reveal) {
       await _revealFile(File(task.local));
     } else {
-      await _launchLocal(localFileUri(task.local));
+      await _openLocalFile(task.local);
     }
   }
 
@@ -377,35 +449,109 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
     return mine.reversed.toList();
   }
 
-  bool ended(jobs.TransferTaskView t) =>
-      ['Complete', 'CompleteWithSkips', 'Cancelled'].contains(t.state);
+  bool ended(jobs.TransferTaskView t) => groupEnded(transferGroup(t));
   bool uncertainMove(jobs.TransferTaskView t) =>
       t.remoteMovePhase == 'Intent' && !t.busy;
   String label(jobs.TransferTaskView t) {
-    if (t.remoteTransport == 'explorer_snapshot') {
-      if (t.state == 'ExportReady') return '源快照就绪 · 可拖出';
-      if (t.state == 'Complete') return '数据已交付 · 目标由Explorer确认';
+    if (t.remoteTransport == 'explorer_drag') {
+      return switch (t.state) {
+        'Scanning' => '正在枚举目录',
+        'Waiting' => '描述符就绪 · 等待放置',
+        'Running' => '交付中 · 资源管理器控制',
+        'Complete' => '已交付 · 目标由Explorer确认',
+        'Cancelled' => '已取消 · 目标由Explorer管理',
+        'Failed' => '交付失败',
+        _ => t.state,
+      };
     }
     if (t.remoteMovePhase == 'UserEnded') return '已人工结束 · 结果未判定';
     if (uncertainMove(t)) {
       return t.remoteOperation == 'relocate' ? '来源删除结果未确认' : '移动结果未确认';
     }
-    return switch (t.state) {
-      'Waiting' => '等待',
+    final base = switch (t.state) {
+      'Waiting' => '等待中',
       'Scanning' => '正在扫描',
       'Running' => '传输中',
       'Paused' => '已暂停',
-      'ExportReady' => '源快照就绪',
       'Failed' => '失败',
       'Partial' => '部分完成 / 待处理',
       'Complete' => '已完成',
-      'CompleteWithSkips' => '已结束 · 含跳过',
+      // Completed with skipped items is still completed; the badge icon and
+      // its tooltip carry the skipped count.
+      'CompleteWithSkips' => '已完成',
       'Cancelled' => '已取消',
-      'Stopping' => '正在停止并保存',
+      'Stopping' => '正在停止',
       'Cleaning' => '检查 / 清理暂存',
       'RetiringSource' => '清理已复制来源',
       _ => t.state,
     };
+    if (t.state == 'Cancelled' && t.discarded > 0) {
+      return '$base · 已删除 ${t.discarded} 个文件';
+    }
+    return base;
+  }
+
+  /// The status icon before the name: one glyph per state so a waiting task
+  /// reads as waiting inside 进行中, a completed-with-skips task carries a
+  /// badge, and the tooltip spells out what the glyph means.
+  (IconData, IconData?, String) statusIcon(jobs.TransferTaskView t) {
+    if (t.state == 'CompleteWithSkips') {
+      return (
+        Icons.check_circle_outline,
+        Icons.redo,
+        '已完成 · 跳过 ${t.skipped} 项',
+      );
+    }
+    if (t.state == 'Cancelled' && t.discarded > 0) {
+      return (
+        Icons.cancel_outlined,
+        Icons.delete_outline,
+        '已取消 · 已删除 ${t.discarded} 个文件',
+      );
+    }
+    return switch (t.state) {
+      'Waiting' => (Icons.hourglass_empty, null, '等待中'),
+      'Scanning' => (Icons.manage_search, null, '正在扫描'),
+      'Running' => (Icons.sync, null, '传输中'),
+      'Stopping' => (Icons.sync, null, '正在停止'),
+      'Paused' => (Icons.pause_circle_outline, null, '已暂停'),
+      'Failed' || 'Partial' => (Icons.error_outline, null, '失败'),
+      'Complete' => (Icons.check_circle_outline, null, '已完成'),
+      'Cancelled' => (Icons.cancel_outlined, null, '已取消'),
+      'Cleaning' => (Icons.cleaning_services_outlined, null, '检查 / 清理暂存'),
+      'RetiringSource' => (Icons.cleaning_services_outlined, null, '清理已复制来源'),
+      _ => (Icons.help_outline, null, t.state),
+    };
+  }
+
+  Widget _statusGlyph(jobs.TransferTaskView t, Color color) {
+    final (icon, badge, tip) = statusIcon(t);
+    return Tooltip(
+      message: tip,
+      child: SizedBox(
+        width: 14,
+        height: 14,
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Icon(icon, size: 13, color: color),
+            if (badge != null)
+              Positioned(
+                right: -4,
+                bottom: -3,
+                child: Container(
+                  padding: const EdgeInsets.all(1),
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).colorScheme.surface,
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(badge, size: 8, color: color),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
   }
 
   String bytes(int n) => n < 1024
@@ -465,24 +611,212 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
     }
   }
 
+  /// "全部重试" of the 失败 category: every failed task retries its failed
+  /// items (a relocate continues its source retirement); an unconfirmed move
+  /// result is never resent, and one task's refusal (no connected session)
+  /// does not stop the others — the first failure is reported at the end.
+  Future<void> _retryAll(List<jobs.TransferTaskView> failed) async {
+    Object? failure;
+    var unchecked = 0;
+    for (final t in failed) {
+      if (t.busy) continue;
+      if (uncertainMove(t)) {
+        unchecked++;
+        continue;
+      }
+      try {
+        await action(
+          t,
+          t.remoteOperation == 'relocate' && t.sourceDeletionsTotal != null
+              ? 'continue'
+              : 'retry',
+        );
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    if (unchecked > 0 && mounted) {
+      notice(
+        context,
+        '$unchecked 个移动结果未确认，请单独检查；未重发',
+        level: AppNoticeLevel.warning,
+      );
+    }
+    if (failure != null) throw failure;
+  }
+
+  /// The tasks a menu or header command applies to: the whole selection when
+  /// the clicked task is part of it, otherwise that one task.
+  List<jobs.TransferTaskView> selectionFor(jobs.TransferTaskView t) {
+    if (!selected.contains(t.id)) return [t];
+    return tasks.where((x) => selected.contains(x.id)).toList();
+  }
+
+  /// Cancel ends tasks for good: the core deletes every destination the task
+  /// created (partially downloaded local files, uploaded remote files and
+  /// their directories; never a file that existed before). A task that
+  /// already moved bytes — or is big enough to, or is a server-to-server move
+  /// — asks first and names the deletion; a small task that moved nothing
+  /// cancels directly. Pause keeps the transferred part for a resume.
+  /// Returns whether the cancel was issued (a declined confirmation issues
+  /// nothing).
+  Future<bool> cancelTasks(List<jobs.TransferTaskView> targets) async {
+    if (targets.isEmpty) return false;
+    if (targets.any(cancelNeedsConfirmation)) {
+      final created = targets.fold(0, (sum, t) => sum + t.createdFiles);
+      final confirmed = await confirm(
+        context,
+        '取消 ${targets.length} 个任务并删除已传输的文件？',
+        '将停止传输并删除本任务已产生的文件：本地已下载的部分文件、远端已上传的文件或临时文件'
+            '${created > 0 ? '（本任务已创建 $created 个文件）' : ''}。只删除本任务创建的文件，不改动其他文件。'
+            '如需保留已传部分以便续传，请改用“暂停”。跨服务器移动已经确认删除的来源不会恢复；未知删除须单独检查，不能重发。',
+        accept: '取消并删除',
+        danger: true,
+      );
+      if (!confirmed || !mounted) return false;
+    }
+    var issued = false;
+    for (final t in targets.where((t) => !ended(t))) {
+      if (mounted) await action(t, 'cancel');
+      issued = true;
+    }
+    return issued;
+  }
+
+  /// "移除记录" of a menu selection. A failed task keeps its checkpoint until
+  /// it is cancelled, so those cancel first — which also deletes the files the
+  /// task created, after the usual confirmation — and only then go; an ended
+  /// record simply drops.
+  Future<void> removeRecords(List<jobs.TransferTaskView> targets) async {
+    final pending = targets.where((t) => !ended(t)).toList();
+    if (pending.isNotEmpty && !await cancelTasks(pending)) return;
+    if (mounted) await m.removeTransferTasks(targets);
+  }
+
+  /// The connected original session of a terminal paste task; its SFTP panel
+  /// locates or deletes the uploaded files. Never another host, never a
+  /// connection of our own.
+  LiveTerminalSession? _pasteSession(jobs.TransferTaskView t) =>
+      chooseTransferConnection(
+        m.sessions.cast<LiveTerminalSession>(),
+        focus: m.focus as LiveTerminalSession?,
+        hostId: t.hostId,
+        preferredId: t.terminalId,
+        preferredGeneration: t.terminalGeneration,
+      );
+
+  /// A finished terminal paste whose remote destination can be located: the
+  /// whole task succeeded (a skipped item means a same-named file existed
+  /// before and was left alone, so there is nothing of this task's to find).
+  bool _canLocateUploaded(jobs.TransferTaskView t) =>
+      terminalPaste(t) &&
+      t.sourceRemote == null &&
+      transferGroup(t) == QueueGroup.completed &&
+      !t.busy;
+
+  /// A finished terminal paste whose uploaded destination can be deleted from
+  /// the queue: only a task that wrote every item — one that skipped a
+  /// same-named file leaves a destination the task never created, which must
+  /// not go with "删除已上传文件".
+  bool _canDeleteUploaded(jobs.TransferTaskView t) =>
+      _canLocateUploaded(t) && t.state == 'Complete' && t.skipped == 0;
+
+  /// "定位文件" of a finished terminal paste: the SFTP panel of the task's own
+  /// connected session navigates to the uploaded file and selects it.
+  Future<void> locateUploaded(jobs.TransferTaskView t) async {
+    if (!_operations.add(t.id)) return;
+    if (mounted) setState(() {});
+    try {
+      if (!_canLocateUploaded(t)) {
+        throw StateError('只有已完成的终端粘贴任务可以定位已上传的文件');
+      }
+      final s = _pasteSession(t);
+      if (s == null || !s.controller.connected) {
+        throw StateError('请先手动连接原主机，再定位已上传的文件；不会自动连接');
+      }
+      await m.locateTerminalPath(s, t.remote);
+    } finally {
+      _operations.remove(t.id);
+      if (mounted) setState(() {});
+    }
+  }
+
+  /// "删除已上传文件" of finished terminal paste tasks (one or many): after a
+  /// confirmation naming every destination, each task's own connected session
+  /// deletes what the task uploaded through the SFTP panel's batched delete,
+  /// then the records whose files actually went are removed. A destination
+  /// the server refused keeps its record and is reported.
+  Future<void> deleteUploaded(List<jobs.TransferTaskView> targets) async {
+    final list = targets.where(_canDeleteUploaded).toList();
+    if (list.isEmpty) return;
+    final bySession = <LiveTerminalSession, List<jobs.TransferTaskView>>{};
+    for (final t in list) {
+      final s = _pasteSession(t);
+      if (s == null || !s.controller.connected) {
+        throw StateError('请先手动连接原主机，再删除已上传的文件；不会自动连接');
+      }
+      bySession.putIfAbsent(s, () => []).add(t);
+    }
+    final paths = list.map((t) => t.remote).toList();
+    final confirmed = await confirm(
+      context,
+      list.length > 1
+          ? '删除 ${list.length} 个任务已上传的文件？'
+          : '删除已上传的“${list.single.name}”？',
+      '将通过原会话永久删除这些远端文件：\n${paths.take(8).join('\n')}${paths.length > 8 ? '\n…等共 ${paths.length} 项' : ''}\n'
+      '此操作不可撤销，不会移入回收站；删除后移除对应的任务记录。',
+      accept: '删除并移除记录',
+      danger: true,
+    );
+    if (!confirmed || !mounted) return;
+    final removed = <jobs.TransferTaskView>[];
+    final refused = <String>[];
+    for (final entry in bySession.entries) {
+      final result = await m.deleteRemotePaths(
+        entry.key,
+        entry.value.map((t) => t.remote).toList(),
+      );
+      final gone = result.succeeded.toSet();
+      removed.addAll(entry.value.where((t) => gone.contains(t.remote)));
+      refused.addAll(result.failed.map((failure) => failure.path));
+    }
+    if (removed.isNotEmpty) await m.removeTransferTasks(removed);
+    if (!mounted) return;
+    if (refused.isEmpty) {
+      notice(
+        context,
+        '已删除 ${removed.length} 个已上传文件并移除记录',
+        level: AppNoticeLevel.success,
+      );
+    } else {
+      notice(
+        context,
+        '删除了 ${removed.length} 个已上传文件，${refused.length} 项未能删除（记录已保留）：${refused.take(3).join('、')}${refused.length > 3 ? '…' : ''}',
+        level: AppNoticeLevel.warning,
+      );
+    }
+  }
+
   Future<void> batch(String command) async {
     final list = tasks
         .where(
           (t) =>
               selected.contains(t.id) &&
-              !ended(t) &&
-              (command == 'cancel' || t.state != 'ExportReady'),
+              (command == 'cancel' || command == 'remove'
+                  ? true
+                  : !ended(t) &&
+                        // Explorer-paced drag-outs are never paused/continued.
+                        (command != 'pause' &&
+                                command != 'continue' &&
+                                command != 'retry' ||
+                            t.remoteTransport != 'explorer_drag')),
         )
         .toList();
-    if (command == 'cancel' &&
-        !await confirm(
-          context,
-          '取消 ${list.length} 个任务？',
-          '只停止剩余工作，保留已成功和已写入的数据。跨服务器移动已经确认删除的来源不会恢复；未知删除须单独检查，不能重发。',
-          accept: '取消任务',
-        )) {
+    if (command == 'cancel') {
+      await cancelTasks(list);
       return;
     }
+    if (command == 'remove') return run(m.removeTransferTasks(list));
     var unchecked = 0;
     for (final t in list) {
       if (uncertainMove(t) && (command == 'continue' || command == 'retry')) {
@@ -531,70 +865,142 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
     setState(() {});
   }
 
+  /// The task menu follows the task's category (and acts on the whole
+  /// selection when the task is part of one): 进行中 → 暂停/取消 (等待中 →
+  /// 取消 only), 已暂停 → 继续/取消, 失败 → 重试/取消并清理, 已完成 →
+  /// 打开文件/打开所在位置/移除记录, 已取消 → 移除记录/重新开始. Right-click
+  /// on the desktop; a long-press on the touch shell.
+  ///
+  /// A terminal paste's upload (marked 终端粘贴) is an ordinary task in the
+  /// same categories, with its own operations: no pause or cross-session
+  /// continue (the paste waits for the task), 进行中 → 取消, 已完成 → 定位文件/
+  /// 删除已上传文件/移除记录, 失败 → 重试/移除记录.
   Future<void> menu(Offset at, jobs.TransferTaskView t) async {
     if (!selected.contains(t.id)) select(t);
-    final command = await showMenu<String>(
-      context: context,
-      position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx, at.dy),
-      items: [
+    final count = selectionFor(t).length;
+    final many = count > 1 ? '（$count 个）' : '';
+    final group = transferGroup(t);
+    final paste = terminalPaste(t) && t.sourceRemote == null;
+    final deletable = selectionFor(t).where(_canDeleteUploaded).toList();
+    final items = <PopupMenuEntry<String>>[
+      if (uncertainMove(t))
+        DeskMenuItem(
+          value: 'inspect-move',
+          child: Text(
+            t.remoteOperation == 'relocate' ? '检查未确认的来源删除…' : '检查未确认移动…',
+          ),
+        ),
+      if (t.remoteTransport == 'explorer_drag' && m.hasPendingExternalDelivery)
+        const DeskMenuItem(
+          value: 'end-explorer',
+          child: Text('结束所有Explorer交付…'),
+        ),
+      if (group == QueueGroup.active) ...[
+        // A shell-paced drag cannot be paused; Explorer owns its progress.
+        if (!paste &&
+            !transferWaiting(t) &&
+            t.remoteTransport != 'explorer_drag')
+          DeskMenuItem(value: 'pause', child: Text('暂停$many')),
+        if (!paste &&
+            !t.busy &&
+            !uncertainMove(t) &&
+            t.remoteTransport != 'explorer_drag')
+          const DeskMenuItem(
+            value: 'choose-connections',
+            child: Text('选择连接继续此任务…'),
+          ),
+        DeskMenuItem(value: 'cancel', child: Text('取消$many')),
+      ],
+      if (group == QueueGroup.paused) ...[
+        if (!uncertainMove(t))
+          DeskMenuItem(value: 'continue', child: Text('继续$many')),
+        if (!paste &&
+            !t.busy &&
+            !uncertainMove(t) &&
+            t.remoteTransport != 'explorer_drag')
+          const DeskMenuItem(
+            value: 'choose-connections',
+            child: Text('选择连接继续此任务…'),
+          ),
+        DeskMenuItem(value: 'cancel', child: Text('取消$many')),
+      ],
+      if (group == QueueGroup.failed) ...[
+        if (!uncertainMove(t))
+          DeskMenuItem(value: 'retry', child: Text('重试$many')),
+        if (t.conflicts > 0 && !t.busy)
+          const DeskMenuItem(value: 'conflicts', child: Text('处理本任务同名冲突…')),
+        if (paste)
+          DeskMenuItem(value: 'remove', child: Text('移除记录$many'))
+        else
+          DeskMenuItem(value: 'cancel', child: Text('取消并清理$many')),
+      ],
+      if (group == QueueGroup.completed) ...[
         if (_canOpenDownload(t)) ...[
           DeskMenuItem(
             value: 'open-local',
             child: Text(t.folder ? '打开目录' : '打开文件'),
           ),
           if (!t.folder)
-            const DeskMenuItem(value: 'reveal-local', child: Text('打开所在文件夹')),
+            const DeskMenuItem(value: 'reveal-local', child: Text('打开所在位置')),
         ],
-        if (t.remoteTransport == 'explorer_snapshot' &&
-            m.hasPendingExternalDelivery)
-          const DeskMenuItem(
-            value: 'end-explorer',
-            child: Text('结束所有Explorer交付…'),
-          ),
-        if (uncertainMove(t))
+        if (_canLocateUploaded(t))
+          const DeskMenuItem(value: 'locate-remote', child: Text('定位文件')),
+        if (deletable.isNotEmpty)
           DeskMenuItem(
-            value: 'inspect-move',
+            value: 'delete-uploaded',
             child: Text(
-              t.remoteOperation == 'relocate' ? '检查未确认的来源删除…' : '检查未确认移动…',
+              deletable.length > 1
+                  ? '删除已上传文件（${deletable.length} 个）'
+                  : '删除已上传文件',
             ),
           ),
-        const DeskMenuItem(value: 'pause', child: Text('暂停选中任务')),
-        const DeskMenuItem(value: 'continue', child: Text('继续选中任务')),
-        const DeskMenuItem(value: 'retry', child: Text('重试选中任务失败项目')),
-        if (!t.busy &&
-            !ended(t) &&
-            !uncertainMove(t) &&
-            t.state != 'ExportReady')
-          const DeskMenuItem(
-            value: 'choose-connections',
-            child: Text('选择连接继续此任务…'),
-          ),
-        if (t.conflicts > 0 && !t.busy)
-          const DeskMenuItem(value: 'conflicts', child: Text('处理本任务同名冲突…')),
-        const DeskMenuItem(value: 'cancel', child: Text('取消选中任务')),
+        DeskMenuItem(value: 'remove', child: Text('移除记录$many')),
       ],
+      if (group == QueueGroup.cancelled) ...[
+        DeskMenuItem(value: 'remove', child: Text('移除记录$many')),
+        if (count == 1 &&
+            t.sourceRemote == null &&
+            t.remoteTransport != 'explorer_drag')
+          const DeskMenuItem(value: 'restart', child: Text('重新开始')),
+      ],
+    ];
+    final command = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx, at.dy),
+      items: items,
     );
-    if (command != null && mounted) {
-      if (command == 'open-local' || command == 'reveal-local') {
+    if (command == null || !mounted) return;
+    final targets = selectionFor(t);
+    switch (command) {
+      case 'open-local' || 'reveal-local':
         await _openDownload(t, reveal: command == 'reveal-local');
-      } else if (command == 'end-explorer') {
+      case 'end-explorer':
         if (await confirm(
           context,
           '结束所有当前Explorer交付？',
-          '停止源读取，保留未完成源快照和队列检查点。Explorer已写入的目标文件由其自行管理，不删除远端来源。',
+          '停止源读取，正在交付的任务记为已取消。Explorer已写入的目标文件由其自行管理，不删除远端来源，也不留下本机副本。',
           accept: '结束交付',
         )) {
           await m.endExplorerDeliveries();
         }
-      } else if (command == 'inspect-move') {
+      case 'inspect-move':
         await inspectMove(t);
-      } else if (command == 'choose-connections') {
+      case 'choose-connections':
         await chooseConnections(t);
-      } else if (command == 'conflicts') {
+      case 'conflicts':
         await resolveBatch(t);
-      } else {
+      case 'cancel':
+        await cancelTasks(targets);
+      case 'locate-remote':
+        await locateUploaded(t);
+      case 'delete-uploaded':
+        await deleteUploaded(deletable);
+      case 'remove':
+        await removeRecords(targets);
+      case 'restart':
+        await m.restartTransfer(t);
+      default:
         await batch(command);
-      }
     }
   }
 
@@ -707,9 +1113,14 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (t.remoteTransport == 'explorer_snapshot')
+        if (t.remoteTransport == 'explorer_drag')
           const Text(
-            '这是远端下载源快照。暂停/继续保留已确认偏移；就绪后可将任务拖到Explorer。交付结束不等于外部目标已落盘，目标冲突和部分文件由Explorer管理。',
+            '拖出到Windows资源管理器的虚拟文件：放置前只提供名称和大小，内容由资源管理器按需拉取并边下载边落盘；进度和取消在资源管理器的复制对话框中，这里不能暂停。本应用不产生本机副本。',
+            style: TextStyle(fontSize: 10),
+          ),
+        if (terminalPaste(t))
+          const Text(
+            '来源：终端粘贴 · 剪贴板文件按原名上传到该会话当前的SFTP目录；完成后路径填入终端，不会自动执行。',
             style: TextStyle(fontSize: 10),
           ),
         if (t.remoteOperation == 'move')
@@ -720,7 +1131,9 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
             style: const TextStyle(fontSize: 10),
           ),
         SelectableText(
-          t.sourceRemote == null
+          t.remoteTransport == 'explorer_drag'
+              ? '→ Windows资源管理器（虚拟文件）\n↓ ${t.remote}'
+              : t.sourceRemote == null
               ? '${t.local}\n${t.upload ? '↑' : '↓'} ${t.remote}'
               : '${t.remoteOperation == 'move'
                     ? '远端移动'
@@ -802,10 +1215,15 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
         : '${bytes(speed.round())}/s · ${transferEta(rate?.remainingSeconds)}';
     final blocked = _operations.contains(t.id) || t.state == 'Stopping';
     final error = t.state == 'Failed' || t.state == 'Partial';
+    // A terminal paste's upload: marked here, grouped like any other task.
+    final paste = terminalPaste(t) && t.sourceRemote == null;
+    final uploaded = _canLocateUploaded(t);
     final color = error
         ? Desk.danger
         : t.state == 'Complete'
         ? Desk.accent
+        : t.state == 'Cancelled'
+        ? Theme.of(context).colorScheme.outline
         : Theme.of(context).colorScheme.primary;
     final progress = t.total == null || t.total == 0
         ? null
@@ -817,6 +1235,11 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
           behavior: HitTestBehavior.opaque,
           onTap: () => select(t),
           onSecondaryTapDown: (d) => run(menu(d.globalPosition, t)),
+          // Touch shell: no right-click; a long-press on one task opens the
+          // same state menu the desktop's right-click gives it.
+          onLongPressStart: touchShell
+              ? (d) => run(menu(d.globalPosition, t))
+              : null,
           child: Container(
             constraints: BoxConstraints(
               minHeight: 38 + MediaQuery.textScalerOf(context).scale(14),
@@ -837,19 +1260,31 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
                       ),
                       size: 14,
                     ),
-                    Icon(
-                      (t.remoteOperation == 'move' ||
-                              t.remoteOperation == 'relocate')
-                          ? Icons.drive_file_move_outlined
-                          : t.sourceRemote != null
-                          ? Icons.copy
-                          : t.upload
-                          ? Icons.north_east
-                          : Icons.south_west,
-                      size: 13,
-                      color: color,
-                    ),
-                    const SizedBox(width: 4),
+                    if (paste)
+                      Tooltip(
+                        message: '终端粘贴 · 剪贴板文件上传到会话当前的SFTP目录',
+                        child: Icon(
+                          Icons.content_paste_outlined,
+                          size: 13,
+                          color: color,
+                        ),
+                      )
+                    else
+                      Icon(
+                        (t.remoteOperation == 'move' ||
+                                t.remoteOperation == 'relocate')
+                            ? Icons.drive_file_move_outlined
+                            : t.sourceRemote != null
+                            ? Icons.copy
+                            : t.upload
+                            ? Icons.north_east
+                            : Icons.south_west,
+                        size: 13,
+                        color: color,
+                      ),
+                    const SizedBox(width: 2),
+                    _statusGlyph(t, color),
+                    const SizedBox(width: 3),
                     Expanded(
                       child: Text(
                         t.name,
@@ -869,16 +1304,27 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
                       if (!t.folder)
                         Tool(
                           Icons.folder_open,
-                          '打开所在文件夹',
+                          '打开所在位置',
                           () => run(_openDownload(t, reveal: true)),
                           size: 13,
                         ),
                     ],
-                    if (t.upload && !ended(t) && t.state != 'ExportReady')
+                    if (t.upload && !ended(t) && !(paste && error))
                       Tool(
                         Icons.close,
                         '取消上传',
-                        blocked ? null : () => run(action(t, 'cancel')),
+                        blocked ? null : () => run(cancelTasks([t])),
+                        size: 13,
+                      ),
+                    // Explorer paces a drag-out: no pause/continue here, and
+                    // cancelling the copy belongs to the Explorer window.
+                    if (t.remoteTransport == 'explorer_drag' && !ended(t))
+                      Tool(
+                        Icons.info_outline,
+                        t.state == 'Running'
+                            ? '进度与取消在资源管理器的复制对话框中；如需停止请使用右键菜单取消任务'
+                            : '请在资源管理器窗口中取消',
+                        null,
                         size: 13,
                       ),
                     if (uncertainMove(t))
@@ -890,7 +1336,12 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
                         blocked ? null : () => run(inspectMove(t)),
                         size: 13,
                       )
-                    else if (!ended(t) && t.state != 'ExportReady')
+                    // A terminal paste is never paused from its row (a
+                    // failed one retries instead of continuing); a paused
+                    // one — after a disconnect — still continues.
+                    else if (!ended(t) &&
+                        t.remoteTransport != 'explorer_drag' &&
+                        !(paste && (t.busy || error)))
                       Tool(
                         t.busy ? Icons.pause : Icons.play_arrow,
                         t.busy ? '暂停任务' : '继续任务',
@@ -900,6 +1351,35 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
                                   run(action(t, t.busy ? 'pause' : 'continue')),
                         size: 13,
                       ),
+                    if (paste && error) ...[
+                      Tool(
+                        Icons.refresh,
+                        '重试',
+                        blocked ? null : () => run(action(t, 'retry')),
+                        size: 13,
+                      ),
+                      Tool(
+                        Icons.playlist_remove,
+                        '移除记录',
+                        blocked ? null : () => run(removeRecords([t])),
+                        size: 13,
+                      ),
+                    ],
+                    if (uploaded) ...[
+                      Tool(
+                        Icons.folder_open,
+                        '定位文件',
+                        blocked ? null : () => run(locateUploaded(t)),
+                        size: 13,
+                      ),
+                      if (_canDeleteUploaded(t))
+                        Tool(
+                          Icons.delete_outline,
+                          '删除已上传文件',
+                          blocked ? null : () => run(deleteUploaded([t])),
+                          size: 13,
+                        ),
+                    ],
                   ],
                 ),
                 Padding(
@@ -971,11 +1451,7 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
         if (expanded == t.id) details(t),
       ],
     );
-    return t.remoteTransport == 'explorer_snapshot' &&
-            t.state == 'ExportReady' &&
-            !t.busy
-        ? ExplorerReadySnapshotDrag(model: m, task: t.id, child: result)
-        : result;
+    return result;
   }
 
   /// A transfer that just hit same-name conflicts asks for a decision by
@@ -1018,13 +1494,13 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
     final list = tasks;
     selected.removeWhere((id) => !list.any((t) => t.id == id));
     _scheduleConflictPrompt(list);
-    final activity = list
-        .where((t) => !ended(t) && !['Partial', 'Failed'].contains(t.state))
-        .toList();
-    final errors = list
-        .where((t) => ['Partial', 'Failed'].contains(t.state))
-        .toList();
-    final done = list.where(ended).toList();
+    // Five categories in a fixed order; every task is in exactly one.
+    final byGroup = <QueueGroup, List<jobs.TransferTaskView>>{
+      for (final group in QueueGroup.values)
+        group: list.where((t) => transferGroup(t) == group).toList(),
+    };
+    final activity = byGroup[QueueGroup.active]!;
+    final errors = byGroup[QueueGroup.failed]!;
     final edits = m.localEdits.sessions
         .where((s) => s.status != LocalEditStatus.closed)
         .toList()
@@ -1085,30 +1561,49 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
         if (editsOpen) ...edits,
       ],
     ];
-    final transferRows = <Object>[
-      if (activity.isNotEmpty) ...[
-        SectionHeading('活动与等待 · ${activity.length}'),
-        ...activity,
-      ],
-      if (errors.isNotEmpty) ...[
-        SectionHeading('需要处理 · ${errors.length}'),
-        ...errors,
-      ],
-      if (done.isNotEmpty) ...[
-        InkWell(
-          onTap: () => setState(() => completedOpen = !completedOpen),
-          child: SectionHeading(
-            '${completedOpen ? '▾' : '▸'} 已结束 · ${done.length}',
-            trailing: Tool(
-              Icons.playlist_remove,
-              '清理已结束任务',
-              () => run(m.clearEndedTasks()),
-              size: 14,
-            ),
+    // Category headers: 进行中 always shows (folded when it has nothing, so
+    // the queue keeps its shape), the other four only while they hold tasks.
+    // Each is collapsible; a hand toggle is remembered for the session.
+    Widget heading(QueueGroup group, List<jobs.TransferTaskView> tasks) {
+      final open = groupOpen(group, tasks.length);
+      return InkWell(
+        key: ValueKey('queue-group-${group.name}'),
+        onTap: () => toggleGroup(group, tasks.length),
+        child: SectionHeading(
+          groupTitle(group, tasks.length, open: open),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (group == QueueGroup.failed && tasks.isNotEmpty)
+                Tool(
+                  Icons.refresh,
+                  '全部重试',
+                  () => run(_retryAll(tasks)),
+                  size: 14,
+                ),
+              if (groupEnded(group) && tasks.isNotEmpty)
+                Tool(
+                  Icons.playlist_remove,
+                  '清理${groupLabel(group)}记录',
+                  () => run(m.removeTransferTasks(tasks)),
+                  size: 14,
+                ),
+            ],
           ),
         ),
-        if (completedOpen) ...done,
-      ],
+      );
+    }
+
+    final transferRows = <Object>[
+      heading(QueueGroup.active, activity),
+      if (groupOpen(QueueGroup.active, activity.length)) ...activity,
+      for (final group in QueueGroup.values.where(
+        (g) => g != QueueGroup.active,
+      ))
+        if (byGroup[group]!.isNotEmpty) ...[
+          heading(group, byGroup[group]!),
+          if (groupOpen(group, byGroup[group]!.length)) ...byGroup[group]!,
+        ],
     ];
     // Most recently active category first; ties keep the default order
     // (images, edits, transfers) so the panel never flickers on equal stamps.
@@ -1144,12 +1639,6 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
                         : Theme.of(context).hintColor,
                   ),
                 ),
-              ),
-              Tool(
-                Icons.folder_delete_outlined,
-                '清理孤立导出副本',
-                () => run(showExplorerCacheCleanup(context, m)),
-                size: 15,
               ),
               Tool(
                 Icons.cleaning_services_outlined,

@@ -344,6 +344,7 @@ mod tests {
                     destination_name: None,
                     error: None,
                     default_policy_pending: true,
+                    created: false,
                 })
                 .collect(),
             stages: vec![StagingPhase::Absent; 513],

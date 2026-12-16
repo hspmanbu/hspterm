@@ -7,7 +7,8 @@ use hspterm_ssh_core::{
     bandwidth::BandwidthLimiter,
     task_scheduler::TaskScheduler,
     tree_transfer::{
-        ConflictDecision, Direction, NodeKind, NodeState, TreeOutcome, TreeStats, TreeTransfer,
+        ConflictDecision, Direction, DiscardOutcome, NodeKind, NodeState, TreeOutcome, TreeStats,
+        TreeTransfer,
     },
 };
 use hspterm_storage_sync::{
@@ -31,7 +32,6 @@ use zeroize::Zeroizing;
 
 mod checkpoints;
 pub(crate) mod explorer;
-pub(crate) mod export_cleanup;
 pub(crate) mod reconnect;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +90,19 @@ struct Header {
     default_conflict: DefaultConflict,
     #[serde(default)]
     export_name: Option<String>,
+    /// Task origin marker; see [`TransferTaskView::origin`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
+}
+/// The one origin a local transfer task can carry besides the explicit file
+/// panels: clipboard files a terminal paste uploaded into the session's SFTP
+/// directory.
+pub(crate) const TERMINAL_PASTE: &str = "terminal_paste";
+fn check_origin(origin: Option<&str>) -> Result<()> {
+    match origin {
+        None | Some(TERMINAL_PASTE) => Ok(()),
+        Some(_) => bail!("任务来源无效"),
+    }
 }
 #[derive(Clone)]
 pub struct TransferActiveFile {
@@ -126,6 +139,16 @@ pub struct TransferTaskView {
     pub failed: u32,
     pub conflicts: u32,
     pub skipped: u32,
+    /// Files whose destination this task created so far; a cancel deletes
+    /// exactly these (plus the directories made for them).
+    pub created_files: u32,
+    /// Files a cancel actually removed from this task's created destinations.
+    pub discarded: u32,
+    /// Where the task came from, when not an explicit file transfer:
+    /// `"terminal_paste"` for clipboard files uploaded by a terminal paste.
+    /// The queue groups and acts on it like any upload; the label tells the
+    /// two apart.
+    pub origin: Option<String>,
     pub acknowledged: u64,
     pub total: Option<u64>,
     pub current: Option<String>,
@@ -153,19 +176,19 @@ struct Runtime {
     active_files: Vec<TransferActiveFile>,
     run_version: u64,
     reconnect_candidate: bool,
+    /// Files a cancel removed from this task's created destinations.
+    discarded: u32,
 }
 struct Job {
     data: Mutex<Runtime>,
     finished: watch::Sender<u64>,
     channels: crate::transfer_channels::Channels,
-    export_slot: Mutex<Option<hspterm_storage_sync::export_cache::ExportSlot>>,
-    export_readers: std::sync::atomic::AtomicUsize,
-    export_scan_only: AtomicBool,
-    export_lease: Mutex<Option<explorer::Lease>>,
 }
 struct Registry {
     loaded: bool,
     jobs: Vec<Arc<Job>>,
+    /// Windows virtual drag-outs: shell-paced, never checkpointed or cached.
+    drags: Vec<Arc<explorer::Drag>>,
     scheduler: TaskScheduler,
     upload: BandwidthLimiter,
     download: BandwidthLimiter,
@@ -177,6 +200,7 @@ fn registry() -> &'static Mutex<Registry> {
         Mutex::new(Registry {
             loaded: false,
             jobs: Vec::new(),
+            drags: Vec::new(),
             scheduler: TaskScheduler::default(),
             upload: BandwidthLimiter::default(),
             download: BandwidthLimiter::default(),
@@ -261,6 +285,9 @@ fn view(job: &Job) -> TransferTaskView {
         failed: stats.failed as u32,
         conflicts: stats.conflicts as u32,
         skipped: stats.skipped as u32,
+        created_files: stats.created as u32,
+        discarded: data.discarded,
+        origin: h.origin.clone(),
         acknowledged: stats.acknowledged,
         total: data
             .stats
@@ -329,6 +356,7 @@ fn load(id: &str) -> Result<(Header, Option<TreeTransfer>)> {
     {
         bail!("任务检查点格式或版本无效");
     }
+    check_origin(header.origin.as_deref())?;
     if let Some(plan) = &plan {
         plan.validate()?;
         if plan.local != header.local
@@ -394,10 +422,6 @@ fn remove(id: &str) -> Result<()> {
 fn new_job(header: Header, terminal_id: Option<u32>, plan: Option<&TreeTransfer>) -> Arc<Job> {
     let (finished, _) = watch::channel(0);
     Arc::new(Job {
-        export_slot: Default::default(),
-        export_readers: Default::default(),
-        export_scan_only: AtomicBool::new(false),
-        export_lease: Default::default(),
         channels: Default::default(),
         data: Mutex::new(Runtime {
             header,
@@ -413,6 +437,7 @@ fn new_job(header: Header, terminal_id: Option<u32>, plan: Option<&TreeTransfer>
             active_files: Vec::new(),
             run_version: 0,
             reconnect_candidate: false,
+            discarded: 0,
         }),
         finished,
     })
@@ -504,10 +529,14 @@ fn restore(registry: &mut Registry) -> Result<()> {
     let mut jobs = Vec::new();
     for id in ids {
         let (mut header, plan) = load(&id)?;
+        if header.export_name.is_some() {
+            // Older builds cached whole trees for Explorer drag-out. Such a
+            // task cannot continue; retire its private copy with the entry.
+            explorer::retire_legacy_cache(&header.local)?;
+            remove(&id)?;
+            continue;
+        }
         if header.state.ended() {
-            if header.export_name.is_some() {
-                explorer::retire_cache(&header.local)?;
-            }
             remove(&id)?;
             continue;
         }
@@ -526,29 +555,31 @@ fn restore(registry: &mut Registry) -> Result<()> {
 }
 pub(crate) fn switch_vault<T>(action: impl FnOnce() -> Result<T>) -> Result<T> {
     let mut state = registry().lock();
+    if explorer::has_active(&state) {
+        bail!("请先完成或结束Explorer拖出，再切换配置库");
+    }
     if state
         .jobs
         .iter()
-        .any(|j| j.export_readers.load(Ordering::Acquire) != 0)
+        .any(|j| j.data.lock().busy || !j.channels.is_empty())
     {
-        bail!("请先完成或结束Explorer交付，再切换配置库");
-    }
-    if state.jobs.iter().any(|j| {
-        j.data.lock().busy
-            || !j.channels.is_empty()
-            || j.export_readers.load(Ordering::Acquire) != 0
-    }) {
         bail!("请先暂停活动传输并完成子通道本机收尾，再切换配置库");
     }
     let result = crate::remote_transfers::switch_vault(action)?;
     state.jobs.clear();
+    explorer::clear(&mut state);
     state.loaded = false;
     Ok(result)
 }
 pub(crate) fn list() -> Result<Vec<TransferTaskView>> {
     let mut state = registry().lock();
     restore(&mut state)?;
-    Ok(state.jobs.iter().map(|j| view(j)).collect())
+    Ok(state
+        .jobs
+        .iter()
+        .map(|j| view(j))
+        .chain(explorer::views(&state))
+        .collect())
 }
 fn job_by_id(state: &Registry, id: &str) -> Result<Arc<Job>> {
     state
@@ -573,8 +604,10 @@ pub(crate) fn enqueue(
     local: String,
     remote: String,
     upload: bool,
+    origin: Option<&str>,
 ) -> Result<String> {
     let local = PathBuf::from(local);
+    check_origin(origin)?;
     if !local.is_absolute() || !remote.starts_with('/') || remote.contains('\0') {
         bail!("传输需要绝对本地与远端路径");
     }
@@ -595,6 +628,7 @@ pub(crate) fn enqueue(
         rename_conflicts: false,
         default_conflict: state.settings.default_conflict,
         export_name: None,
+        origin: origin.map(str::to_owned),
     };
     save(&header, None)?;
     let id = header.id.clone();
@@ -647,11 +681,42 @@ fn launch(registry: &Registry, job: Arc<Job>, connection: Connection) {
             }
             Err(_) => {
                 let worker_job = job.clone();
+                let handle = tokio::runtime::Handle::current();
                 tokio::task::spawn_blocking(move || {
                     if !worker_job.channels.is_empty() {
                         bail!("传输子通道仍在收尾，未确认取消；请保留原任务或先断开关联SSH");
                     }
-                    let (mut h, plan) = load(&worker_job.data.lock().header.id)?;
+                    let (mut h, mut plan) = load(&worker_job.data.lock().header.id)?;
+                    // A resume cancelled before its own run opened a channel
+                    // may still own destinations from an earlier run: they go
+                    // the same way a run removes them, through a fresh channel
+                    // of this task when it uploads (a dead SSH leaves them,
+                    // and the record says so).
+                    let mut discarded = None;
+                    if worker_job.data.lock().requested == Some(State::Cancelled)
+                        && h.export_name.is_none()
+                        && let Some(p) = plan.as_mut()
+                        && p.nodes.iter().any(|n| n.created)
+                    {
+                        let fresh = CancellationToken::new();
+                        let channel = if h.upload && check_connection(&connection).is_ok() {
+                            handle
+                                .block_on(worker_job.channels.open(
+                                    &connection.session,
+                                    connection.generation,
+                                    &fresh,
+                                ))
+                                .ok()
+                        } else {
+                            None
+                        };
+                        if h.upload && channel.is_none() {
+                            h.error =
+                                Some("已取消；原SSH未连接，未能删除本任务已上传的文件".into());
+                        }
+                        discarded = handle.block_on(p.discard_created(channel.as_deref())).ok();
+                        handle.block_on(worker_job.channels.retire())?;
+                    }
                     h.state = worker_job.data.lock().requested.unwrap_or(State::Paused);
                     if h.state == State::Cancelled
                         && h.export_name.is_none()
@@ -661,7 +726,18 @@ fn launch(registry: &Registry, job: Arc<Job>, connection: Connection) {
                     } else {
                         save(&h, plan.as_ref())?;
                     }
-                    worker_job.data.lock().header = h;
+                    let mut data = worker_job.data.lock();
+                    if let Some(discard) = discarded {
+                        data.discarded = discard.files as u32;
+                        if !discard.failed.is_empty() {
+                            h.error = Some(discard_report(
+                                discard.files,
+                                discard.directories,
+                                &discard.failed,
+                            ));
+                        }
+                    }
+                    data.header = h;
                     Ok(())
                 })
                 .await
@@ -725,14 +801,11 @@ fn update_stats(
 async fn run(job: Arc<Job>, connection: Connection, limiter: BandwidthLimiter) -> Result<()> {
     let id = job.data.lock().header.id.clone();
     let (mut header, mut plan) = load(&id)?;
-    if header.export_name.is_some() {
-        explorer::ensure_slot(&job, &header.local)?;
-    }
     let stop = job.data.lock().stop.clone();
-    let result: Result<TreeOutcome> = async {
+    let result: Result<(TreeOutcome, Option<DiscardOutcome>)> = async {
         check_connection(&connection)?;
         let mut sftp = tokio::select! { biased;
-            _ = stop.cancelled() => return Ok(TreeOutcome::Paused),
+            _ = stop.cancelled() => return Ok((TreeOutcome::Paused, None)),
             result = job.channels.open(&connection.session, connection.generation, &stop) => result?,
         };
         let work: Result<TreeOutcome> = async {
@@ -752,7 +825,7 @@ async fn run(job: Arc<Job>, connection: Connection, limiter: BandwidthLimiter) -
                     header.remote.clone(),
                     &sftp,
                     &stop,
-                    if header.export_name.is_some() { hspterm_ssh_core::explorer_manifest::MAX_ENTRIES } else { hspterm_ssh_core::tree_transfer::MAX_ENTRIES },
+                    hspterm_ssh_core::tree_transfer::MAX_ENTRIES,
                     |count| {
                         if last.elapsed() >= Duration::from_millis(100) {
                             job.data.lock().discovered = count as u32;
@@ -767,13 +840,6 @@ async fn run(job: Arc<Job>, connection: Connection, limiter: BandwidthLimiter) -
                         return Ok(TreeOutcome::Paused);
                     }
                     Err(error) => return Err(error.into()),
-                }
-            }
-            if let Some(name) = &header.export_name {
-                let p = plan.as_ref().context("Explorer源清单缺失")?;
-                explorer::validate_inventory(name, p)?;
-                if job.export_scan_only.load(Ordering::Acquire) {
-                    return Ok(TreeOutcome::Paused);
                 }
             }
             if !header.rescan.is_empty() {
@@ -956,22 +1022,42 @@ async fn run(job: Arc<Job>, connection: Connection, limiter: BandwidthLimiter) -
             Ok(outcome)
         }
         .await;
+        // Cancel semantics: the user ended this task for good, so every
+        // destination it created goes now, while the task's own channel is
+        // still open. A pause keeps them for the resume. A dead channel (the
+        // usual reason to cancel) leaves the files; the failures are reported
+        // on the record instead of hiding the others.
+        let discard = if matches!(work, Ok(TreeOutcome::Paused))
+            && stop.is_cancelled()
+            && header.export_name.is_none()
+            && job.data.lock().requested == Some(State::Cancelled)
+        {
+            match plan.as_mut() {
+                Some(p) => p.discard_created(Some(&sftp)).await.ok(),
+                None => None,
+            }
+        } else {
+            None
+        };
         let closed = sftp.close().await;
         if let Ok(outcome) = work {
             if !stop.is_cancelled() {
                 closed.context("释放传输子通道失败")?;
             }
-            Ok(outcome)
+            Ok((outcome, discard))
         } else {
-            work
+            work.map(|outcome| (outcome, None))
         }
     }
     .await;
+    let (result, discard) = match result {
+        Ok((outcome, discard)) => (Ok(outcome), discard),
+        Err(error) => (Err(error), None),
+    };
     if let Some(p) = &plan {
         update(&job, p, None);
     }
     header.state = match result {
-        Ok(TreeOutcome::Complete) if header.export_name.is_some() => State::ExportReady,
         Ok(TreeOutcome::Complete) => State::Complete,
         Ok(TreeOutcome::CompleteWithSkips) => State::CompleteWithSkips,
         Ok(TreeOutcome::Partial) => State::Partial,
@@ -988,6 +1074,16 @@ async fn run(job: Arc<Job>, connection: Connection, limiter: BandwidthLimiter) -
         } else if !header.state.ended() && check_connection(&connection).is_err() {
             data.reconnect_candidate = true;
         }
+        if let Some(discard) = discard {
+            data.discarded = discard.files as u32;
+            if !discard.failed.is_empty() {
+                header.error = Some(discard_report(
+                    discard.files,
+                    discard.directories,
+                    &discard.failed,
+                ));
+            }
+        }
     }
     if header.state.ended() && header.export_name.is_none() && job.channels.is_empty() {
         remove(&id)?;
@@ -997,20 +1093,60 @@ async fn run(job: Arc<Job>, connection: Connection, limiter: BandwidthLimiter) -
     job.data.lock().header = header;
     Ok(())
 }
-pub(crate) async fn stop(id: String, cancel: bool) -> Result<()> {
-    stop_inner(id, cancel, false).await
+/// The user-facing outcome of a cancel's cleanup: what was removed and, when
+/// some destinations survived, which ones (bounded, so one stuck directory
+/// cannot flood the record).
+fn discard_report(files: usize, directories: usize, failed: &[(String, String)]) -> String {
+    let mut report = format!("已取消并删除本任务创建的 {files} 个文件");
+    if directories > 0 {
+        report.push_str(&format!("、{directories} 个目录"));
+    }
+    report.push_str(&format!("；另有 {} 项未能删除", failed.len()));
+    for (path, error) in failed.iter().take(3) {
+        report.push_str(&format!("：{path}（{error}）"));
+    }
+    if failed.len() > 3 {
+        report.push('…');
+    }
+    report
 }
-async fn stop_inner(id: String, cancel: bool, reconnect: bool) -> Result<()> {
+pub(crate) async fn stop(id: String, cancel: bool) -> Result<()> {
+    stop_inner(id, cancel, false, None).await
+}
+/// Cancel with the task's own connection: a task that is not running (paused,
+/// failed, waiting after a restore) still owns the destinations an earlier run
+/// created, and removing an upload's remote files needs an SFTP channel.
+pub(crate) async fn cancel_with_connection(id: String, connection: Connection) -> Result<()> {
+    stop_inner(id, true, false, Some(connection)).await
+}
+fn created_destinations(plan: Option<&TreeTransfer>) -> bool {
+    plan.is_some_and(|p| p.nodes.iter().any(|n| n.created))
+}
+async fn stop_inner(
+    id: String,
+    cancel: bool,
+    reconnect: bool,
+    connection: Option<Connection>,
+) -> Result<()> {
     let job = {
         let state = registry().lock();
-        job_by_id(&state, &id)?
+        match job_by_id(&state, &id) {
+            Ok(job) => Some(job),
+            Err(error) => {
+                if !explorer::is_drag(&state, &id) {
+                    return Err(error);
+                }
+                None
+            }
+        }
+    };
+    let Some(job) = job else {
+        // A shell-paced drag: pausing is meaningless, cancelling ends it.
+        return explorer::stop(&id, !cancel).await;
     };
     let mut finished = job.finished.subscribe();
     let active = {
         let mut data = job.data.lock();
-        if cancel && let Some(lease) = job.export_lease.lock().as_ref() {
-            lease.stop.cancel();
-        }
         if reconnect {
             data.reconnect_candidate |= data.busy && data.requested.is_none();
         } else {
@@ -1042,32 +1178,103 @@ async fn stop_inner(id: String, cancel: bool, reconnect: bool) -> Result<()> {
         if !job.channels.is_empty() {
             bail!("传输子通道仍在收尾，未确认取消；请保留原任务或先断开关联SSH");
         }
-        let job = job.clone();
-        tokio::task::spawn_blocking(move || {
+        // Not running: fence the record like a run (busy + requested) so no
+        // resume, retry or second cancel interleaves with the cleanup, then
+        // remove the created destinations, then publish Cancelled. Any
+        // failure before that releases the fence and leaves the task as it
+        // was: the user cancels again once the connection is back.
+        let fence = job.clone();
+        // Captured as a plain fact: the blocking closure must not take the
+        // connection, which the cleanup below opens its channel through.
+        let has_connection = connection.is_some();
+        let mut plan = tokio::task::spawn_blocking(move || -> Result<Option<TreeTransfer>> {
             let _registry = registry().lock();
-            let mut data = job.data.lock();
+            let mut data = fence.data.lock();
             if data.busy {
                 bail!("任务状态已改变，请重试取消");
             }
-            if !job.channels.is_empty() {
+            if !fence.channels.is_empty() {
                 bail!("传输子通道仍在收尾，未确认取消；请保留原任务或先断开关联SSH");
             }
-            if data.header.export_name.is_some() {
-                let (_, plan) = load(&data.header.id)?;
-                let mut header = data.header.clone();
-                header.state = State::Cancelled;
-                save(&header, plan.as_ref())?;
-            } else {
-                remove(&data.header.id)?;
+            let (header, plan) = load(&data.header.id)?;
+            if header.upload && created_destinations(plan.as_ref()) && !has_connection {
+                bail!("请先连接原主机再取消，以删除本任务已上传的文件");
             }
-            data.header.state = State::Cancelled;
-            Ok::<_, anyhow::Error>(())
+            data.busy = true;
+            data.requested = Some(State::Cancelled);
+            data.run_version += 1;
+            Ok(plan)
         })
         .await??;
+        let settle = job.clone();
+        let attempt: Result<()> = async {
+            let upload = plan
+                .as_ref()
+                .is_some_and(|p| p.direction == Direction::Upload);
+            let created = created_destinations(plan.as_ref());
+            // The channel opens inside the supervised work: supervise first
+            // retires whatever IO the task already owns, which would close a
+            // channel opened before it. Afterwards it retires this channel
+            // again, before the record is settled below.
+            let discarded = match (plan.as_mut(), connection.as_ref()) {
+                (Some(p), Some(connection)) if upload && created => {
+                    let batch = job.channels.batch();
+                    let stop = CancellationToken::new();
+                    batch
+                        .supervise(async {
+                            let channel = batch
+                                .open(&connection.session, connection.generation, &stop)
+                                .await?;
+                            p.discard_created(Some(channel.as_ref()))
+                                .await
+                                .map_err(anyhow::Error::from)
+                        })
+                        .await
+                        .ok()
+                }
+                (Some(p), _) => p.discard_created(None).await.ok(),
+                (None, _) => None,
+            };
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let _registry = registry().lock();
+                let mut data = settle.data.lock();
+                if !data.busy || data.requested != Some(State::Cancelled) {
+                    bail!("任务状态已改变，请重试取消");
+                }
+                if !settle.channels.is_empty() {
+                    bail!("传输子通道仍在收尾，未确认取消；请保留原任务或先断开关联SSH");
+                }
+                let (mut header, _plan) = load(&data.header.id)?;
+                header.state = State::Cancelled;
+                header.error = discarded
+                    .as_ref()
+                    .filter(|d| !d.failed.is_empty())
+                    .map(|d| discard_report(d.files, d.directories, &d.failed));
+                // A cancelled task is history only; its checkpoint goes the
+                // way a finished run's does.
+                remove(&header.id)?;
+                data.discarded = discarded.map_or(0, |d| d.files as u32);
+                data.header = header;
+                data.busy = false;
+                data.requested = None;
+                settle.finished.send_replace(data.run_version);
+                Ok(())
+            })
+            .await?
+        }
+        .await;
+        if let Err(error) = attempt {
+            let mut data = job.data.lock();
+            data.busy = false;
+            data.requested = None;
+            job.finished.send_replace(data.run_version);
+            return Err(error);
+        }
     }
     Ok(())
 }
 pub(crate) async fn stop_terminal(terminal_id: u32) -> Result<()> {
+    explorer::stop_terminal(terminal_id).await;
     let ids: Vec<_> = registry()
         .lock()
         .jobs
@@ -1079,7 +1286,7 @@ pub(crate) async fn stop_terminal(terminal_id: u32) -> Result<()> {
         .collect();
     let mut first_error = None;
     for id in ids {
-        if let Err(error) = stop_inner(id, false, true).await {
+        if let Err(error) = stop_inner(id, false, true, None).await {
             first_error.get_or_insert(error);
         }
     }
@@ -1120,6 +1327,9 @@ pub(crate) fn resume(
     let mut state = registry().lock();
     restore(&mut state)?;
     check_connection(&connection)?;
+    if explorer::is_drag(&state, &id) {
+        bail!("Explorer拖出下载不能继续；请重新从文件列表拖出");
+    }
     let job = job_by_id(&state, &id)?;
     {
         let data = job.data.lock();
@@ -1131,17 +1341,6 @@ pub(crate) fn resume(
         }
     }
     let (mut header, mut plan) = load(&id)?;
-    if header.export_name.is_some() {
-        explorer::check_resume_lease(&job, &connection)?;
-        if rename.is_some() || !matches!(decision.as_str(), "continue" | "retry") {
-            bail!("Explorer冻结清单只允许继续或重试原文件；请重新拖出以改变清单");
-        }
-        if header.state == State::ExportReady {
-            bail!("源快照已就绪，请从任务条目拖到Explorer继续交付");
-        }
-        explorer::ensure_slot(&job, &header.local)?;
-        job.export_scan_only.store(false, Ordering::Release);
-    }
     if decision != "continue" {
         let conflicts_only = matches!(
             decision.as_str(),
@@ -1269,12 +1468,89 @@ pub(crate) fn failures(id: String, offset: u32, limit: u32) -> Result<Vec<Transf
         .collect())
 }
 pub(crate) fn clear_ended() {
-    registry().lock().jobs.retain(|j| {
+    let mut state = registry().lock();
+    state.jobs.retain(|j| {
         let data = j.data.lock();
-        data.busy
-            || !data.header.state.ended()
-            || !j.channels.is_empty()
-            || j.export_readers.load(Ordering::Acquire) != 0
-            || j.export_slot.lock().is_some()
+        data.busy || !data.header.state.ended() || !j.channels.is_empty()
     });
+    explorer::retain_active(&mut state);
+}
+/// Drops one ended record from the queue. The same conditions as
+/// [`clear_ended`] apply per task; an unfinished or busy task, or one whose
+/// IO is still retiring, keeps its record. Checkpoints were already removed
+/// when the task ended, so nothing on disk or on the server is touched.
+pub(crate) fn remove_task(id: &str) -> Result<()> {
+    let mut state = registry().lock();
+    if explorer::is_drag(&state, id) {
+        return explorer::remove_ended(&mut state, id);
+    }
+    let job = job_by_id(&state, id)?;
+    {
+        let data = job.data.lock();
+        if data.busy || !data.header.state.ended() || !job.channels.is_empty() {
+            bail!("只能移除已结束且没有在用资源的任务记录");
+        }
+    }
+    state.jobs.retain(|j| !Arc::ptr_eq(j, &job));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(origin: Option<&str>) -> Header {
+        Header {
+            version: 1,
+            id: "task-marker-fixture".into(),
+            target: Target {
+                host_id: "host-fixture".into(),
+                address: "fixture.invalid".into(),
+                port: 22,
+                username: "fixture".into(),
+                fingerprint: "fixture-fingerprint".into(),
+            },
+            local: std::env::temp_dir().join("hspterm-marker-fixture"),
+            remote: "/marker-fixture".into(),
+            upload: true,
+            state: State::Complete,
+            error: None,
+            rescan: vec![],
+            rename_conflicts: false,
+            default_conflict: DefaultConflict::Ask,
+            export_name: None,
+            origin: origin.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn origin_marker_round_trips_and_only_the_terminal_paste_is_accepted() {
+        assert!(check_origin(None).is_ok());
+        assert!(check_origin(Some(TERMINAL_PASTE)).is_ok());
+        for other in ["image_upload", "", "terminal_paste "] {
+            assert!(check_origin(Some(other)).is_err(), "{other:?}");
+        }
+        // A terminal paste's checkpoint keeps its marker; a panel task's
+        // checkpoint stays as before (no field at all), and an old record
+        // without one still decodes as a plain task.
+        let marked = serde_json::to_vec(&header(Some(TERMINAL_PASTE))).unwrap();
+        assert!(String::from_utf8_lossy(&marked).contains(TERMINAL_PASTE));
+        let restored: Header = serde_json::from_slice(&marked).unwrap();
+        assert_eq!(restored.origin.as_deref(), Some(TERMINAL_PASTE));
+        assert_eq!(
+            view(&new_job(restored, None, None)).origin.as_deref(),
+            Some(TERMINAL_PASTE)
+        );
+        let plain = serde_json::to_vec(&header(None)).unwrap();
+        assert!(!String::from_utf8_lossy(&plain).contains("\"origin\""));
+        let restored: Header = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(restored.origin, None);
+        assert_eq!(view(&new_job(restored, None, None)).origin, None);
+        // A marker the queue does not know is refused before it is restored.
+        let mut forged: serde_json::Value = serde_json::from_slice(&marked).unwrap();
+        forged["origin"] = "image_upload".into();
+        let forged = serde_json::to_vec(&forged).unwrap();
+        let restored: Header = serde_json::from_slice(&forged).unwrap();
+        assert!(check_origin(restored.origin.as_deref()).is_err());
+    }
 }

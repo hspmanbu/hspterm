@@ -52,6 +52,12 @@ class _ResolutionModel extends QueueFixture {
   }
 }
 
+/// Opens a folded category so its rows build.
+Future<void> openGroup(WidgetTester tester, String group) async {
+  await tester.tap(find.byKey(ValueKey('queue-group-$group')));
+  await tester.pumpAndSettle();
+}
+
 Future<void> _mount(
   WidgetTester tester,
   _ResolutionModel m, {
@@ -81,6 +87,11 @@ Future<void> _mount(
       ),
     ),
   );
+  // Uncertain moves are failures: the 失败 category starts folded, so the
+  // user opens it before the task's label and inspection tool are in view.
+  await tester.pumpAndSettle();
+  expect(find.text('▸ 失败 · 1'), findsOneWidget);
+  await tester.tap(find.byKey(const ValueKey('queue-group-failed')));
   await tester.pumpAndSettle();
   expect(find.text(relocate ? '来源删除结果未确认' : '移动结果未确认'), findsOneWidget);
   expect(find.byTooltip('继续任务'), findsNothing);
@@ -138,6 +149,7 @@ void main() {
           home: Scaffold(body: LiveTransferQueue(model: m)),
         ),
       );
+      await openGroup(tester, 'failed');
       await tester.tap(find.byTooltip('检查未确认移动'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
@@ -177,6 +189,7 @@ void main() {
         home: Scaffold(body: LiveTransferQueue(model: m)),
       ),
     );
+    await openGroup(tester, 'failed');
     await tester.tap(find.byTooltip('检查未确认移动'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
@@ -262,6 +275,7 @@ void main() {
           home: Scaffold(body: LiveTransferQueue(model: m)),
         ),
       );
+      await openGroup(tester, 'failed');
       await tester.tap(find.byTooltip('检查未确认移动'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
@@ -303,6 +317,9 @@ void main() {
           ),
         ),
       );
+      // The failed group stayed open from _mount's hand toggle; the paused
+      // one still starts folded.
+      await openGroup(tester, 'paused');
       await tester.tap(find.byKey(const ValueKey('live-transfer-task-0')));
       await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
       await tester.tap(find.byKey(const ValueKey('live-transfer-task-1')));
@@ -340,8 +357,8 @@ void main() {
           ),
         ),
       );
-      await tester.tap(find.textContaining('已结束'));
-      await tester.pumpAndSettle();
+      // A user-ended move is a cancelled record: 已取消 opens on request.
+      await openGroup(tester, 'cancelled');
       expect(find.text('已人工结束 · 结果未判定'), findsOneWidget);
       expect(find.text('已完成'), findsNothing);
       await tester.pumpWidget(const SizedBox());

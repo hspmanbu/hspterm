@@ -144,12 +144,22 @@ abstract class LocalStorageBackend {
   /// document inside a tree (null at the tree root).
   Future<List<LocalEntry>> list(LocalDirectory directory);
   Future<LocalEntry?> createDirectory(LocalDirectory parent, String name);
+  Future<LocalEntry?> createFile(LocalDirectory parent, String name);
   Future<LocalEntry?> rename(
     LocalDirectory parent,
     LocalEntry entry,
     String name,
   );
   Future<void> delete(LocalEntry entry);
+
+  /// Copies [entry] into [destination] (a directory the panel shows), or
+  /// moves it there with [move]. Name conflicts are the caller's check;
+  /// a target that cannot take the entry throws a StateError saying why.
+  Future<void> transferEntry(
+    LocalEntry entry,
+    LocalDirectory destination, {
+    required bool move,
+  });
 
   /// Filesystem path the Rust core reads for an upload: the entry's own
   /// when readable, else null (the caller copies it to the cache first).
@@ -173,7 +183,7 @@ class MemoryLocalStorage implements LocalStorageBackend {
   MemoryLocalStorage() {
     for (final root in [
       LocalRoot(id: 'app', name: '应用内部存储', kind: LocalRootKind.app),
-      LocalRoot(id: 'demo', name: '内部存储/Download', kind: LocalRootKind.tree),
+      LocalRoot(id: 'demo', name: '手机内部存储/Download', kind: LocalRootKind.tree),
     ]) {
       _roots.add(root);
       _entries['${root.id}/'] = [
@@ -261,9 +271,87 @@ class MemoryLocalStorage implements LocalStorageBackend {
   }
 
   @override
+  Future<LocalEntry?> createFile(LocalDirectory parent, String name) async {
+    final list = _entries.putIfAbsent(
+      '${parent.root.id}/${parent.relative}',
+      () => [],
+    );
+    if (list.any((e) => e.name == name)) throw StateError('“$name”已存在');
+    final entry = LocalEntry(
+      name: name,
+      directory: false,
+      size: 0,
+      modifiedMillis: DateTime.now().millisecondsSinceEpoch,
+    );
+    list.add(entry);
+    return entry;
+  }
+
+  @override
+  Future<void> transferEntry(
+    LocalEntry entry,
+    LocalDirectory destination, {
+    required bool move,
+  }) async {
+    if ((_entries['${destination.root.id}/${destination.relative}'] ?? const [])
+        .any((e) => e.name == entry.name)) {
+      throw StateError('目标已存在“${entry.name}”');
+    }
+    _copyInto(entry, destination);
+    if (move) _detach(entry);
+  }
+
+  /// Removes exactly [entry] — the one in its original list, found by
+  /// identity — and a folder's children, leaving a copy of the same name
+  /// elsewhere alone (unlike the demo [delete], which goes by name).
+  void _detach(LocalEntry entry) {
+    for (final item in _entries.entries) {
+      if (item.value.remove(entry)) {
+        _entries.remove('${item.key}/${entry.name}');
+        return;
+      }
+    }
+  }
+
+  /// Copies [entry] (a folder with its contents) under [destination].
+  void _copyInto(LocalEntry entry, LocalDirectory destination) {
+    _entries
+        .putIfAbsent('${destination.root.id}/${destination.relative}', () => [])
+        .add(
+          LocalEntry(
+            name: entry.name,
+            directory: entry.directory,
+            size: entry.size,
+            modifiedMillis: entry.modifiedMillis,
+            mime: entry.mime,
+            path: entry.path,
+            uri: entry.uri,
+          ),
+        );
+    if (!entry.directory) return;
+    final inside = LocalDirectory(
+      destination.root,
+      [destination.relative, entry.name].where((s) => s.isNotEmpty).join('/'),
+    );
+    for (final child in _childrenOf(entry)) {
+      _copyInto(child, inside);
+    }
+  }
+
+  /// The entries listed inside the folder [entry] (by identity).
+  List<LocalEntry> _childrenOf(LocalEntry entry) {
+    for (final item in _entries.entries) {
+      if (item.value.contains(entry)) {
+        return List.of(_entries['${item.key}/${entry.name}'] ?? const []);
+      }
+    }
+    return const [];
+  }
+
+  @override
   Future<void> delete(LocalEntry entry) async {
     for (final list in _entries.values) {
-      list.removeWhere((e) => e.name == entry.name);
+      list.removeWhere((e) => identical(e, entry) || e.name == entry.name);
     }
     _entries.removeWhere((key, _) => key.endsWith('/${entry.name}'));
   }
@@ -295,8 +383,9 @@ class PlatformLocalStorage implements LocalStorageBackend {
   static const appDirectoryName = 'HSPTerm';
 
   /// Root id and name of the shared storage under "所有文件访问权限".
+  /// "手机内部存储" tells it apart from the app's own storage at a glance.
   static const storageRootId = 'storage';
-  static const storageRootName = '内部存储';
+  static const storageRootName = '手机内部存储';
 
   /// Name of the cache subdirectory uploads of URI-only documents copy
   /// through (`<cache>/local-upload`); cleared at every start.
@@ -489,6 +578,149 @@ class PlatformLocalStorage implements LocalStorageBackend {
     if (path == null) return null;
     final directory = Directory('$path/$name')..createSync();
     return LocalEntry(name: name, directory: true, path: directory.path);
+  }
+
+  @override
+  Future<LocalEntry?> createFile(LocalDirectory parent, String name) async {
+    final tree = parent.root.uri;
+    if (tree != null && androidSafSupported) {
+      // A SAF directory takes new documents only as a stream: an empty
+      // cache file is the source.
+      final empty = File(
+        '${Directory.systemTemp.createTempSync('hspterm-new-').path}/$name',
+      )..writeAsStringSync('');
+      try {
+        await writeAndroidTreeDocument(
+          tree,
+          parent: parent.parentUri,
+          sourcePath: empty.path,
+          name: name,
+          mime: 'text/plain',
+        );
+        // The provider's display name comes back, not a document URI; the
+        // listing that follows shows the new document.
+        return LocalEntry(name: name, directory: false, uri: null);
+      } on PlatformException catch (error) {
+        throw StateError(androidFileError(error));
+      } finally {
+        try {
+          empty.parent.deleteSync(recursive: true);
+        } on FileSystemException {
+          // The system cleans the cache.
+        }
+      }
+    }
+    final path = parent.path;
+    if (path == null) return null;
+    final file = File('$path/$name');
+    try {
+      file.createSync(exclusive: true);
+    } on FileSystemException catch (error) {
+      throw StateError(
+        error.osError?.errorCode == 17 ? '“$name”已存在' : '无法新建文件：$error',
+      );
+    }
+    return LocalEntry(
+      name: name,
+      directory: false,
+      path: file.path,
+      size: 0,
+      modifiedMillis: DateTime.now().millisecondsSinceEpoch,
+    );
+  }
+
+  @override
+  Future<void> transferEntry(
+    LocalEntry entry,
+    LocalDirectory destination, {
+    required bool move,
+  }) async {
+    final tree = destination.root.uri;
+    if (tree != null && androidSafSupported) {
+      // Into an authorized directory: the provider streams a readable file
+      // in; folders cannot be written whole through the tree API.
+      if (entry.directory) {
+        throw StateError('文件夹“${entry.name}”无法放入授权目录；请选择应用内部存储或手机内部存储');
+      }
+      final source = directPath(entry) ?? await copyToCache(entry);
+      final temporary = directPath(entry) == null;
+      try {
+        await writeAndroidTreeDocument(
+          tree,
+          parent: destination.parentUri,
+          sourcePath: source,
+          name: entry.name,
+          mime: entry.mime,
+        );
+      } on PlatformException catch (error) {
+        throw StateError(androidFileError(error));
+      } finally {
+        if (temporary) _deleteQuietly(source);
+      }
+      if (move) await delete(entry);
+      return;
+    }
+    final target = destination.path == null
+        ? null
+        : '${destination.path}/${entry.name}';
+    if (target == null) {
+      throw StateError('此目录只能通过系统授权访问，无法粘贴到这里');
+    }
+    if (FileSystemEntity.typeSync(target) != FileSystemEntityType.notFound) {
+      throw StateError('目标已存在“${entry.name}”');
+    }
+    // A document the app cannot read by path (scoped storage) goes through
+    // a cache copy of its URI.
+    final readable = directPath(entry);
+    if (readable == null) {
+      if (entry.directory) {
+        throw StateError('文件夹“${entry.name}”只能通过授权目录读取，无法整体复制；请进入后选择文件');
+      }
+      final cached = await copyToCache(entry);
+      try {
+        await File(cached).copy(target);
+      } finally {
+        _deleteQuietly(cached);
+      }
+      if (move) await delete(entry);
+      return;
+    }
+    if (entry.directory) {
+      await _copyTree(Directory(readable), Directory(target));
+      if (move) Directory(readable).deleteSync(recursive: true);
+      return;
+    }
+    if (move) {
+      try {
+        await File(readable).rename(target);
+        return;
+      } on FileSystemException {
+        // Another volume: copy, then drop the source.
+      }
+    }
+    await File(readable).copy(target);
+    if (move) File(readable).deleteSync();
+  }
+
+  static Future<void> _copyTree(Directory source, Directory target) async {
+    await target.create(recursive: true);
+    await for (final entity in source.list(followLinks: false)) {
+      final name = entity.uri.pathSegments.where((s) => s.isNotEmpty).last;
+      if (entity is Directory) {
+        await _copyTree(entity, Directory('${target.path}/$name'));
+      } else if (entity is File) {
+        await entity.copy('${target.path}/$name');
+      }
+    }
+  }
+
+  static void _deleteQuietly(String path) {
+    try {
+      final file = File(path);
+      if (file.existsSync()) file.deleteSync();
+    } on FileSystemException {
+      // The system cleans the cache.
+    }
   }
 
   @override
