@@ -149,9 +149,13 @@ val hsptermCargoBuild = tasks.register<HsptermCargoBuildTask>("cargoBuildAndroid
     toolchainEnv.set(
         mapOf(
             "CARGO_TARGET_${envTarget}_LINKER" to hsptermClang.path,
-            "CC_${hsptermRustTarget}" to hsptermClang.path,
-            "CXX_${hsptermRustTarget}" to "${hsptermClang.path}++",
-            "AR_${hsptermRustTarget}" to File(hsptermToolchainBin, "llvm-ar").path,
+            // The cc crate matches these against the target triple with underscores
+            // (CC_aarch64_linux_android); the hyphenated spelling is ignored, which made
+            // Gradle's cargo build use a different compiler fingerprint than a manual
+            // cargo build and recompile the whole crate graph on every assemble.
+            "CC_${envTarget.lowercase()}" to hsptermClang.path,
+            "CXX_${envTarget.lowercase()}" to "${hsptermClang.path}++",
+            "AR_${envTarget.lowercase()}" to File(hsptermToolchainBin, "llvm-ar").path,
             // flutter build apk launches Gradle with a minimal environment (no HOME);
             // rustup resolves ~/.rustup and ~/.cargo through it.
             "HOME" to System.getProperty("user.home"),
