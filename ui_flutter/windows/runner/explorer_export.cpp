@@ -42,12 +42,12 @@ bool Flag(const Map* map, const char* key, bool fallback) {
 }
 bool Number(const Value* value, int64_t& into) {
   if (!value) return false;
-  if (const auto* small = std::get_if<int32_t>(value)) {
-    into = *small;
+  if (const auto* narrow_value = std::get_if<int32_t>(value)) {
+    into = *narrow_value;
     return true;
   }
-  if (const auto* large = std::get_if<int64_t>(value)) {
-    into = *large;
+  if (const auto* wide_value = std::get_if<int64_t>(value)) {
+    into = *wide_value;
     return true;
   }
   return false;
