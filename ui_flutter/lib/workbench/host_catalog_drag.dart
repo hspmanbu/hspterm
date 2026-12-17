@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../platform/shell_draggable.dart';
+import '../platform/touch_shell.dart';
 import '../src/rust/host_ordering.dart';
 import 'host_ordering.dart';
 
@@ -103,23 +105,60 @@ class HostCatalogDragSource extends StatelessWidget {
   final String label;
   final Widget child;
   @override
-  Widget build(BuildContext context) => Draggable<HostCatalogDrag>(
-    dragAnchorStrategy: pointerDragAnchorStrategy,
-    data: drag,
-    onDragStarted: drag.start,
-    maxSimultaneousDrags: 1,
-    feedback: Material(
-      elevation: 4,
-      borderRadius: BorderRadius.circular(4),
-      color: Theme.of(context).colorScheme.surface,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        child: Text(label, style: Theme.of(context).textTheme.bodySmall),
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    // Touch shell: the drag is a long-press drag (see ShellDraggable), so a
+    // finger swipe on the row scrolls the list; the pickup is marked by the
+    // haptic click, the dimmed and outlined row and the label with its grip.
+    final touch = touchShell;
+    return ShellDraggable<HostCatalogDrag>(
+      dragAnchorStrategy: pointerDragAnchorStrategy,
+      data: drag,
+      onDragStarted: drag.start,
+      maxSimultaneousDrags: 1,
+      feedback: Material(
+        elevation: 4,
+        borderRadius: BorderRadius.circular(4),
+        color: scheme.surface,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (touch) ...[
+                Icon(Icons.drag_indicator, size: 14, color: scheme.primary),
+                const SizedBox(width: 4),
+              ],
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: touch ? 240 : double.infinity,
+                ),
+                child: Text(
+                  label,
+                  maxLines: touch ? 1 : null,
+                  overflow: touch ? TextOverflow.ellipsis : null,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
-    ),
-    childWhenDragging: Opacity(opacity: .45, child: child),
-    child: child,
-  );
+      // The outlined row paints over the child (foregroundDecoration), so
+      // the row keeps its size while it is carried. The desktop keeps its
+      // plain dimmed copy.
+      childWhenDragging: touch
+          ? Container(
+              foregroundDecoration: BoxDecoration(
+                border: Border.all(color: scheme.primary),
+                borderRadius: BorderRadius.circular(2),
+              ),
+              child: Opacity(opacity: .45, child: child),
+            )
+          : Opacity(opacity: .45, child: child),
+      child: child,
+    );
+  }
 }
 
 class HostCatalogDrop extends StatefulWidget {

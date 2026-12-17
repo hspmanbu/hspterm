@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../platform/shell_draggable.dart';
 import '../platform/touch_shell.dart';
 import '../src/rust/forwardings/runtime.dart' show RunStatus;
 import '../workbench/forwarding_dialog.dart';
@@ -317,7 +318,7 @@ class _TerminalTabStripState extends State<TerminalTabStrip> {
                         }
                       },
                       builder: (context, candidates, _) =>
-                          Draggable<TerminalTabDrag>(
+                          ShellDraggable<TerminalTabDrag>(
                             key: ValueKey('tab-${t.id}'),
                             data: TerminalTabDrag(t.id),
                             dragAnchorStrategy: pointerDragAnchorStrategy,
@@ -452,9 +453,13 @@ class _TerminalTabStripState extends State<TerminalTabStrip> {
             session is LiveTerminalSession
         ? session
         : null;
-    return Tooltip(
+    // Touch shell: the drag is a long-press drag (ShellDraggable), so a
+    // swipe on a card scrolls the strip. The tooltip must not claim that
+    // long press (ShellDragTooltip); its wording names the gesture.
+    return ShellDragTooltip(
       message:
           '${terminalTabLabel(model, t)}\n${model.session(t).host.user}@${model.session(t).host.address} · ${model.isMock ? (model.session(t).disconnected ? '已断开' : '模拟连接') : model.session(t).statusLabel}\n拖到标签调整顺序；拖到终端边缘分屏',
+      touchMessage: '${terminalTabLabel(model, t)}\n长按拖到标签调整顺序；拖到终端边缘分屏',
       child: GestureDetector(
         onTap: () async {
           if (await leave()) model.selectTab(t.id);

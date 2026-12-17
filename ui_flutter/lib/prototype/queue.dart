@@ -375,112 +375,123 @@ class _TransferQueueState extends State<TransferQueue> {
             : null,
       ),
     );
-    return Column(
-      children: [
-        SizedBox(
-          height: 30,
-          child: Row(
-            children: [
-              const SizedBox(width: 10),
-              const Icon(Icons.swap_vert, size: 16),
-              const SizedBox(width: 6),
-              const Text(
-                '传输队列',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-              ),
-              const SizedBox(width: 6),
-              DeskBadge(
-                '${activity.length} 活动 · ${errors.length} 异常',
-                color: errors.isEmpty ? null : Desk.warning,
-              ),
-              const Spacer(),
-              Tool(
-                m.queueMaximized ? Icons.fullscreen_exit : Icons.fullscreen,
-                '队列在侧栏内最大化',
-                m.queueToggle,
-                key: const ValueKey('maximize-queue'),
-              ),
-            ],
-          ),
-        ),
-        SizedBox(
-          height: 26,
-          child: Row(
-            children: [
-              const SizedBox(width: 8),
-              TextButton(
-                onPressed: () {
-                  m.allTasks = !m.allTasks;
-                  m.changed();
-                },
-                child: Text(
-                  m.allTasks ? '全部会话 ▾' : '当前会话 ▾',
-                  style: const TextStyle(fontSize: 10),
-                ),
-              ),
-              const Spacer(),
-              if (selected.isNotEmpty) ...[
-                Text(
-                  '已选 ${selected.length}',
-                  style: const TextStyle(fontSize: 9),
-                ),
-                Tool(
-                  Icons.pause,
-                  '批量暂停',
-                  () => m.setTransfer(selected, TransferState.paused),
-                  key: const ValueKey('batch-pause'),
-                  size: 14,
-                ),
-                Tool(
-                  Icons.play_arrow,
-                  '批量继续',
-                  () => m.setTransfer(selected, TransferState.active),
-                  size: 14,
-                ),
-                Tool(Icons.close, '批量取消', () => cancel(selected), size: 14),
-              ] else
-                Tool(
-                  Icons.play_arrow_outlined,
-                  '继续所有暂停任务',
-                  () => m.setTransfer(
-                    tasks
-                        .where((t) => t.state == TransferState.paused)
-                        .map((t) => t.id),
-                    TransferState.active,
+    return LayoutBuilder(
+      builder: (context, box) => Column(
+        children: [
+          // A short panel (landscape at a large interface scale, under a
+          // notice banner) drops its title row — the rail beside it has
+          // the queue — so the tasks keep a usable height. The desktop
+          // never gets that short.
+          if (!touchShell ||
+              !box.hasBoundedHeight ||
+              box.maxHeight >= touchQueueCompactHeight)
+            SizedBox(
+              height: 30,
+              child: Row(
+                children: [
+                  const SizedBox(width: 10),
+                  const Icon(Icons.swap_vert, size: 16),
+                  const SizedBox(width: 6),
+                  const Text(
+                    '传输队列',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                   ),
-                  size: 14,
-                ),
-            ],
-          ),
-        ),
-        Expanded(
-          child: tasks.isEmpty
-              ? Center(
-                  child: Text(
-                    m.isMock ? '暂无模拟传输任务' : '暂无传输任务 · 任务系统接入中',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: Theme.of(context).hintColor,
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: DeskBadge(
+                      '${activity.length} 活动 · ${errors.length} 异常',
+                      color: errors.isEmpty ? null : Desk.warning,
                     ),
                   ),
-                )
-              : ListView(
-                  children: [
-                    heading(QueueGroup.active, activity),
-                    if (groupOpen(QueueGroup.active, activity.length))
-                      ...activity.map(item),
-                    for (final group in QueueGroup.values.where(
-                      (g) => g != QueueGroup.active,
-                    ))
-                      if (byGroup[group]!.isNotEmpty) ...[
-                        heading(group, byGroup[group]!),
-                        if (groupOpen(group, byGroup[group]!.length))
-                          ...byGroup[group]!.map(item),
-                      ],
-                  ],
+                  const Spacer(),
+                  Tool(
+                    m.queueMaximized ? Icons.fullscreen_exit : Icons.fullscreen,
+                    '队列在侧栏内最大化',
+                    m.queueToggle,
+                    key: const ValueKey('maximize-queue'),
+                  ),
+                ],
+              ),
+            ),
+          SizedBox(
+            height: 26,
+            child: Row(
+              children: [
+                const SizedBox(width: 8),
+                TextButton(
+                  onPressed: () {
+                    m.allTasks = !m.allTasks;
+                    m.changed();
+                  },
+                  child: Text(
+                    m.allTasks ? '全部会话 ▾' : '当前会话 ▾',
+                    style: const TextStyle(fontSize: 10),
+                  ),
                 ),
-        ),
-      ],
+                const Spacer(),
+                if (selected.isNotEmpty) ...[
+                  Text(
+                    '已选 ${selected.length}',
+                    style: const TextStyle(fontSize: 9),
+                  ),
+                  Tool(
+                    Icons.pause,
+                    '批量暂停',
+                    () => m.setTransfer(selected, TransferState.paused),
+                    key: const ValueKey('batch-pause'),
+                    size: 14,
+                  ),
+                  Tool(
+                    Icons.play_arrow,
+                    '批量继续',
+                    () => m.setTransfer(selected, TransferState.active),
+                    size: 14,
+                  ),
+                  Tool(Icons.close, '批量取消', () => cancel(selected), size: 14),
+                ] else
+                  Tool(
+                    Icons.play_arrow_outlined,
+                    '继续所有暂停任务',
+                    () => m.setTransfer(
+                      tasks
+                          .where((t) => t.state == TransferState.paused)
+                          .map((t) => t.id),
+                      TransferState.active,
+                    ),
+                    size: 14,
+                  ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: tasks.isEmpty
+                ? Center(
+                    child: Text(
+                      m.isMock ? '暂无模拟传输任务' : '暂无传输任务 · 任务系统接入中',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: Theme.of(context).hintColor,
+                      ),
+                    ),
+                  )
+                : ListView(
+                    children: [
+                      heading(QueueGroup.active, activity),
+                      if (groupOpen(QueueGroup.active, activity.length))
+                        ...activity.map(item),
+                      for (final group in QueueGroup.values.where(
+                        (g) => g != QueueGroup.active,
+                      ))
+                        if (byGroup[group]!.isNotEmpty) ...[
+                          heading(group, byGroup[group]!),
+                          if (groupOpen(group, byGroup[group]!.length))
+                            ...byGroup[group]!.map(item),
+                        ],
+                    ],
+                  ),
+          ),
+        ],
+      ),
     );
   }
 }

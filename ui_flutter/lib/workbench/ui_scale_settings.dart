@@ -60,18 +60,10 @@ class _UiScaleSettingsPanelState extends State<UiScaleSettingsPanel> {
         children: [
           const Text('界面缩放', style: TextStyle(fontSize: 13)),
           const SizedBox(height: 4),
-          Text(
-            error ??
-                '布局与文字一起放大，等同系统显示大小；横竖屏与窄屏单栏的判定不受缩放影响。'
-                    '仅保存在本机，不同步。',
-            style: TextStyle(
-              fontSize: 11,
-              color: error == null ? null : Theme.of(context).colorScheme.error,
-            ),
-          ),
-          const SizedBox(height: 8),
           // Car-friendly targets: every step is a 40dp-tall chip; the row
-          // wraps on a narrow phone instead of shrinking the chips.
+          // wraps on a narrow phone instead of shrinking the chips. The
+          // steps come before the note: at 2.0× portrait the settings page
+          // is short, and both chip rows must show before any scrolling.
           Wrap(
             spacing: 6,
             runSpacing: 6,
@@ -92,6 +84,16 @@ class _UiScaleSettingsPanelState extends State<UiScaleSettingsPanel> {
                   ),
                 ),
             ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            error ??
+                '布局与文字一起放大，等同系统显示大小；横竖屏与窄屏单栏的判定不受缩放影响。'
+                    '仅保存在本机，不同步。',
+            style: TextStyle(
+              fontSize: 11,
+              color: error == null ? null : Theme.of(context).colorScheme.error,
+            ),
           ),
         ],
       ),

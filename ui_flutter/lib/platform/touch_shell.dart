@@ -29,6 +29,47 @@ const touchLandscapeBreakpoint = touchNarrowBreakpoint;
 /// keeps the two bookmark entries and demotes 新建文件夹 into 更多.
 const touchToolbarCompactWidth = 400.0;
 
+/// Touch shell: the host form (the whole page below the breakpoint) needs
+/// this much height for the fixed title row, the fixed category tabs and a
+/// fixed footer under a usable body — on a phone the footer's two rows of
+/// buttons alone take about 140 layout units. Below it the actions scroll
+/// with the fields under the pinned title and tabs (see
+/// [touchFormMinBody]), and the page's own title row above the form gives
+/// way while the form is up.
+const touchFormFixedFooterMinHeight = 340.0;
+
+/// Touch shell: the least body a host form keeps under its pinned title row
+/// and category tabs. A shorter window (landscape at a large interface
+/// scale) scrolls the whole form — title, tabs, fields and actions
+/// together — instead of squeezing the fields between fixed rows.
+const touchFormMinBody = 150.0;
+
+/// Touch shell: a side panel (SFTP, 本地文件) shorter than this in layout
+/// units drops its title row — in landscape the rail beside it already
+/// offers the queue and the way to collapse — so the list keeps the height.
+const touchPanelCompactHeight = 205.0;
+
+/// Touch shell: a side panel shorter than this also drops its bottom status
+/// row (the terminal-link tools); the path and the toolbar stay.
+const touchPanelBareHeight = 150.0;
+
+/// Touch shell: a file list area (column header included) shorter than this
+/// hides the column header and gives its row to the entries — the header
+/// plus one entry row must fit for the header to pay off.
+const touchListHeaderMinHeight = 70.0;
+
+/// Touch shell: a transfer-queue panel shorter than this drops its title
+/// row (the rail beside it has the queue) so the tasks keep a usable
+/// height under the session filter row.
+const touchQueueCompactHeight = 104.0;
+
+/// Touch shell: the most of the host list column the search, filter and
+/// drop-target rows may take. A short window (landscape at a large
+/// interface scale) scrolls them inside that share; whatever a taller
+/// window leaves unused goes to the host list below them, never to an
+/// empty band.
+const touchListControlsMaxFraction = 0.4;
+
 /// The window's width in logical pixels before the interface scale: the
 /// view's physical width over its real pixel ratio. Every layout breakpoint
 /// of the touch shell (narrow / landscape, the rail, the key strip rows) is

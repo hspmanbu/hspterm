@@ -3027,8 +3027,9 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
         final compact =
             box.maxWidth + 10 < touchToolbarCompactWidth && !selecting;
         // Idle tools: the two bookmarks, 上传, 更多, plus 新建文件夹 on a
-        // wide row and 粘贴 with something on the clipboard.
-        final slots = selecting ? 8 : 4 + (compact ? 0 : 1) + (paste ? 1 : 0);
+        // wide row and 粘贴 with something on the clipboard. The selection
+        // bar's 取消 is pinned at the right end (it never scrolls away).
+        final slots = selecting ? 7 : 4 + (compact ? 0 : 1) + (paste ? 1 : 0);
         return Container(
           key: selecting
               ? const ValueKey('sftp-selection-bar')
@@ -3038,6 +3039,15 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
           color: selecting ? scheme.primary.withValues(alpha: .10) : null,
           child: TouchToolbarRow(
             slots: slots,
+            pinned: selecting
+                ? Tool(
+                    Icons.close,
+                    '取消选择',
+                    _touchCancelSelection,
+                    key: const ValueKey('sftp-action-cancel'),
+                    size: 16,
+                  )
+                : null,
             children: [
               if (selecting) ...[
                 Padding(
@@ -3106,14 +3116,6 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
                     key: const ValueKey('sftp-action-more'),
                     size: 17,
                   ),
-                ),
-                const Spacer(),
-                Tool(
-                  Icons.close,
-                  '取消选择',
-                  _touchCancelSelection,
-                  key: const ValueKey('sftp-action-cancel'),
-                  size: 16,
                 ),
               ] else ...[
                 if (!compact)
@@ -3391,930 +3393,1006 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
         child: Listener(
           // Touch shell: a press outside the header leaves the adjust mode.
           onPointerDown: _touch ? _touchOutsideHeader : null,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // Connection lost: SFTP stays unusable until this tab reconnects
-              // by hand (the banner's button); nothing reconnects on its own.
-              if (_disconnected) _disconnectBanner(),
-              SizedBox(
-                height: 33,
-                child: Row(
-                  children: [
-                    const SizedBox(width: 10),
-                    const Icon(Icons.folder_open_outlined, size: 16),
-                    const SizedBox(width: 7),
-                    const Text(
-                      'SFTP',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
+          child: LayoutBuilder(
+            builder: (context, box) {
+              // Touch shell: a short panel (landscape at a large interface
+              // scale) drops its title row first — the rail beside it has
+              // the queue and the way to collapse — and under
+              // [touchPanelBareHeight] the bottom status row too, so the
+              // list keeps a usable height instead of a few pixels under
+              // the fixed rows. The desktop never gets that short.
+              final bounded = _touch && box.hasBoundedHeight;
+              final showHeader =
+                  !bounded || box.maxHeight >= touchPanelCompactHeight;
+              final showStatus =
+                  !bounded || box.maxHeight >= touchPanelBareHeight;
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // Connection lost: SFTP stays unusable until this tab reconnects
+                  // by hand (the banner's button); nothing reconnects on its own.
+                  if (_disconnected) _disconnectBanner(),
+                  if (showHeader)
+                    SizedBox(
+                      height: 33,
+                      child: Row(
+                        children: [
+                          const SizedBox(width: 10),
+                          const Icon(Icons.folder_open_outlined, size: 16),
+                          const SizedBox(width: 7),
+                          const Text(
+                            'SFTP',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(width: 7),
+                          Expanded(
+                            child: Text(
+                              p.host.name,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: Theme.of(context).hintColor,
+                                fontSize: 10,
+                              ),
+                            ),
+                          ),
+                          // Touch shell: the bottom bar has no queue entry; the
+                          // queue lives behind this button (its own button restores).
+                          if (_touch)
+                            Tool(
+                              Icons.swap_vert,
+                              '传输队列',
+                              m.queueToggle,
+                              key: const ValueKey('sftp-queue'),
+                              size: 17,
+                            ),
+                          // Touch shell landscape keeps the terminal beside the
+                          // panel ("终端始终占剩余区域"): no temporary maximize there.
+                          if (!_touch)
+                            Tool(
+                              m.filesMaximized
+                                  ? Icons.fullscreen_exit
+                                  : Icons.fullscreen,
+                              'SFTP 临时最大化',
+                              () {
+                                m.filesMaximized = !m.filesMaximized;
+                                m.changed();
+                              },
+                              key: const ValueKey('maximize-files'),
+                            ),
+                          Tool(
+                            Icons.chevron_left,
+                            '收起 SFTP',
+                            m.toggleSidebar,
+                            key: const ValueKey('collapse-sftp'),
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(width: 7),
-                    Expanded(
+                  if (p.loadingDirectory || p.sftpActivity != null)
+                    const LinearProgressIndicator(minHeight: 2),
+                  if (p.sftpActivity case final activity?)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
                       child: Text(
-                        p.host.name,
-                        overflow: TextOverflow.ellipsis,
+                        activity,
+                        key: const ValueKey('sftp-activity'),
                         style: TextStyle(
+                          fontSize: 11,
                           color: Theme.of(context).hintColor,
-                          fontSize: 10,
                         ),
                       ),
                     ),
-                    // Touch shell: the bottom bar has no queue entry; the
-                    // queue lives behind this button (its own button restores).
-                    if (_touch)
-                      Tool(
-                        Icons.swap_vert,
-                        '传输队列',
-                        m.queueToggle,
-                        key: const ValueKey('sftp-queue'),
-                        size: 17,
-                      ),
-                    // Touch shell landscape keeps the terminal beside the
-                    // panel ("终端始终占剩余区域"): no temporary maximize there.
-                    if (!_touch)
-                      Tool(
-                        m.filesMaximized
-                            ? Icons.fullscreen_exit
-                            : Icons.fullscreen,
-                        'SFTP 临时最大化',
-                        () {
-                          m.filesMaximized = !m.filesMaximized;
-                          m.changed();
-                        },
-                        key: const ValueKey('maximize-files'),
-                      ),
-                    Tool(
-                      Icons.chevron_left,
-                      '收起 SFTP',
-                      m.toggleSidebar,
-                      key: const ValueKey('collapse-sftp'),
-                    ),
-                  ],
-                ),
-              ),
-              if (p.loadingDirectory || p.sftpActivity != null)
-                const LinearProgressIndicator(minHeight: 2),
-              if (p.sftpActivity case final activity?)
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  child: Text(
-                    activity,
-                    key: const ValueKey('sftp-activity'),
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: Theme.of(context).hintColor,
-                    ),
-                  ),
-                ),
 
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 5),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: SizedBox(
-                        height: 36,
-                        child: _pathEditing
-                            ? CachedPathField(
-                                key: ValueKey(
-                                  'cached-path-${p.id}-${p.connectionGeneration}',
-                                ),
-                                controller: _path,
-                                currentDirectory: p.path,
-                                cache: p.directories,
-                                contextMenuExtras: pathMenu,
-                                onFocusLost: () {
-                                  _path.text = p.path;
-                                  if (_pathEditing) {
-                                    setState(() => _pathEditing = false);
-                                  }
-                                },
-                                onSubmitted: (value) {
-                                  _path.text = p.path;
-                                  if (value.startsWith('/') &&
-                                      !value.contains('\u0000')) {
-                                    setState(() => _pathEditing = false);
-                                    _submitAddress(value);
-                                  } else {
-                                    notice(
-                                      context,
-                                      '请输入绝对远端路径',
-                                      level: AppNoticeLevel.warning,
-                                    );
-                                  }
-                                },
-                              )
-                            : Row(
-                                children: [
-                                  Expanded(
-                                    child: GestureDetector(
-                                      // The whole breadcrumb strip enters path editing;
-                                      // breadcrumb segments still navigate themselves.
-                                      key: const ValueKey('sftp-path-bar'),
-                                      behavior: HitTestBehavior.opaque,
-                                      onTap: _editPath,
-                                      child: LayoutBuilder(
-                                        builder: (context, box) => SingleChildScrollView(
-                                          key: ValueKey(
-                                            'sftp-breadcrumbs-${p.id}-${p.connectionGeneration}-${p.path}',
-                                          ),
-                                          reverse: true,
-                                          scrollDirection: Axis.horizontal,
-                                          child: ConstrainedBox(
-                                            constraints: BoxConstraints(
-                                              minWidth: box.maxWidth,
-                                            ),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                InkWell(
-                                                  onTap: () => navigate('/'),
-                                                  child: const Padding(
-                                                    padding:
-                                                        EdgeInsets.symmetric(
-                                                          horizontal: 7,
-                                                          vertical: 8,
-                                                        ),
-                                                    child: Text('/'),
-                                                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 5),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: SizedBox(
+                            height: 36,
+                            child: _pathEditing
+                                ? CachedPathField(
+                                    key: ValueKey(
+                                      'cached-path-${p.id}-${p.connectionGeneration}',
+                                    ),
+                                    controller: _path,
+                                    currentDirectory: p.path,
+                                    cache: p.directories,
+                                    contextMenuExtras: pathMenu,
+                                    onFocusLost: () {
+                                      _path.text = p.path;
+                                      if (_pathEditing) {
+                                        setState(() => _pathEditing = false);
+                                      }
+                                    },
+                                    onSubmitted: (value) {
+                                      _path.text = p.path;
+                                      if (value.startsWith('/') &&
+                                          !value.contains('\u0000')) {
+                                        setState(() => _pathEditing = false);
+                                        _submitAddress(value);
+                                      } else {
+                                        notice(
+                                          context,
+                                          '请输入绝对远端路径',
+                                          level: AppNoticeLevel.warning,
+                                        );
+                                      }
+                                    },
+                                  )
+                                : Row(
+                                    children: [
+                                      Expanded(
+                                        child: GestureDetector(
+                                          // The whole breadcrumb strip enters path editing;
+                                          // breadcrumb segments still navigate themselves.
+                                          key: const ValueKey('sftp-path-bar'),
+                                          behavior: HitTestBehavior.opaque,
+                                          onTap: _editPath,
+                                          child: LayoutBuilder(
+                                            builder: (context, box) => SingleChildScrollView(
+                                              key: ValueKey(
+                                                'sftp-breadcrumbs-${p.id}-${p.connectionGeneration}-${p.path}',
+                                              ),
+                                              reverse: true,
+                                              scrollDirection: Axis.horizontal,
+                                              child: ConstrainedBox(
+                                                constraints: BoxConstraints(
+                                                  minWidth: box.maxWidth,
                                                 ),
-                                                for (
-                                                  var i = 0;
-                                                  i <
-                                                      p.path
-                                                          .split('/')
-                                                          .where(
-                                                            (s) => s.isNotEmpty,
-                                                          )
-                                                          .length;
-                                                  i++
-                                                ) ...[
-                                                  const Icon(
-                                                    Icons.chevron_right,
-                                                    size: 13,
-                                                  ),
-                                                  Builder(
-                                                    builder: (context) {
-                                                      final parts = p.path
-                                                          .split('/')
-                                                          .where(
-                                                            (s) => s.isNotEmpty,
-                                                          )
-                                                          .toList();
-                                                      return InkWell(
-                                                        onTap: () => navigate(
-                                                          '/${parts.take(i + 1).join('/')}',
-                                                        ),
-                                                        child: Padding(
-                                                          padding:
-                                                              const EdgeInsets.symmetric(
-                                                                horizontal: 5,
-                                                                vertical: 8,
+                                                child: Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    InkWell(
+                                                      onTap: () =>
+                                                          navigate('/'),
+                                                      child: const Padding(
+                                                        padding:
+                                                            EdgeInsets.symmetric(
+                                                              horizontal: 7,
+                                                              vertical: 8,
+                                                            ),
+                                                        child: Text('/'),
+                                                      ),
+                                                    ),
+                                                    for (
+                                                      var i = 0;
+                                                      i <
+                                                          p.path
+                                                              .split('/')
+                                                              .where(
+                                                                (s) => s
+                                                                    .isNotEmpty,
+                                                              )
+                                                              .length;
+                                                      i++
+                                                    ) ...[
+                                                      const Icon(
+                                                        Icons.chevron_right,
+                                                        size: 13,
+                                                      ),
+                                                      Builder(
+                                                        builder: (context) {
+                                                          final parts = p.path
+                                                              .split('/')
+                                                              .where(
+                                                                (s) => s
+                                                                    .isNotEmpty,
+                                                              )
+                                                              .toList();
+                                                          return InkWell(
+                                                            onTap: () => navigate(
+                                                              '/${parts.take(i + 1).join('/')}',
+                                                            ),
+                                                            child: Padding(
+                                                              padding:
+                                                                  const EdgeInsets.symmetric(
+                                                                    horizontal:
+                                                                        5,
+                                                                    vertical: 8,
+                                                                  ),
+                                                              child: Text(
+                                                                parts[i],
                                                               ),
-                                                          child: Text(parts[i]),
-                                                        ),
-                                                      );
-                                                    },
-                                                  ),
-                                                ],
-                                              ],
+                                                            ),
+                                                          );
+                                                        },
+                                                      ),
+                                                    ],
+                                                  ],
+                                                ),
+                                              ),
                                             ),
                                           ),
                                         ),
                                       ),
+                                      GestureDetector(
+                                        key: const ValueKey(
+                                          'sftp-path-edit-space',
+                                        ),
+                                        behavior: HitTestBehavior.opaque,
+                                        onTap: _editPath,
+                                        child: const SizedBox(
+                                          width: 28,
+                                          height: 36,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                          ),
+                        ),
+                        Tool(Icons.refresh, m.isMock ? '刷新模拟目录' : '刷新目录', () {
+                          setState(() => _newEntryTail = null);
+                          run(
+                            m.loadDirectory(
+                              p,
+                              p.path,
+                              remember: false,
+                              refresh: true,
+                            ),
+                          );
+                        }),
+                      ],
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 5),
+                    child: _touch
+                        // Android: one row for both states — the quick bar
+                        // switches in place to the selection's actions
+                        // (_touchToolbar), so the list never moves down.
+                        ? _touchToolbar(context)
+                        : Row(
+                            children: [
+                              Tool(Icons.note_add_outlined, '新建文件', newFile),
+                              Tool(
+                                Icons.create_new_folder_outlined,
+                                '新建文件夹',
+                                newFolder,
+                              ),
+                              Tool(
+                                Icons.file_upload_outlined,
+                                m.isMock ? '模拟上传' : '上传',
+                                () {
+                                  if (m.isMock) {
+                                    m.addTransfer(
+                                      'example-upload.zip',
+                                      upload: true,
+                                    );
+                                  } else {
+                                    run(upload());
+                                  }
+                                },
+                              ),
+                              Tool(
+                                Icons.file_download_outlined,
+                                m.isMock ? '模拟下载选中项目' : '下载选中项目',
+                                selected.isEmpty
+                                    ? null
+                                    : () {
+                                        if (!m.isMock) {
+                                          run(
+                                            download(
+                                              p.files
+                                                  .where(
+                                                    (f) =>
+                                                        selected.contains(f.id),
+                                                  )
+                                                  .toList(),
+                                            ),
+                                          );
+                                          return;
+                                        }
+                                        for (final f in p.files.where(
+                                          (f) => selected.contains(f.id),
+                                        )) {
+                                          m.addTransfer(
+                                            f.name,
+                                            upload: false,
+                                            folder: f.folder,
+                                          );
+                                        }
+                                      },
+                              ),
+                              Tool(
+                                Icons.search,
+                                '筛选文件',
+                                () => setState(() => filtering = !filtering),
+                              ),
+                              const Spacer(),
+                              Builder(
+                                builder: (c) => Tool(
+                                  Icons.bookmark_border,
+                                  '书签',
+                                  () => run(
+                                    showDirectoryBookmarkPopup(
+                                      c,
+                                      m,
+                                      p,
+                                      global: false,
                                     ),
                                   ),
-                                  GestureDetector(
-                                    key: const ValueKey('sftp-path-edit-space'),
-                                    behavior: HitTestBehavior.opaque,
-                                    onTap: _editPath,
-                                    child: const SizedBox(
-                                      width: 28,
-                                      height: 36,
+                                ),
+                              ),
+                              Builder(
+                                builder: (c) => Tool(
+                                  Icons.public,
+                                  '全局书签',
+                                  () => run(
+                                    showDirectoryBookmarkPopup(
+                                      c,
+                                      m,
+                                      p,
+                                      global: true,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              _viewOptions(),
+                            ],
+                          ),
+                  ),
+                  if (filtering)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+                      child: SizedBox(
+                        height: 30,
+                        child: TextField(
+                          controller: _filter,
+                          onChanged: (_) => setState(() {}),
+                          decoration: const InputDecoration(
+                            hintText: '筛选当前目录',
+                            prefixIcon: Icon(Icons.search, size: 15),
+                          ),
+                        ),
+                      ),
+                    ),
+                  Expanded(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onSecondaryTapUp: (event) {
+                        final box = _fileMenuAnchor.currentContext
+                            ?.findRenderObject();
+                        if (box is RenderBox) {
+                          _fileMenu.open(
+                            position: box.globalToLocal(event.globalPosition),
+                          );
+                        }
+                      },
+                      child: Stack(
+                        key: _listStackKey,
+                        children: [
+                          // Touch shell: the reference line of a column resize
+                          // runs through the whole list at the dragged boundary.
+                          if (_touchGuideX case final guideX?)
+                            TouchColumnGuide(x: guideX),
+                          // Zero-size anchor marker at the stack origin: the
+                          // MenuAnchor's TapRegion covers only this point, so a
+                          // click ANYWHERE else (list rows, blank areas, other
+                          // panes) counts as outside and closes the menu, while
+                          // the click itself proceeds to its normal target.
+                          // open(position:) still converts via this box.
+                          Positioned(
+                            left: 0,
+                            top: 0,
+                            child: MenuAnchor(
+                              key: _fileMenuAnchor,
+                              controller: _fileMenu,
+                              style: _panelMenuStyle(context),
+                              menuChildren: _buildFileMenuChildren(),
+                              // Outside taps close the menu and are consumed,
+                              // exactly like the Windows shell: the dismissing
+                              // click never selects, opens or starts a drag.
+                              consumeOutsideTap: true,
+                              child: const SizedBox(width: 0, height: 0),
+                            ),
+                          ),
+                          Positioned.fill(
+                            child: dropTarget(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  // Both rails remain outside the content. Vertical track
+                                  // excludes the header; the reserved corner prevents the
+                                  // bottom horizontal rail from crossing the thumb.
+                                  Expanded(
+                                    child: FileViewportScrollbar(
+                                      axis: Axis.vertical,
+                                      viewportChrome:
+                                          (27 * _fontScale).roundToDouble() +
+                                          15,
+                                      controller: _vertical,
+                                      thumbVisibility: true,
+                                      scrollbarOrientation:
+                                          ScrollbarOrientation.right,
+                                      // Notifications from the vertical list reach
+                                      // this scrollbar with depth 1 after bubbling
+                                      // through the horizontal scroller; the axis
+                                      // filter accepts them (the default depth==0
+                                      // predicate rejected every one, so the thumb
+                                      // never painted — pixel-verified).
+                                      notificationPredicate: (n) =>
+                                          n.metrics.axis == Axis.vertical,
+                                      // Keep the bottom 14px clear of the horizontal
+                                      // thumb so the tracks never cross.
+                                      padding: EdgeInsets.only(
+                                        top:
+                                            (27 * _fontScale).roundToDouble() +
+                                            1,
+                                        bottom: 14,
+                                      ),
+                                      child: FileViewportScrollbar(
+                                        axis: Axis.horizontal,
+                                        viewportChrome: 14,
+                                        controller: _horizontal,
+                                        thumbVisibility: true,
+                                        scrollbarOrientation:
+                                            ScrollbarOrientation.bottom,
+                                        notificationPredicate: (n) =>
+                                            n.metrics.axis == Axis.horizontal,
+                                        padding: const EdgeInsets.only(
+                                          right: 14,
+                                        ),
+                                        child: Padding(
+                                          padding: const EdgeInsets.only(
+                                            right: 14,
+                                            bottom: 14,
+                                          ),
+                                          child: ScrollConfiguration(
+                                            // Desktop platforms wrap scrollables in
+                                            // their own automatic Scrollbar; that
+                                            // produced the second vertical bar glued
+                                            // to the content. Only the explicit
+                                            // RawScrollbars below may draw.
+                                            behavior: ScrollConfiguration.of(
+                                              context,
+                                            ).copyWith(scrollbars: false),
+                                            child: SingleChildScrollView(
+                                              controller: _horizontal,
+                                              scrollDirection: Axis.horizontal,
+                                              child: SizedBox(
+                                                width: _columns.fold<double>(
+                                                  0,
+                                                  (sum, i) =>
+                                                      sum + (widths[i] ?? 90),
+                                                ),
+                                                child: LayoutBuilder(
+                                                  builder: (context, list) => Column(
+                                                    children: [
+                                                      // A short list area (landscape at a large interface scale,
+                                                      // under the path and tool rows) has no room for the column
+                                                      // header above the entries: the list keeps what there is.
+                                                      if (!_touch ||
+                                                          list.maxHeight >=
+                                                              touchListHeaderMinHeight) ...[
+                                                        SizedBox(
+                                                          key: _headerKey,
+                                                          height: (27 * _fontScale)
+                                                              .roundToDouble(),
+                                                          // Touch shell: the adjust
+                                                          // mode draws a handle on
+                                                          // every column boundary over
+                                                          // the row.
+                                                          child: DecoratedBox(
+                                                            decoration: BoxDecoration(
+                                                              color:
+                                                                  _touchColumns
+                                                                  ? Theme.of(
+                                                                          context,
+                                                                        )
+                                                                        .colorScheme
+                                                                        .primary
+                                                                        .withValues(
+                                                                          alpha:
+                                                                              .06,
+                                                                        )
+                                                                  : null,
+                                                            ),
+                                                            child: Stack(
+                                                              children: [
+                                                                _headerRow(
+                                                                  context,
+                                                                ),
+                                                                if (_touchColumns)
+                                                                  ..._touchHandles(),
+                                                              ],
+                                                            ),
+                                                          ),
+                                                        ),
+                                                        Divider(
+                                                          height: 1,
+                                                          color: Theme.of(
+                                                            context,
+                                                          ).dividerColor,
+                                                        ),
+                                                      ],
+                                                      Expanded(
+                                                        child: ScrollConfiguration(
+                                                          behavior:
+                                                              ScrollConfiguration.of(
+                                                                context,
+                                                              ).copyWith(
+                                                                scrollbars:
+                                                                    false,
+                                                              ),
+                                                          child: ListView.builder(
+                                                            controller:
+                                                                _vertical,
+                                                            padding:
+                                                                EdgeInsets.zero,
+                                                            itemCount:
+                                                                visible.length +
+                                                                1,
+                                                            itemBuilder: (c, index) {
+                                                              if (index == 0) {
+                                                                // Touch: a tap enters
+                                                                // the parent (the
+                                                                // double click has no
+                                                                // touch equivalent).
+                                                                void parent() {
+                                                                  final slash = p
+                                                                      .path
+                                                                      .lastIndexOf(
+                                                                        '/',
+                                                                      );
+                                                                  navigate(
+                                                                    slash <= 0
+                                                                        ? '/'
+                                                                        : p.path.substring(
+                                                                            0,
+                                                                            slash,
+                                                                          ),
+                                                                  );
+                                                                }
+
+                                                                return InkWell(
+                                                                  key:
+                                                                      const ValueKey(
+                                                                        'sftp-parent-directory',
+                                                                      ),
+                                                                  onTap: _touch
+                                                                      ? parent
+                                                                      : null,
+                                                                  onDoubleTap:
+                                                                      _touch
+                                                                      ? null
+                                                                      : parent,
+                                                                  child: SizedBox(
+                                                                    height:
+                                                                        _rowHeight,
+                                                                    child: const Row(
+                                                                      children: [
+                                                                        SizedBox(
+                                                                          width:
+                                                                              10,
+                                                                        ),
+                                                                        Icon(
+                                                                          Icons
+                                                                              .drive_folder_upload_outlined,
+                                                                          size:
+                                                                              16,
+                                                                        ),
+                                                                        SizedBox(
+                                                                          width:
+                                                                              8,
+                                                                        ),
+                                                                        Text(
+                                                                          '..',
+                                                                        ),
+                                                                      ],
+                                                                    ),
+                                                                  ),
+                                                                );
+                                                              }
+                                                              final f =
+                                                                  visible[index -
+                                                                      1];
+                                                              if (f.folder) {
+                                                                _folderObjects[f
+                                                                        .id] =
+                                                                    f;
+                                                              }
+                                                              final content = Container(
+                                                                key: ValueKey(
+                                                                  'file-${f.name}',
+                                                                ),
+                                                                // The editor row
+                                                                // never grows: an
+                                                                // invalid name shows
+                                                                // below the row.
+                                                                height:
+                                                                    _rowHeight,
+                                                                color:
+                                                                    selected
+                                                                        .contains(
+                                                                          f.id,
+                                                                        )
+                                                                    ? Theme.of(
+                                                                            c,
+                                                                          )
+                                                                          .colorScheme
+                                                                          .primary
+                                                                          .withValues(
+                                                                            alpha:
+                                                                                .12,
+                                                                          )
+                                                                    : null,
+                                                                // Editing keeps the row's column
+                                                                // layout: only the name cell swaps
+                                                                // to the editor so widths and the
+                                                                // horizontal scroll stay put.
+                                                                child:
+                                                                    editing ==
+                                                                        f.id
+                                                                    ? Row(
+                                                                        children: [
+                                                                          // The key lets the touch shell
+                                                                          // scroll the editor into view
+                                                                          // (see _revealRenameRow).
+                                                                          KeyedSubtree(
+                                                                            key:
+                                                                                _renameEditorKey,
+                                                                            child: _nameEditorCell(
+                                                                              c,
+                                                                              f,
+                                                                              widths['name'] ?? _columnDefaultWidths['name']!,
+                                                                            ),
+                                                                          ),
+                                                                          for (final id
+                                                                              in _columns)
+                                                                            if (id !=
+                                                                                'name')
+                                                                              _metaCell(
+                                                                                c,
+                                                                                f,
+                                                                                id,
+                                                                                widths[id] ?? _columnDefaultWidths[id]!,
+                                                                              ),
+                                                                        ],
+                                                                      )
+                                                                    : Row(
+                                                                        children: [
+                                                                          for (final id
+                                                                              in _columns)
+                                                                            if (id ==
+                                                                                'name')
+                                                                              _nameCell(
+                                                                                c,
+                                                                                f,
+                                                                                widths[id] ?? _columnDefaultWidths[id]!,
+                                                                              )
+                                                                            else
+                                                                              _metaCell(
+                                                                                c,
+                                                                                f,
+                                                                                id,
+                                                                                widths[id] ?? _columnDefaultWidths[id]!,
+                                                                              ),
+                                                                        ],
+                                                                      ),
+                                                              );
+                                                              // Touch shell: a tap opens, a long press multi-selects. The desktop
+                                                              // press-to-select and double click stay off the touch path, and so do
+                                                              // the drag wrappers below, so the list scrolls with the finger.
+                                                              Widget row =
+                                                                  _touch
+                                                                  ? GestureDetector(
+                                                                      behavior:
+                                                                          HitTestBehavior
+                                                                              .opaque,
+                                                                      onTap: () =>
+                                                                          _touchTap(
+                                                                            f,
+                                                                          ),
+                                                                      onLongPress: () =>
+                                                                          _touchLongPress(
+                                                                            f,
+                                                                          ),
+                                                                      child:
+                                                                          content,
+                                                                    )
+                                                                  : SelectionTarget(
+                                                                      behavior:
+                                                                          HitTestBehavior
+                                                                              .opaque,
+                                                                      // Taps land on the inline
+                                                                      // rename editor itself while
+                                                                      // it is open; taking list focus
+                                                                      // there would cancel editing.
+                                                                      onTapDown: (_) {
+                                                                        if (editing !=
+                                                                            f.id) {
+                                                                          select(
+                                                                            f,
+                                                                          );
+                                                                        }
+                                                                      },
+                                                                      onDoubleTap:
+                                                                          () => open(
+                                                                            f,
+                                                                          ),
+                                                                      // Complete the pointer sequence before pushing
+                                                                      // a modal menu/editor that can steal input.
+                                                                      onSecondaryTapUp:
+                                                                          (
+                                                                            d,
+                                                                          ) => _openFileMenu(
+                                                                            d.globalPosition,
+                                                                            f,
+                                                                          ),
+                                                                      child:
+                                                                          content,
+                                                                    );
+                                                              // Inline rename editing owns
+                                                              // this row: none of the three
+                                                              // drag wrappers may sit above
+                                                              // the name editor. The row's
+                                                              // immediate multi-drag accepts
+                                                              // at 1.0 px and would beat the
+                                                              // text field's 2.0 px pan slop
+                                                              // during slow drag-selects,
+                                                              // and an outer handoff could
+                                                              // cancel the pointer into a
+                                                              // native drag at the window
+                                                              // edge. Never toggle the
+                                                              // Draggable properties at
+                                                              // runtime instead: the SDK's
+                                                              // _DraggableState does not
+                                                              // resync them in
+                                                              // didUpdateWidget.
+                                                              Widget item;
+                                                              if (editing ==
+                                                                      f.id ||
+                                                                  _touch) {
+                                                                item = row;
+                                                              } else {
+                                                                row = Draggable<RemoteDrag>(
+                                                                  // Secondary clicks belong to the file menu;
+                                                                  // never enter a drag arena for that button.
+                                                                  allowedButtonsFilter:
+                                                                      (
+                                                                        buttons,
+                                                                      ) =>
+                                                                          buttons ==
+                                                                          kPrimaryMouseButton,
+                                                                  data: RemoteDrag(
+                                                                    p.id,
+                                                                    p.path,
+                                                                    selected.contains(
+                                                                          f.id,
+                                                                        )
+                                                                        ? visible
+                                                                              .where((f) => selected.contains(f.id))
+                                                                              .toList()
+                                                                        : [f],
+                                                                    generation:
+                                                                        p.connectionGeneration,
+                                                                  ),
+                                                                  feedback:
+                                                                      const SizedBox.shrink(),
+                                                                  child: row,
+                                                                );
+                                                                final live = m;
+                                                                if (live
+                                                                        is LiveWorkbenchModel &&
+                                                                    p is LiveTerminalSession) {
+                                                                  row = ExplorerExportDrag(
+                                                                    model: live,
+                                                                    source:
+                                                                        p as LiveTerminalSession,
+                                                                    selection: () =>
+                                                                        selected
+                                                                            .contains(
+                                                                              f.id,
+                                                                            )
+                                                                        ? visible
+                                                                              .where((entry) => selected.contains(entry.id))
+                                                                              .toList()
+                                                                        : [f],
+                                                                    // Belt and braces with the
+                                                                    // wrap skip above: a
+                                                                    // captured lease for an
+                                                                    // editing row is declined,
+                                                                    // so no native handoff can
+                                                                    // cancel its pointer.
+                                                                    canCapture: () =>
+                                                                        editing !=
+                                                                        f.id,
+                                                                    child: row,
+                                                                  );
+                                                                }
+                                                                item = f.folder
+                                                                    ? KeyedSubtree(
+                                                                        key: _folderBounds.putIfAbsent(
+                                                                          f.id,
+                                                                          GlobalKey
+                                                                              .new,
+                                                                        ),
+                                                                        child: dropTarget(
+                                                                          folder:
+                                                                              f,
+                                                                          child:
+                                                                              row,
+                                                                        ),
+                                                                      )
+                                                                    : row;
+                                                              }
+                                                              // Validation errors render
+                                                              // below the row so the
+                                                              // editor box height is
+                                                              // independent of the
+                                                              // error text.
+                                                              if (editing ==
+                                                                      f.id &&
+                                                                  renameError !=
+                                                                      null) {
+                                                                item = Column(
+                                                                  mainAxisSize:
+                                                                      MainAxisSize
+                                                                          .min,
+                                                                  crossAxisAlignment:
+                                                                      CrossAxisAlignment
+                                                                          .stretch,
+                                                                  children: [
+                                                                    item,
+                                                                    Padding(
+                                                                      padding: const EdgeInsets.only(
+                                                                        left:
+                                                                            34,
+                                                                        top: 2,
+                                                                      ),
+                                                                      child: Text(
+                                                                        key:
+                                                                            const ValueKey(
+                                                                              'inline-rename-error',
+                                                                            ),
+                                                                        renameError!,
+                                                                        style: TextStyle(
+                                                                          fontSize:
+                                                                              11,
+                                                                          color: Theme.of(
+                                                                            c,
+                                                                          ).colorScheme.error,
+                                                                        ),
+                                                                      ),
+                                                                    ),
+                                                                  ],
+                                                                );
+                                                              }
+                                                              return item;
+                                                            },
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
                                     ),
                                   ),
                                 ],
                               ),
-                      ),
-                    ),
-                    Tool(Icons.refresh, m.isMock ? '刷新模拟目录' : '刷新目录', () {
-                      setState(() => _newEntryTail = null);
-                      run(
-                        m.loadDirectory(
-                          p,
-                          p.path,
-                          remember: false,
-                          refresh: true,
-                        ),
-                      );
-                    }),
-                  ],
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 5),
-                child: _touch
-                    // Android: one row for both states — the quick bar
-                    // switches in place to the selection's actions
-                    // (_touchToolbar), so the list never moves down.
-                    ? _touchToolbar(context)
-                    : Row(
-                        children: [
-                          Tool(Icons.note_add_outlined, '新建文件', newFile),
-                          Tool(
-                            Icons.create_new_folder_outlined,
-                            '新建文件夹',
-                            newFolder,
-                          ),
-                          Tool(
-                            Icons.file_upload_outlined,
-                            m.isMock ? '模拟上传' : '上传',
-                            () {
-                              if (m.isMock) {
-                                m.addTransfer(
-                                  'example-upload.zip',
-                                  upload: true,
-                                );
-                              } else {
-                                run(upload());
-                              }
-                            },
-                          ),
-                          Tool(
-                            Icons.file_download_outlined,
-                            m.isMock ? '模拟下载选中项目' : '下载选中项目',
-                            selected.isEmpty
-                                ? null
-                                : () {
-                                    if (!m.isMock) {
-                                      run(
-                                        download(
-                                          p.files
-                                              .where(
-                                                (f) => selected.contains(f.id),
-                                              )
-                                              .toList(),
-                                        ),
-                                      );
-                                      return;
-                                    }
-                                    for (final f in p.files.where(
-                                      (f) => selected.contains(f.id),
-                                    )) {
-                                      m.addTransfer(
-                                        f.name,
-                                        upload: false,
-                                        folder: f.folder,
-                                      );
-                                    }
-                                  },
-                          ),
-                          Tool(
-                            Icons.search,
-                            '筛选文件',
-                            () => setState(() => filtering = !filtering),
-                          ),
-                          const Spacer(),
-                          Builder(
-                            builder: (c) => Tool(
-                              Icons.bookmark_border,
-                              '书签',
-                              () => run(
-                                showDirectoryBookmarkPopup(
-                                  c,
-                                  m,
-                                  p,
-                                  global: false,
-                                ),
-                              ),
                             ),
                           ),
-                          Builder(
-                            builder: (c) => Tool(
-                              Icons.public,
-                              '全局书签',
-                              () => run(
-                                showDirectoryBookmarkPopup(
-                                  c,
-                                  m,
-                                  p,
-                                  global: true,
-                                ),
+                          // Touch shell adjust mode: the explicit way out besides
+                          // tapping outside the header.
+                          if (_touchColumns)
+                            Positioned(
+                              top: 6,
+                              right: 18,
+                              child: FilledButton.tonal(
+                                key: const ValueKey('touch-column-done'),
+                                onPressed: () =>
+                                    setState(() => _touchColumns = false),
+                                child: const Text('完成'),
                               ),
                             ),
-                          ),
-                          _viewOptions(),
-                        ],
-                      ),
-              ),
-              if (filtering)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
-                  child: SizedBox(
-                    height: 30,
-                    child: TextField(
-                      controller: _filter,
-                      onChanged: (_) => setState(() {}),
-                      decoration: const InputDecoration(
-                        hintText: '筛选当前目录',
-                        prefixIcon: Icon(Icons.search, size: 15),
-                      ),
-                    ),
-                  ),
-                ),
-              Expanded(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onSecondaryTapUp: (event) {
-                    final box = _fileMenuAnchor.currentContext
-                        ?.findRenderObject();
-                    if (box is RenderBox) {
-                      _fileMenu.open(
-                        position: box.globalToLocal(event.globalPosition),
-                      );
-                    }
-                  },
-                  child: Stack(
-                    key: _listStackKey,
-                    children: [
-                      // Touch shell: the reference line of a column resize
-                      // runs through the whole list at the dragged boundary.
-                      if (_touchGuideX case final guideX?)
-                        TouchColumnGuide(x: guideX),
-                      // Zero-size anchor marker at the stack origin: the
-                      // MenuAnchor's TapRegion covers only this point, so a
-                      // click ANYWHERE else (list rows, blank areas, other
-                      // panes) counts as outside and closes the menu, while
-                      // the click itself proceeds to its normal target.
-                      // open(position:) still converts via this box.
-                      Positioned(
-                        left: 0,
-                        top: 0,
-                        child: MenuAnchor(
-                          key: _fileMenuAnchor,
-                          controller: _fileMenu,
-                          style: _panelMenuStyle(context),
-                          menuChildren: _buildFileMenuChildren(),
-                          // Outside taps close the menu and are consumed,
-                          // exactly like the Windows shell: the dismissing
-                          // click never selects, opens or starts a drag.
-                          consumeOutsideTap: true,
-                          child: const SizedBox(width: 0, height: 0),
-                        ),
-                      ),
-                      Positioned.fill(
-                        child: dropTarget(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              // Both rails remain outside the content. Vertical track
-                              // excludes the header; the reserved corner prevents the
-                              // bottom horizontal rail from crossing the thumb.
-                              Expanded(
-                                child: FileViewportScrollbar(
-                                  axis: Axis.vertical,
-                                  viewportChrome:
-                                      (27 * _fontScale).roundToDouble() + 15,
-                                  controller: _vertical,
-                                  thumbVisibility: true,
-                                  scrollbarOrientation:
-                                      ScrollbarOrientation.right,
-                                  // Notifications from the vertical list reach
-                                  // this scrollbar with depth 1 after bubbling
-                                  // through the horizontal scroller; the axis
-                                  // filter accepts them (the default depth==0
-                                  // predicate rejected every one, so the thumb
-                                  // never painted — pixel-verified).
-                                  notificationPredicate: (n) =>
-                                      n.metrics.axis == Axis.vertical,
-                                  // Keep the bottom 14px clear of the horizontal
-                                  // thumb so the tracks never cross.
-                                  padding: EdgeInsets.only(
-                                    top: (27 * _fontScale).roundToDouble() + 1,
-                                    bottom: 14,
-                                  ),
-                                  child: FileViewportScrollbar(
-                                    axis: Axis.horizontal,
-                                    viewportChrome: 14,
-                                    controller: _horizontal,
-                                    thumbVisibility: true,
-                                    scrollbarOrientation:
-                                        ScrollbarOrientation.bottom,
-                                    notificationPredicate: (n) =>
-                                        n.metrics.axis == Axis.horizontal,
-                                    padding: const EdgeInsets.only(right: 14),
-                                    child: Padding(
-                                      padding: const EdgeInsets.only(
-                                        right: 14,
-                                        bottom: 14,
+                          if (_explorerOver)
+                            IgnorePointer(
+                              child: Stack(
+                                children: [
+                                  if (_explorerHotZone)
+                                    Positioned(
+                                      top: 0,
+                                      right: 0,
+                                      bottom: 0,
+                                      width: _explorerHotZoneWidth,
+                                      child: ColoredBox(
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .primary
+                                            .withValues(alpha: .16),
                                       ),
-                                      child: ScrollConfiguration(
-                                        // Desktop platforms wrap scrollables in
-                                        // their own automatic Scrollbar; that
-                                        // produced the second vertical bar glued
-                                        // to the content. Only the explicit
-                                        // RawScrollbars below may draw.
-                                        behavior: ScrollConfiguration.of(
-                                          context,
-                                        ).copyWith(scrollbars: false),
-                                        child: SingleChildScrollView(
-                                          controller: _horizontal,
-                                          scrollDirection: Axis.horizontal,
-                                          child: SizedBox(
-                                            width: _columns.fold<double>(
-                                              0,
-                                              (sum, i) =>
-                                                  sum + (widths[i] ?? 90),
-                                            ),
-                                            child: Column(
-                                              children: [
-                                                SizedBox(
-                                                  key: _headerKey,
-                                                  height: (27 * _fontScale)
-                                                      .roundToDouble(),
-                                                  // Touch shell: the adjust
-                                                  // mode draws a handle on
-                                                  // every column boundary over
-                                                  // the row.
-                                                  child: DecoratedBox(
-                                                    decoration: BoxDecoration(
-                                                      color: _touchColumns
-                                                          ? Theme.of(context)
-                                                                .colorScheme
-                                                                .primary
-                                                                .withValues(
-                                                                  alpha: .06,
-                                                                )
-                                                          : null,
-                                                    ),
-                                                    child: Stack(
-                                                      children: [
-                                                        _headerRow(context),
-                                                        if (_touchColumns)
-                                                          ..._touchHandles(),
-                                                      ],
-                                                    ),
-                                                  ),
-                                                ),
-                                                Divider(
-                                                  height: 1,
-                                                  color: Theme.of(context)
-                                                      .dividerColor,
-                                                ),
-                                                Expanded(
-                                                  child: ScrollConfiguration(
-                                                    behavior:
-                                                        ScrollConfiguration.of(
-                                                          context,
-                                                        ).copyWith(
-                                                          scrollbars: false,
-                                                        ),
-                                                    child: ListView.builder(
-                                                      controller: _vertical,
-                                                      padding: EdgeInsets.zero,
-                                                      itemCount:
-                                                          visible.length + 1,
-                                                      itemBuilder: (c, index) {
-                                                        if (index == 0) {
-                                                          // Touch: a tap enters
-                                                          // the parent (the
-                                                          // double click has no
-                                                          // touch equivalent).
-                                                          void parent() {
-                                                            final slash = p.path
-                                                                .lastIndexOf(
-                                                                  '/',
-                                                                );
-                                                            navigate(
-                                                              slash <= 0
-                                                                  ? '/'
-                                                                  : p.path
-                                                                        .substring(
-                                                                          0,
-                                                                          slash,
-                                                                        ),
-                                                            );
-                                                          }
-
-                                                          return InkWell(
-                                                            key: const ValueKey(
-                                                              'sftp-parent-directory',
-                                                            ),
-                                                            onTap: _touch
-                                                                ? parent
-                                                                : null,
-                                                            onDoubleTap: _touch
-                                                                ? null
-                                                                : parent,
-                                                            child: SizedBox(
-                                                              height:
-                                                                  _rowHeight,
-                                                              child: const Row(
-                                                                children: [
-                                                                  SizedBox(
-                                                                    width: 10,
-                                                                  ),
-                                                                  Icon(
-                                                                    Icons
-                                                                        .drive_folder_upload_outlined,
-                                                                    size: 16,
-                                                                  ),
-                                                                  SizedBox(
-                                                                    width: 8,
-                                                                  ),
-                                                                  Text('..'),
-                                                                ],
-                                                              ),
-                                                            ),
-                                                          );
-                                                        }
-                                                        final f =
-                                                            visible[index - 1];
-                                                        if (f.folder) {
-                                                          _folderObjects[f.id] =
-                                                              f;
-                                                        }
-                                                        final content = Container(
-                                                          key: ValueKey(
-                                                            'file-${f.name}',
-                                                          ),
-                                                          // The editor row
-                                                          // never grows: an
-                                                          // invalid name shows
-                                                          // below the row.
-                                                          height: _rowHeight,
-                                                          color:
-                                                              selected.contains(
-                                                                f.id,
-                                                              )
-                                                              ? Theme.of(c)
-                                                                    .colorScheme
-                                                                    .primary
-                                                                    .withValues(
-                                                                      alpha:
-                                                                          .12,
-                                                                    )
-                                                              : null,
-                                                          // Editing keeps the row's column
-                                                          // layout: only the name cell swaps
-                                                          // to the editor so widths and the
-                                                          // horizontal scroll stay put.
-                                                          child: editing == f.id
-                                                              ? Row(
-                                                                  children: [
-                                                                    // The key lets the touch shell
-                                                                    // scroll the editor into view
-                                                                    // (see _revealRenameRow).
-                                                                    KeyedSubtree(
-                                                                      key:
-                                                                          _renameEditorKey,
-                                                                      child: _nameEditorCell(
-                                                                        c,
-                                                                        f,
-                                                                        widths['name'] ??
-                                                                            _columnDefaultWidths['name']!,
-                                                                      ),
-                                                                    ),
-                                                                    for (final id
-                                                                        in _columns)
-                                                                      if (id !=
-                                                                          'name')
-                                                                        _metaCell(
-                                                                          c,
-                                                                          f,
-                                                                          id,
-                                                                          widths[id] ??
-                                                                              _columnDefaultWidths[id]!,
-                                                                        ),
-                                                                  ],
-                                                                )
-                                                              : Row(
-                                                                  children: [
-                                                                    for (final id
-                                                                        in _columns)
-                                                                      if (id ==
-                                                                          'name')
-                                                                        _nameCell(
-                                                                          c,
-                                                                          f,
-                                                                          widths[id] ??
-                                                                              _columnDefaultWidths[id]!,
-                                                                        )
-                                                                      else
-                                                                        _metaCell(
-                                                                          c,
-                                                                          f,
-                                                                          id,
-                                                                          widths[id] ??
-                                                                              _columnDefaultWidths[id]!,
-                                                                        ),
-                                                                  ],
-                                                                ),
-                                                        );
-                                                        // Touch shell: a tap opens, a long press multi-selects. The desktop
-                                                        // press-to-select and double click stay off the touch path, and so do
-                                                        // the drag wrappers below, so the list scrolls with the finger.
-                                                        Widget row = _touch
-                                                            ? GestureDetector(
-                                                                behavior:
-                                                                    HitTestBehavior
-                                                                        .opaque,
-                                                                onTap: () =>
-                                                                    _touchTap(
-                                                                      f,
-                                                                    ),
-                                                                onLongPress: () =>
-                                                                    _touchLongPress(
-                                                                      f,
-                                                                    ),
-                                                                child: content,
-                                                              )
-                                                            : SelectionTarget(
-                                                                behavior:
-                                                                    HitTestBehavior
-                                                                        .opaque,
-                                                                // Taps land on the inline
-                                                                // rename editor itself while
-                                                                // it is open; taking list focus
-                                                                // there would cancel editing.
-                                                                onTapDown: (_) {
-                                                                  if (editing !=
-                                                                      f.id) {
-                                                                    select(f);
-                                                                  }
-                                                                },
-                                                                onDoubleTap:
-                                                                    () =>
-                                                                        open(f),
-                                                                // Complete the pointer sequence before pushing
-                                                                // a modal menu/editor that can steal input.
-                                                                onSecondaryTapUp:
-                                                                    (
-                                                                      d,
-                                                                    ) => _openFileMenu(
-                                                                      d.globalPosition,
-                                                                      f,
-                                                                    ),
-                                                                child: content,
-                                                              );
-                                                        // Inline rename editing owns
-                                                        // this row: none of the three
-                                                        // drag wrappers may sit above
-                                                        // the name editor. The row's
-                                                        // immediate multi-drag accepts
-                                                        // at 1.0 px and would beat the
-                                                        // text field's 2.0 px pan slop
-                                                        // during slow drag-selects,
-                                                        // and an outer handoff could
-                                                        // cancel the pointer into a
-                                                        // native drag at the window
-                                                        // edge. Never toggle the
-                                                        // Draggable properties at
-                                                        // runtime instead: the SDK's
-                                                        // _DraggableState does not
-                                                        // resync them in
-                                                        // didUpdateWidget.
-                                                        Widget item;
-                                                        if (editing == f.id ||
-                                                            _touch) {
-                                                          item = row;
-                                                        } else {
-                                                          row = Draggable<RemoteDrag>(
-                                                            // Secondary clicks belong to the file menu;
-                                                            // never enter a drag arena for that button.
-                                                            allowedButtonsFilter:
-                                                                (buttons) =>
-                                                                    buttons ==
-                                                                    kPrimaryMouseButton,
-                                                            data: RemoteDrag(
-                                                              p.id,
-                                                              p.path,
-                                                              selected.contains(
-                                                                    f.id,
-                                                                  )
-                                                                  ? visible
-                                                                        .where(
-                                                                          (
-                                                                            f,
-                                                                          ) => selected.contains(
-                                                                            f.id,
-                                                                          ),
-                                                                        )
-                                                                        .toList()
-                                                                  : [f],
-                                                              generation: p
-                                                                  .connectionGeneration,
-                                                            ),
-                                                            feedback:
-                                                                const SizedBox.shrink(),
-                                                            child: row,
-                                                          );
-                                                          final live = m;
-                                                          if (live
-                                                                  is LiveWorkbenchModel &&
-                                                              p is LiveTerminalSession) {
-                                                            row = ExplorerExportDrag(
-                                                              model: live,
-                                                              source:
-                                                                  p as LiveTerminalSession,
-                                                              selection: () =>
-                                                                  selected
-                                                                      .contains(
-                                                                        f.id,
-                                                                      )
-                                                                  ? visible
-                                                                        .where(
-                                                                          (
-                                                                            entry,
-                                                                          ) => selected.contains(
-                                                                            entry.id,
-                                                                          ),
-                                                                        )
-                                                                        .toList()
-                                                                  : [f],
-                                                              // Belt and braces with the
-                                                              // wrap skip above: a
-                                                              // captured lease for an
-                                                              // editing row is declined,
-                                                              // so no native handoff can
-                                                              // cancel its pointer.
-                                                              canCapture: () =>
-                                                                  editing !=
-                                                                  f.id,
-                                                              child: row,
-                                                            );
-                                                          }
-                                                          item = f.folder
-                                                              ? KeyedSubtree(
-                                                                  key: _folderBounds
-                                                                      .putIfAbsent(
-                                                                        f.id,
-                                                                        GlobalKey
-                                                                            .new,
-                                                                      ),
-                                                                  child:
-                                                                      dropTarget(
-                                                                        folder:
-                                                                            f,
-                                                                        child:
-                                                                            row,
-                                                                      ),
-                                                                )
-                                                              : row;
-                                                        }
-                                                        // Validation errors render
-                                                        // below the row so the
-                                                        // editor box height is
-                                                        // independent of the
-                                                        // error text.
-                                                        if (editing == f.id &&
-                                                            renameError !=
-                                                                null) {
-                                                          item = Column(
-                                                            mainAxisSize:
-                                                                MainAxisSize
-                                                                    .min,
-                                                            crossAxisAlignment:
-                                                                CrossAxisAlignment
-                                                                    .stretch,
-                                                            children: [
-                                                              item,
-                                                              Padding(
-                                                                padding:
-                                                                    const EdgeInsets.only(
-                                                                      left: 34,
-                                                                      top: 2,
-                                                                    ),
-                                                                child: Text(
-                                                                  key:
-                                                                      const ValueKey(
-                                                                        'inline-rename-error',
-                                                                      ),
-                                                                  renameError!,
-                                                                  style: TextStyle(
-                                                                    fontSize:
-                                                                        11,
-                                                                    color: Theme.of(c)
-                                                                        .colorScheme
-                                                                        .error,
-                                                                  ),
-                                                                ),
-                                                              ),
-                                                            ],
-                                                          );
-                                                        }
-                                                        return item;
-                                                      },
-                                                    ),
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
+                                    ),
+                                  Positioned(
+                                    top: 8,
+                                    left: 0,
+                                    right: 0,
+                                    child: Center(
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 5,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: Theme.of(context)
+                                              .colorScheme
+                                              .primary
+                                              .withValues(alpha: .9),
+                                          borderRadius: BorderRadius.circular(
+                                            12,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          _explorerHotZone
+                                              ? '松开上传到当前目录（右侧热区）'
+                                              : hoverTarget != null
+                                              ? '松开上传到文件夹「${_folderObjects[hoverTarget]?.name ?? ''}」'
+                                              : '松开上传到当前目录',
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            color: Colors.white,
                                           ),
                                         ),
                                       ),
                                     ),
                                   ),
-                                ),
+                                ],
                               ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      // Touch shell adjust mode: the explicit way out besides
-                      // tapping outside the header.
-                      if (_touchColumns)
-                        Positioned(
-                          top: 6,
-                          right: 18,
-                          child: FilledButton.tonal(
-                            key: const ValueKey('touch-column-done'),
-                            onPressed: () =>
-                                setState(() => _touchColumns = false),
-                            child: const Text('完成'),
-                          ),
-                        ),
-                      if (_explorerOver)
-                        IgnorePointer(
-                          child: Stack(
-                            children: [
-                              if (_explorerHotZone)
-                                Positioned(
-                                  top: 0,
-                                  right: 0,
-                                  bottom: 0,
-                                  width: _explorerHotZoneWidth,
-                                  child: ColoredBox(
-                                    color: Theme.of(context).colorScheme.primary
-                                        .withValues(alpha: .16),
-                                  ),
-                                ),
-                              Positioned(
-                                top: 8,
-                                left: 0,
-                                right: 0,
-                                child: Center(
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 5,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .primary
-                                          .withValues(alpha: .9),
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                    child: Text(
-                                      _explorerHotZone
-                                          ? '松开上传到当前目录（右侧热区）'
-                                          : hoverTarget != null
-                                          ? '松开上传到文件夹「${_folderObjects[hoverTarget]?.name ?? ''}」'
-                                          : '松开上传到当前目录',
-                                      style: const TextStyle(
-                                        fontSize: 11,
-                                        color: Colors.white,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-              SizedBox(
-                // One merged status row: item count left, terminal link actions
-                // right; no separate strip below the list.
-                height: 30,
-                child: Row(
-                  children: [
-                    const SizedBox(width: 10),
-                    Text(
-                      '${visible.length} 项${selected.isNotEmpty ? ' · 已选 ${selected.length}' : ''}',
-                      style: TextStyle(
-                        fontSize: 10,
-                        color: Theme.of(context).hintColor,
+                            ),
+                        ],
                       ),
                     ),
-                    const Spacer(),
-                    if (m.isMock) const DeskBadge('模拟数据'),
-                    const SizedBox(width: 8),
-                    _terminalLinkActions(context, m),
-                  ],
-                ),
-              ),
-            ],
+                  ),
+                  if (showStatus)
+                    SizedBox(
+                      // One merged status row: item count left, terminal link actions
+                      // right; no separate strip below the list.
+                      height: 30,
+                      child: Row(
+                        children: [
+                          const SizedBox(width: 10),
+                          // The count (and the mock badge) gives way first —
+                          // ellipsis — when a scaled row has no room for it
+                          // beside the actions, which keep their places.
+                          Expanded(
+                            child: Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    '${visible.length} 项${selected.isNotEmpty ? ' · 已选 ${selected.length}' : ''}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      color: Theme.of(context).hintColor,
+                                    ),
+                                  ),
+                                ),
+                                if (m.isMock)
+                                  const Flexible(child: DeskBadge('模拟数据')),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          _terminalLinkActions(context, m),
+                        ],
+                      ),
+                    ),
+                ],
+              );
+            },
           ),
         ),
       ),

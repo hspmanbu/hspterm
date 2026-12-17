@@ -7,6 +7,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../platform/shell_draggable.dart';
+import '../platform/touch_shell.dart';
 import '../src/rust/api.dart' as rust;
 import '../src/rust/host_ordering.dart';
 import 'model.dart';
@@ -355,6 +357,19 @@ class _HostOrderingDialogState extends State<HostOrderingDialog> {
       ),
     ),
   );
+
+  /// A drag grip: the bare icon on the desktop; on the touch shell, where
+  /// the drag starts from a long press on it, a finger-sized target with
+  /// the icon centered in it.
+  Widget _grip(IconData icon, Key key, double size) => touchShell
+      ? SizedBox(
+          width: 28,
+          height: 28,
+          child: Center(
+            child: Icon(icon, key: key, size: size),
+          ),
+        )
+      : Icon(icon, key: key, size: size);
   bool _validHost(Object? data) =>
       data is _HostDrag &&
       identical(data.owner, draft) &&
@@ -435,17 +450,20 @@ class _HostOrderingDialogState extends State<HostOrderingDialog> {
               size: 16,
             ),
             trailing: actual
-                ? Draggable<Object>(
+                ? ShellDraggable<Object>(
                     data: _GroupDrag(d, id),
                     maxSimultaneousDrags: saving ? 0 : 1,
                     dragAnchorStrategy: pointerDragAnchorStrategy,
                     feedback: _feedback(name),
-                    child: Tooltip(
+                    // Touch shell: a long press on the grip starts the drag
+                    // and the tooltip must not take that press instead.
+                    child: ShellDragTooltip(
                       message: '拖动调整分组顺序',
-                      child: Icon(
+                      touchMessage: '长按拖动调整分组顺序',
+                      child: _grip(
                         Icons.drag_indicator,
-                        key: ValueKey('group-grip-$id'),
-                        size: 16,
+                        ValueKey('group-grip-$id'),
+                        16,
                       ),
                     ),
                   )
@@ -503,19 +521,20 @@ class _HostOrderingDialogState extends State<HostOrderingDialog> {
                 padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 4),
                 child: Row(
                   children: [
-                    Draggable<Object>(
+                    ShellDraggable<Object>(
                       data: _HostDrag(d, ids),
                       maxSimultaneousDrags: saving ? 0 : 1,
                       dragAnchorStrategy: pointerDragAnchorStrategy,
                       feedback: _feedback(
                         ids.length > 1 ? '${ids.length} 台主机' : h.name,
                       ),
-                      child: Tooltip(
+                      child: ShellDragTooltip(
                         message: '拖动排序，或拖到左侧分组 / 收藏',
-                        child: Icon(
+                        touchMessage: '长按拖动排序，或拖到左侧分组 / 收藏',
+                        child: _grip(
                           Icons.drag_indicator,
-                          key: ValueKey('host-grip-$id'),
-                          size: 17,
+                          ValueKey('host-grip-$id'),
+                          17,
                         ),
                       ),
                     ),
@@ -637,9 +656,11 @@ class _HostOrderingDialogState extends State<HostOrderingDialog> {
                                 ),
                               ],
                             ),
-                            const Text(
-                              '拖动主机可排序、移入分组或加入收藏。修改在保存后生效。',
-                              style: TextStyle(fontSize: 11),
+                            Text(
+                              touchShell
+                                  ? '长按拖动主机可排序、移入分组或加入收藏。修改在保存后生效。'
+                                  : '拖动主机可排序、移入分组或加入收藏。修改在保存后生效。',
+                              style: const TextStyle(fontSize: 11),
                             ),
                             const SizedBox(height: 8),
                             TextField(

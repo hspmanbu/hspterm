@@ -16,6 +16,25 @@ import 'settings_leave.dart';
 /// ("历史命令联想", 6 CJK characters) on one line next to its icon.
 const touchSettingsMenuWidth = 120.0;
 
+/// Width (layout units after the interface scale) from which the touch
+/// shell keeps the category column beside the content: the column, its
+/// divider and the content's padding must leave the form about the width a
+/// 1.0× phone has. Below it — every interface scale above 1.0× in portrait,
+/// a narrow window — the categories become a scrollable chip row over a
+/// single content column, so the form never shrinks to a sliver.
+const touchSettingsTwoPaneMinWidth = 380.0;
+
+/// Width of the content column from which the two theme preview cards sit
+/// side by side; below it they stack, so neither label wraps or clips.
+const themeCardsBesideMinWidth = 230.0;
+
+/// Header widths of the touch shell (layout units after the interface
+/// scale): below [touchSettingsCompactHeaderWidth] the three actions shrink
+/// to their labels, below [touchSettingsTitleMinWidth] the title goes too —
+/// the actions must never be clipped at the right edge.
+const touchSettingsCompactHeaderWidth = 300.0;
+const touchSettingsTitleMinWidth = 230.0;
+
 class SettingsPage extends StatefulWidget {
   const SettingsPage({
     super.key,
@@ -64,6 +83,14 @@ class SettingsPage extends StatefulWidget {
 class SettingsPageState extends State<SettingsPage> {
   final _leave = SettingsLeaveRegistry();
   final _panels = <String, Widget>{};
+
+  /// The content stack keeps its element (and with it every cached panel's
+  /// state) when the touch shell switches between the two panes and the
+  /// single column — a rotation or a scale change must not drop a draft.
+  final _contentKey = GlobalKey();
+
+  /// One key per category chip, to scroll the selected one into view.
+  final _chipKeys = <String, GlobalKey>{};
   bool _applying = false;
   bool? _themeDraft;
   Future<bool> canLeave() => _leave.canLeave(context);
@@ -72,6 +99,7 @@ class SettingsPageState extends State<SettingsPage> {
     if (mounted && !_applying) {
       FocusManager.instance.primaryFocus?.unfocus();
       setState(() => category = value);
+      _revealCategory();
     }
   }
 
@@ -86,7 +114,10 @@ class SettingsPageState extends State<SettingsPage> {
     if (!mounted) return;
     setState(() {
       _applying = false;
-      if (_leave.failedCategory != null) category = _leave.failedCategory!;
+      if (_leave.failedCategory != null) {
+        category = _leave.failedCategory!;
+        _revealCategory();
+      }
     });
     if (saved && close) m.show(WorkPage.workspace);
   }
@@ -103,6 +134,9 @@ class SettingsPageState extends State<SettingsPage> {
   @override
   void initState() {
     super.initState();
+    for (final name in categories.keys) {
+      _chipKeys[name] = GlobalKey();
+    }
     category = widget.initialCategory;
   }
 
@@ -151,6 +185,7 @@ class SettingsPageState extends State<SettingsPage> {
     child: DropdownButtonFormField<String>(
       key: ValueKey('setting-$label'),
       initialValue: (m.settings[label] ?? options.first) as String,
+      isExpanded: true,
       decoration: InputDecoration(labelText: label),
       items: [
         for (final s in options) DropdownMenuItem(value: s, child: Text(s)),
@@ -172,92 +207,10 @@ class SettingsPageState extends State<SettingsPage> {
   );
   List<Widget> get controls => switch (category) {
     '外观' => [
-      heading('主题与布局').guardSettings(
-        label: '界面主题',
-        dirty: () => _themeDraft != null && _themeDraft != m.light,
-        busy: () => false,
-        apply: () async {
-          final draft = _themeDraft;
-          if (draft != null) await m.applyTheme(draft);
-        },
-      ),
-      Row(
-        children: [
-          for (final light in [false, true])
-            Expanded(
-              child: Padding(
-                padding: EdgeInsets.only(right: light ? 0 : 12),
-                child: InkWell(
-                  key: ValueKey(light ? 'theme-light' : 'theme-dark'),
-                  borderRadius: BorderRadius.circular(7),
-                  onTap: m.themeAvailable
-                      ? () => setState(() => _themeDraft = light)
-                      : null,
-                  child: Container(
-                    height: 94,
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: light
-                          ? const Color(0xffeff3f7)
-                          : const Color(0xff111820),
-                      border: Border.all(
-                        color: (_themeDraft ?? m.light) == light
-                            ? Theme.of(context).colorScheme.primary
-                            : Theme.of(context).dividerColor,
-                        width: (_themeDraft ?? m.light) == light ? 2 : 1,
-                      ),
-                      borderRadius: BorderRadius.circular(7),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            for (final color in [
-                              Desk.accent,
-                              const Color(0xff7f9cbf),
-                              Desk.warning,
-                            ])
-                              Container(
-                                margin: const EdgeInsets.only(right: 4),
-                                width: 8,
-                                height: 8,
-                                decoration: BoxDecoration(
-                                  color: color,
-                                  borderRadius: BorderRadius.circular(2),
-                                ),
-                              ),
-                          ],
-                        ),
-                        const Spacer(),
-                        Text(
-                          light ? '浅色 · 云白' : '深色 · 石墨',
-                          style: TextStyle(
-                            color: light
-                                ? const Color(0xff24364a)
-                                : const Color(0xffd8e1ec),
-                            fontSize: 12,
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Container(
-                          height: 3,
-                          width: 75,
-                          color: light
-                              ? const Color(0xffc8d2dd)
-                              : const Color(0xff344253),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
-      const SizedBox(height: 24),
       // Android only: the interface scale — layout and text together, six
-      // steps kept on the device. Desktop has no such entry.
+      // steps kept on the device. Desktop has no such entry. It leads the
+      // category: at a large scale the page is short, and the way back to
+      // 1.0× must not sit below the fold.
       if (touchShell) ...[
         widget.uiScaleSettingsBuilder?.call(context) ??
             select('界面缩放', const [
@@ -268,8 +221,27 @@ class SettingsPageState extends State<SettingsPage> {
               '1.75×',
               '2.0×',
             ]),
-        const SizedBox(height: 14),
+        const SizedBox(height: 24),
       ],
+      heading('主题与布局').guardSettings(
+        label: '界面主题',
+        dirty: () => _themeDraft != null && _themeDraft != m.light,
+        busy: () => false,
+        apply: () async {
+          final draft = _themeDraft;
+          if (draft != null) await m.applyTheme(draft);
+        },
+      ),
+      // The two theme cards sit side by side while the content column is
+      // wide enough for both labels; a narrower column (an interface scale
+      // above 1.0× in portrait) stacks them, so neither label wraps.
+      LayoutBuilder(
+        builder: (context, box) => _themeCards(
+          context,
+          beside: box.maxWidth >= themeCardsBesideMinWidth,
+        ),
+      ),
+      const SizedBox(height: 24),
       if (widget.appearanceSettingsBuilder != null)
         widget.appearanceSettingsBuilder!(context)
       else
@@ -354,12 +326,21 @@ class SettingsPageState extends State<SettingsPage> {
             child: Row(
               children: [
                 Expanded(child: Text(entry.$1)),
-                OutlinedButton(
-                  onPressed: () =>
-                      notice(context, '快捷键编辑原型；不覆盖 Phase 2 的远端终端键位'),
-                  child: Text(
-                    entry.$2,
-                    style: const TextStyle(fontFamily: Desk.mono, fontSize: 11),
+                // A scaled phone has no room for the key beside the label:
+                // the button gives way with an ellipsis, never an overflow.
+                Flexible(
+                  child: OutlinedButton(
+                    onPressed: () =>
+                        notice(context, '快捷键编辑原型；不覆盖 Phase 2 的远端终端键位'),
+                    child: Text(
+                      entry.$2,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontFamily: Desk.mono,
+                        fontSize: 11,
+                      ),
+                    ),
                   ),
                 ),
               ],
@@ -526,37 +507,125 @@ class SettingsPageState extends State<SettingsPage> {
       ],
     ],
   };
-  Widget _buildCategory(BuildContext context) => ListView(
-    key: ValueKey('settings-content-$category'),
-    padding: const EdgeInsets.fromLTRB(24, 24, 24, 40),
-    children: [
-      Align(
-        alignment: Alignment.topLeft,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 800),
+  Widget _themeCards(BuildContext context, {required bool beside}) {
+    Widget card(bool light) => Padding(
+      padding: EdgeInsets.only(right: beside && !light ? 12 : 0),
+      child: InkWell(
+        key: ValueKey(light ? 'theme-light' : 'theme-dark'),
+        borderRadius: BorderRadius.circular(7),
+        onTap: m.themeAvailable
+            ? () => setState(() => _themeDraft = light)
+            : null,
+        child: Container(
+          height: 94,
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: light ? const Color(0xffeff3f7) : const Color(0xff111820),
+            border: Border.all(
+              color: (_themeDraft ?? m.light) == light
+                  ? Theme.of(context).colorScheme.primary
+                  : Theme.of(context).dividerColor,
+              width: (_themeDraft ?? m.light) == light ? 2 : 1,
+            ),
+            borderRadius: BorderRadius.circular(7),
+          ),
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              Row(
+                children: [
+                  for (final color in [
+                    Desk.accent,
+                    const Color(0xff7f9cbf),
+                    Desk.warning,
+                  ])
+                    Container(
+                      margin: const EdgeInsets.only(right: 4),
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        color: color,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                ],
+              ),
+              const Spacer(),
               Text(
-                category,
-                style: const TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.w600,
+                light ? '浅色 · 云白' : '深色 · 石墨',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: light
+                      ? const Color(0xff24364a)
+                      : const Color(0xffd8e1ec),
+                  fontSize: 12,
                 ),
               ),
-              const SizedBox(height: 8),
-              const SizedBox(height: 12),
-              for (final control in controls)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 14),
-                  child: control,
-                ),
+              const SizedBox(height: 4),
+              Container(
+                height: 3,
+                width: 75,
+                color: light
+                    ? const Color(0xffc8d2dd)
+                    : const Color(0xff344253),
+              ),
             ],
           ),
         ),
       ),
-    ],
-  );
+    );
+    final cards = [card(false), card(true)];
+    if (beside) {
+      return Row(children: [for (final c in cards) Expanded(child: c)]);
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [cards[0], const SizedBox(height: 10), cards[1]],
+    );
+  }
+
+  /// The content of one category. On the touch shell's single-column layout
+  /// the page keeps more of a scaled phone's width for the form.
+  Widget _buildCategory(BuildContext context, {bool touchSingle = false}) =>
+      ListView(
+        key: ValueKey('settings-content-$category'),
+        padding: touchSingle
+            ? const EdgeInsets.fromLTRB(16, 16, 16, 32)
+            : const EdgeInsets.fromLTRB(24, 24, 24, 40),
+        children: [
+          Align(
+            alignment: Alignment.topLeft,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 800),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // The single column's chip row names the category right
+                  // above; a second title would only cost a scaled phone
+                  // the height the first controls need.
+                  if (!touchSingle) ...[
+                    Text(
+                      category,
+                      style: const TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  const SizedBox(height: 12),
+                  for (final control in controls)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 14),
+                      child: control,
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      );
 
   /// One category entry. On the Android touch shell the tile is compact
   /// (tighter padding, gap and icon) so the narrow column keeps every label
@@ -595,9 +664,121 @@ class SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  /// Scrolls the chip row (single-column touch layout) so the selected
+  /// category is in view — also when another page asked for the category.
+  void _revealCategory() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final context = _chipKeys[category]?.currentContext;
+      if (context != null && context.mounted) {
+        Scrollable.ensureVisible(
+          context,
+          alignment: 0.5,
+          duration: const Duration(milliseconds: 150),
+        );
+      }
+    });
+  }
+
+  /// The category chip row of the touch shell's single-column layout.
+  Widget _categoryChips(BuildContext context) => SizedBox(
+    key: const ValueKey('settings-category-chips'),
+    height: 40,
+    child: ListView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      children: [
+        for (final entry in categories.entries)
+          Padding(
+            padding: const EdgeInsets.only(right: 6),
+            child: ChoiceChip(
+              key: _chipKeys[entry.key],
+              label: Text(entry.key, style: const TextStyle(fontSize: 12)),
+              selected: category == entry.key,
+              showCheckmark: false,
+              visualDensity: VisualDensity.compact,
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              onSelected: (_) => _chooseCategory(entry.key),
+            ),
+          ),
+      ],
+    ),
+  );
+
+  /// The header row. The three actions keep their full size while the row
+  /// has room for them beside the title; a scaled phone — 2.0× portrait is
+  /// ~205 layout units wide — compacts the buttons (30 tall, so the row
+  /// shrinks to 44 and the single column's first controls gain the height)
+  /// and finally drops the title (the chip row below names the page), so no
+  /// action is clipped.
+  Widget _header(BuildContext context, double width) {
+    final compact = touchShell && width < touchSettingsCompactHeaderWidth;
+    final showTitle = width >= touchSettingsTitleMinWidth;
+    // Overrides only: the theme's shape and colors stay.
+    final buttonStyle = compact
+        ? const ButtonStyle(
+            minimumSize: WidgetStatePropertyAll(Size(0, 30)),
+            padding: WidgetStatePropertyAll(
+              EdgeInsets.symmetric(horizontal: 8),
+            ),
+          )
+        : null;
+    final gap = compact ? 4.0 : 8.0;
+    return Container(
+      key: const ValueKey('settings-header'),
+      height: compact ? 44 : 49,
+      padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 18),
+      child: Row(
+        children: [
+          if (showTitle) ...[
+            const Text(
+              '设置',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(width: 12),
+          ],
+          if (width >= 900)
+            DeskBadge(
+              widget.transferSettingsBuilder == null ? '交互原型 · 不持久化' : '本机加密设置',
+            ),
+          const Spacer(),
+          TextButton(
+            key: const ValueKey('settings-cancel'),
+            style: buttonStyle,
+            onPressed: _applying ? null : _cancel,
+            child: const Text('取消'),
+          ),
+          SizedBox(width: gap),
+          OutlinedButton(
+            key: const ValueKey('settings-apply'),
+            style: buttonStyle,
+            onPressed: _applying ? null : _apply,
+            child: Text(_applying ? '应用中…' : '应用'),
+          ),
+          SizedBox(width: gap),
+          FilledButton(
+            key: const ValueKey('settings-ok'),
+            style: buttonStyle,
+            onPressed: _applying ? null : () => _apply(close: true),
+            child: const Text('确定'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    _panels[category] = _buildCategory(context);
+    // The page fills the window, so the (scaled) MediaQuery width is the
+    // width the layout below gets; deciding the shape here keeps the
+    // cached panels' padding in step with it.
+    final width = MediaQuery.sizeOf(context).width;
+    final touch = touchShell && width < 850;
+    // Two panes only while the category column leaves the form about the
+    // width a 1.0× phone has; a larger interface scale (or a narrower
+    // window) gets one content column under a scrollable chip row.
+    final single = touch && width < touchSettingsTwoPaneMinWidth;
+    _panels[category] = _buildCategory(context, touchSingle: single);
     final theme = Theme.of(context);
     return Theme(
       data: theme.copyWith(
@@ -614,108 +795,78 @@ class SettingsPageState extends State<SettingsPage> {
         registry: _leave,
         child: Column(
           children: [
-            Container(
-              height: 49,
-              padding: const EdgeInsets.symmetric(horizontal: 18),
-              child: Row(
-                children: [
-                  const Text(
-                    '设置',
-                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
-                  ),
-                  const SizedBox(width: 12),
-                  if (MediaQuery.sizeOf(context).width >= 900)
-                    DeskBadge(
-                      widget.transferSettingsBuilder == null
-                          ? '交互原型 · 不持久化'
-                          : '本机加密设置',
-                    ),
-                  const Spacer(),
-                  TextButton(
-                    key: const ValueKey('settings-cancel'),
-                    onPressed: _applying ? null : _cancel,
-                    child: const Text('取消'),
-                  ),
-                  const SizedBox(width: 8),
-                  OutlinedButton(
-                    key: const ValueKey('settings-apply'),
-                    onPressed: _applying ? null : _apply,
-                    child: Text(_applying ? '应用中…' : '应用'),
-                  ),
-                  const SizedBox(width: 8),
-                  FilledButton(
-                    key: const ValueKey('settings-ok'),
-                    onPressed: _applying ? null : () => _apply(close: true),
-                    child: const Text('确定'),
-                  ),
-                ],
-              ),
-            ),
+            _header(context, width),
             const Divider(height: 1),
             Expanded(
-              child: LayoutBuilder(
-                builder: (context, bounds) {
-                  // Android touch shell: a narrower category column gives the
-                  // form the room a phone screen cannot otherwise spare.
-                  // Desktop (and wide tablet layouts) keep the exact widths
-                  // they had.
-                  final touch = touchShell && bounds.maxWidth < 850;
-                  return Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      SizedBox(
-                        width: touch
-                            ? touchSettingsMenuWidth
-                            : bounds.maxWidth < 850
-                            ? 166
-                            : 210,
-                        child: ListView(
-                          padding: EdgeInsets.all(touch ? 6 : 9),
-                          children: [
-                            for (final entry in categories.entries)
-                              Padding(
-                                padding: const EdgeInsets.only(bottom: 4),
-                                child: _categoryTile(
-                                  context,
-                                  entry.key,
-                                  entry.value,
-                                  touch,
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                      VerticalDivider(
-                        width: 1,
-                        color: Theme.of(context).dividerColor,
-                      ),
-                      Expanded(
-                        child: Stack(
-                          children: [
-                            for (final entry in _panels.entries)
-                              Positioned.fill(
-                                key: ValueKey('settings-category-${entry.key}'),
-                                child: Offstage(
-                                  offstage: entry.key != category,
-                                  child: TickerMode(
-                                    enabled: entry.key == category,
-                                    child: ExcludeFocus(
-                                      excluding: entry.key != category,
-                                      child: SettingsLeaveScope(
-                                        registry: _leave,
-                                        category: entry.key,
-                                        child: entry.value,
+              child: Column(
+                children: [
+                  if (single) ...[
+                    _categoryChips(context),
+                    const Divider(height: 1),
+                  ],
+                  Expanded(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (!single) ...[
+                          SizedBox(
+                            width: touch
+                                ? touchSettingsMenuWidth
+                                : width < 850
+                                ? 166
+                                : 210,
+                            child: ListView(
+                              padding: EdgeInsets.all(touch ? 6 : 9),
+                              children: [
+                                for (final entry in categories.entries)
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 4),
+                                    child: _categoryTile(
+                                      context,
+                                      entry.key,
+                                      entry.value,
+                                      touch,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                          VerticalDivider(
+                            width: 1,
+                            color: Theme.of(context).dividerColor,
+                          ),
+                        ],
+                        Expanded(
+                          child: Stack(
+                            key: _contentKey,
+                            children: [
+                              for (final entry in _panels.entries)
+                                Positioned.fill(
+                                  key: ValueKey(
+                                    'settings-category-${entry.key}',
+                                  ),
+                                  child: Offstage(
+                                    offstage: entry.key != category,
+                                    child: TickerMode(
+                                      enabled: entry.key == category,
+                                      child: ExcludeFocus(
+                                        excluding: entry.key != category,
+                                        child: SettingsLeaveScope(
+                                          registry: _leave,
+                                          category: entry.key,
+                                          child: entry.value,
+                                        ),
                                       ),
                                     ),
                                   ),
                                 ),
-                              ),
-                          ],
+                            ],
+                          ),
                         ),
-                      ),
-                    ],
-                  );
-                },
+                      ],
+                    ),
+                  ),
+                ],
               ),
             ),
           ],

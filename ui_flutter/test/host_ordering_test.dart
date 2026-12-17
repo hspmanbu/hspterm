@@ -1,5 +1,7 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hspterm/platform/touch_shell.dart';
 import 'package:hspterm/src/rust/host_ordering.dart';
 import 'package:hspterm/workbench/host_ordering.dart';
 import 'package:hspterm/workbench/model.dart' show HostOrderingRefreshFailure;
@@ -385,4 +387,126 @@ void main() {
       await tester.pump();
     }
   });
+
+  testWidgets(
+    'touch shell: a swipe on the host list scrolls it and reorders nothing; the long-press drag on a grip does',
+    (tester) async {
+      touchShellOverride = true;
+      addTearDown(() => touchShellOverride = null);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(411, 731);
+      addTearDown(tester.view.reset);
+      // Enough hosts to overflow the phone-sized list.
+      final base = fixture();
+      final g = _Gateway()
+        ..view = OrderingView(
+          vaultScope: base.vaultScope,
+          revision: base.revision,
+          groups: base.groups,
+          hosts: [
+            for (var i = 0; i < 20; i++)
+              OrderingHost(
+                id: 'host-$i',
+                name: '主机 $i',
+                detail: 'user$i@$i.invalid:22',
+                groupId: 'group-default',
+                favorite: false,
+              ),
+          ],
+        );
+      final result = await _open(tester, g);
+      Finder row(String id) => find.byKey(ValueKey('order-host-$id'));
+      // The built rows, top to bottom: their ids must stay a consecutive run
+      // in the catalog order (a swipe may scroll, never reorder).
+      List<String> visible() {
+        final rows = find
+            .byWidgetPredicate(
+              (w) =>
+                  w.key is ValueKey<String> &&
+                  (w.key as ValueKey<String>).value.startsWith('order-host-'),
+            )
+            .evaluate()
+            .toList();
+        rows.sort(
+          (a, b) => tester
+              .getRect(find.byWidget(a.widget))
+              .top
+              .compareTo(tester.getRect(find.byWidget(b.widget)).top),
+        );
+        return [
+          for (final e in rows)
+            (e.widget.key as ValueKey<String>).value.replaceFirst(
+              'order-host-',
+              '',
+            ),
+        ];
+      }
+
+      void expectCatalogRun(List<String> ids) {
+        final first = int.parse(ids.first.replaceFirst('host-', ''));
+        expect(ids, [for (var i = 0; i < ids.length; i++) 'host-${first + i}']);
+      }
+
+      final before = visible();
+      expectCatalogRun(before);
+      expect(before.length, greaterThan(3));
+      // The finger swipe on a row: the list scrolls, no row is picked up,
+      // the order stays and nothing is saved.
+      await tester.drag(row('host-2'), const Offset(0, -200));
+      await tester.pumpAndSettle();
+      final after = visible();
+      expectCatalogRun(after);
+      expect(
+        int.parse(after.first.replaceFirst('host-', '')),
+        greaterThan(int.parse(before.first.replaceFirst('host-', ''))),
+        reason: 'the list scrolled under the finger',
+      );
+      for (final id in after) {
+        expect(
+          find.text('主机 ${id.replaceFirst('host-', '')}'),
+          findsOneWidget,
+          reason: 'no floating label',
+        );
+      }
+      expect(g.saved, isEmpty);
+      // Scroll back so the two rows of the swap are on screen together.
+      // (The first built row may be clipped at the list's top edge; start
+      // on the next one.)
+      await tester.drag(row(after[1]), const Offset(0, 2000));
+      await tester.pumpAndSettle();
+      expect(visible().first, 'host-0');
+      final grip = find.byKey(const ValueKey('host-grip-host-0'));
+      final hold = await tester.startGesture(tester.getCenter(grip));
+      await tester.pump(kLongPressTimeout + kPressTimeout);
+      expect(find.text('主机 0'), findsNWidgets(2), reason: 'row + label');
+      final target = tester.getRect(row('host-3'));
+      await hold.moveTo(Offset(target.center.dx, target.bottom - 4));
+      await tester.pump();
+      await hold.up();
+      await tester.pumpAndSettle();
+      expect(find.text('主机 0'), findsOneWidget);
+      expect(visible().take(5), [
+        'host-1',
+        'host-2',
+        'host-3',
+        'host-0',
+        'host-4',
+      ]);
+      expect(g.saved, isEmpty, reason: 'still a local proposal');
+      await tester.tap(find.byKey(const ValueKey('order-save')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('保存更改'));
+      await tester.pumpAndSettle();
+      expect(await result(), isA<HostOrderingResult>());
+      final d = g.saved.single;
+      expect(d.hostIds.take(5), [
+        'host-1',
+        'host-2',
+        'host-3',
+        'host-0',
+        'host-4',
+      ]);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

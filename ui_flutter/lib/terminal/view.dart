@@ -498,7 +498,10 @@ class TerminalViewState extends State<TerminalView>
   void _syncImeGeometry(rust.RenderFrame? f) {
     if (!(_connection?.attached ?? false)) return;
     final box = context.findRenderObject();
-    if (box is! RenderBox || !box.hasSize) return;
+    // A frame may still find the state mounted while its render object was
+    // already taken out of the tree (the pane is being swapped); reporting
+    // its transform then would only trip the framework's assertion.
+    if (box is! RenderBox || !box.hasSize || !box.attached) return;
     _connection!.setEditableSizeAndTransform(
       box.size,
       box.getTransformTo(null),

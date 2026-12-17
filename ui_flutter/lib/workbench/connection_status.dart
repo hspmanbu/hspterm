@@ -33,8 +33,8 @@ class WorkbenchConnectionStatus extends StatefulWidget {
   /// both texts into one row. The resource sample, when on, takes a row of
   /// its own at the whole width (a phone had no room for it beside the
   /// connection details), the connection details sit under it; a line
-  /// ellipsizes only once longer than the whole bar, with the full text in
-  /// its tooltip. Desktop keeps the single row.
+  /// longer than the bar wraps (the full text is in its tooltip too).
+  /// Desktop keeps the single row.
   final bool stacked;
   @override
   State<WorkbenchConnectionStatus> createState() =>
@@ -258,8 +258,8 @@ class _WorkbenchConnectionStatusState extends State<WorkbenchConnectionStatus>
   /// The touch shell layout (see [WorkbenchConnectionStatus.stacked]):
   /// with sampling on, the sample is the first row and the connection
   /// details the second; with it off, one row of details behind the monitor
-  /// icon that opens the panel. Both rows take the whole bar width and only
-  /// ellipsize beyond it.
+  /// icon that opens the panel. Both rows take the whole bar width and
+  /// wrap beyond it (the bar grows with them).
   Widget _stacked(
     BuildContext context,
     LiveTerminalSession source,
@@ -272,15 +272,12 @@ class _WorkbenchConnectionStatusState extends State<WorkbenchConnectionStatus>
     final lineStyle = DefaultTextStyle.of(context).style.merge(hint);
     final detailsTooltip =
         '$details\nRTT 取自当前 SSH 心跳成功 ACK，包含本机排队与当前 SSH 路线。不额外探测；关闭心跳、旧兼容模式或尚无有效样本显示 —。资源检查使用原连接的独立通道。';
+    // Both lines wrap inside the bar's width: the touch bar is as tall as
+    // it needs, and at a large interface scale a phone's bar is too narrow
+    // for the details on one line — ellipsis there hid the PTY size.
     Widget text(String value, String tooltip, {Key? key}) => Tooltip(
       message: tooltip,
-      child: Text(
-        value,
-        key: key,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: lineStyle,
-      ),
+      child: Text(value, key: key, softWrap: true, style: lineStyle),
     );
     Widget monitor(Widget child) => InkWell(
       key: const ValueKey('remote-inspection-status'),

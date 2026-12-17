@@ -79,12 +79,18 @@ class WorkbenchApp extends StatefulWidget {
     this.onVaultReset,
     this.initialNotice,
     this.modelFactory,
+    this.uiLayoutGateway,
   });
   final LiveWorkbenchModel? model;
 
   /// Builds the model when [model] is null (the real lock screen). Tests
   /// substitute a model whose preview-cache shutdown needs no native library.
   final LiveWorkbenchModel Function()? modelFactory;
+
+  /// Touch shell: where the interface scale and the panel width are stored;
+  /// defaults to the plain file beside the vault. Tests substitute an
+  /// in-memory store to start at a chosen scale.
+  final UiLayoutPreferenceGateway? uiLayoutGateway;
   final bool frameInitialized;
   final String? vaultPath;
   final Future<void> Function(String)? fileOpener;
@@ -229,7 +235,7 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
       );
       // Interface scale and panel width: a plain file beside the vault,
       // readable before it opens, so the lock screen is scaled as well.
-      _uiLayout = UiLayoutPreferenceController();
+      _uiLayout = UiLayoutPreferenceController(gateway: widget.uiLayoutGateway);
       unawaited(_loadUiLayout());
     }
     _noticeHub = TerminalNoticeHub(

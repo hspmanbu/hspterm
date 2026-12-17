@@ -984,15 +984,25 @@ class _TouchNavBar extends StatelessWidget {
                                   ? disabled
                                   : scheme.onSurfaceVariant),
                       ),
-                      Text(
-                        label,
-                        style: TextStyle(
-                          fontSize: 10,
-                          color: active
-                              ? scheme.primary
-                              : (_locked(id, connected)
-                                    ? disabled
-                                    : scheme.onSurfaceVariant),
+                      // A label never wraps: at a large interface scale
+                      // the six cells of a phone get narrow, and 本地文件
+                      // scales down to its cell instead of breaking into
+                      // two lines (softWrap off keeps it one run).
+                      FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          softWrap: false,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 10,
+                            color: active
+                                ? scheme.primary
+                                : (_locked(id, connected)
+                                      ? disabled
+                                      : scheme.onSurfaceVariant),
+                          ),
                         ),
                       ),
                     ],
@@ -1036,6 +1046,67 @@ class _TouchPanelRail extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      key: const ValueKey('touch-rail'),
+      width: width,
+      color: scheme.surface,
+      // Landscape at a large interface scale leaves a short window (2.0× on
+      // a phone: about 120 layout units); the three entries share what is
+      // there, down to 36 each, and scroll only below that.
+      child: LayoutBuilder(
+        builder: (context, box) {
+          final height = box.hasBoundedHeight
+              ? ((box.maxHeight - 6) / 3).clamp(36.0, 50.0)
+              : entryHeight;
+          final column = Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const SizedBox(height: 6),
+              entry(
+                context,
+                'sftp',
+                WorkbenchPanel.sftp,
+                Icons.folder_open_outlined,
+                'SFTP',
+                height,
+              ),
+              entry(
+                context,
+                'queue',
+                WorkbenchPanel.queue,
+                Icons.swap_vert,
+                '传输队列',
+                height,
+              ),
+              entry(
+                context,
+                'local',
+                WorkbenchPanel.local,
+                Icons.phone_android_outlined,
+                '本地文件',
+                height,
+              ),
+            ],
+          );
+          return 6 + 3 * height > box.maxHeight
+              ? SingleChildScrollView(child: column)
+              : column;
+        },
+      ),
+    );
+  }
+
+  static const entryHeight = 50.0;
+
+  Widget entry(
+    BuildContext context,
+    String id,
+    WorkbenchPanel kind,
+    IconData icon,
+    String label,
+    double height,
+  ) {
     final m = model, scheme = Theme.of(context).colorScheme;
     final connected = m.sessions.isNotEmpty;
     // Beside the start page the only panel that can be in front is 本地文件
@@ -1045,76 +1116,49 @@ class _TouchPanelRail extends StatelessWidget {
         : onStartPage
         ? (m.localFiles ? WorkbenchPanel.local : null)
         : m.touchPanel;
-    Widget entry(String id, WorkbenchPanel kind, IconData icon, String label) {
-      final active = panel == kind;
-      final locked = !connected && kind != WorkbenchPanel.local;
-      final color = active
-          ? scheme.primary
-          : (locked
-                ? scheme.onSurfaceVariant.withValues(alpha: .35)
-                : scheme.onSurfaceVariant);
-      return Semantics(
-        button: true,
-        selected: active,
-        enabled: !locked,
-        child: InkWell(
-          key: ValueKey('touch-rail-$id'),
-          onTap: locked
-              ? () => showTouchNotice(
-                  context,
-                  '请先连接主机',
-                  duration: const Duration(seconds: 3),
-                )
-              : onStartPage && kind != WorkbenchPanel.local
-              ? () => m.leaveStartPageForTouchPanel(kind)
-              : () => m.toggleTouchPanel(kind),
-          child: Container(
-            width: width,
-            height: 50,
-            color: active ? scheme.primary.withValues(alpha: .14) : null,
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Badge(
-                  isLabelVisible: id == 'queue' && m.hasTransferErrors,
-                  backgroundColor: Desk.warning,
-                  child: Icon(icon, size: 20, color: color),
-                ),
-                Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 9, color: color),
-                ),
-              ],
-            ),
+    final active = panel == kind;
+    final locked = !connected && kind != WorkbenchPanel.local;
+    final color = active
+        ? scheme.primary
+        : (locked
+              ? scheme.onSurfaceVariant.withValues(alpha: .35)
+              : scheme.onSurfaceVariant);
+    return Semantics(
+      button: true,
+      selected: active,
+      enabled: !locked,
+      child: InkWell(
+        key: ValueKey('touch-rail-$id'),
+        onTap: locked
+            ? () => showTouchNotice(
+                context,
+                '请先连接主机',
+                duration: const Duration(seconds: 3),
+              )
+            : onStartPage && kind != WorkbenchPanel.local
+            ? () => m.leaveStartPageForTouchPanel(kind)
+            : () => m.toggleTouchPanel(kind),
+        child: Container(
+          width: width,
+          height: height,
+          color: active ? scheme.primary.withValues(alpha: .14) : null,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Badge(
+                isLabelVisible: id == 'queue' && m.hasTransferErrors,
+                backgroundColor: Desk.warning,
+                child: Icon(icon, size: 20, color: color),
+              ),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 9, color: color),
+              ),
+            ],
           ),
         ),
-      );
-    }
-
-    return Container(
-      key: const ValueKey('touch-rail'),
-      width: width,
-      color: scheme.surface,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          const SizedBox(height: 6),
-          entry(
-            'sftp',
-            WorkbenchPanel.sftp,
-            Icons.folder_open_outlined,
-            'SFTP',
-          ),
-          entry('queue', WorkbenchPanel.queue, Icons.swap_vert, '传输队列'),
-          entry(
-            'local',
-            WorkbenchPanel.local,
-            Icons.phone_android_outlined,
-            '本地文件',
-          ),
-        ],
       ),
     );
   }
@@ -1365,12 +1409,21 @@ class _StartPageState extends State<StartPage> {
               children: [
                 const Row(children: [DeskBadge('SSH / SFTP')]),
                 const SizedBox(height: 18),
-                const Text(
-                  '开始新的连接',
-                  style: TextStyle(
-                    fontSize: 29,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: -.5,
+                // One line at any interface scale: a 2.0× phone is ~205
+                // layout units wide and the six-character title would wrap
+                // with a lone 接 on the second line — it scales down to the
+                // column instead of breaking (like the nav labels).
+                const FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    '开始新的连接',
+                    maxLines: 1,
+                    style: TextStyle(
+                      fontSize: 29,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: -.5,
+                    ),
                   ),
                 ),
                 const SizedBox(height: 10),

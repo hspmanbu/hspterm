@@ -258,40 +258,81 @@ abstract final class Desk {
 /// every tool's target shrinks to what the width allows (never under 32dp,
 /// never over 40dp). Both states use the same height, so switching from
 /// the quick bar to the selection's actions never moves the list.
+///
+/// A selection bar passes its 取消 button as [pinned]: when even the 32dp
+/// minimum no longer fits (an interface scale above 1.0× in portrait), the
+/// tools scroll horizontally and that button stays at the right end, so
+/// leaving the selection never depends on scrolling.
 class TouchToolbarRow extends StatelessWidget {
   const TouchToolbarRow({
     super.key,
     required this.slots,
     required this.children,
+    this.pinned,
   });
 
-  /// How many tools the row shows at most (the 取消 button after the
-  /// Spacer included, the count label not).
+  /// How many tools the row shows at most (the count label not): the 取消
+  /// button after the Spacer included in a plain row, the scrolling tools
+  /// alone next to a [pinned] one.
   final int slots;
   final List<Widget> children;
+
+  /// The one tool that stays visible at the right end while the tools
+  /// scroll.
+  final Widget? pinned;
 
   static const height = 36.0;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, box) {
-      final label = 44.0;
-      final width = ((box.maxWidth - 10 - label) / slots).clamp(32.0, 40.0);
+      const label = 44.0;
+      final pinned = this.pinned;
+      // Every tool — the pinned one included — gets the same target.
+      final width =
+          ((box.maxWidth - 10 - label) / (slots + (pinned != null ? 1 : 0)))
+              .clamp(32.0, 40.0);
+      final pin = pinned == null ? 0.0 : width;
       final scheme = Theme.of(context).colorScheme;
-      return Theme(
-        data: Theme.of(context).copyWith(
-          visualDensity: VisualDensity.compact,
-          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          iconButtonTheme: IconButtonThemeData(
-            style: IconButton.styleFrom(
-              foregroundColor: scheme.onSurfaceVariant,
-              minimumSize: Size(width, height + 8),
-              maximumSize: Size(width, height + 8),
-              padding: EdgeInsets.zero,
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            ),
+      final theme = Theme.of(context).copyWith(
+        visualDensity: VisualDensity.compact,
+        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        iconButtonTheme: IconButtonThemeData(
+          style: IconButton.styleFrom(
+            foregroundColor: scheme.onSurfaceVariant,
+            minimumSize: Size(width, height + 8),
+            maximumSize: Size(width, height + 8),
+            padding: EdgeInsets.zero,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
           ),
         ),
+      );
+      if (pinned != null) {
+        // The tools get what the label and the pinned tool leave, at their
+        // computed target; once that no longer fits they scroll instead.
+        final fits = 10 + label + slots * width + pin <= box.maxWidth;
+        return Theme(
+          data: theme,
+          child: SizedBox(
+            height: height,
+            child: Row(
+              children: [
+                Expanded(
+                  child: fits
+                      ? Row(children: children)
+                      : SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(children: children),
+                        ),
+                ),
+                SizedBox(width: pin, child: pinned),
+              ],
+            ),
+          ),
+        );
+      }
+      return Theme(
+        data: theme,
         child: SizedBox(
           height: height,
           child: Row(children: children),
@@ -340,8 +381,12 @@ class DeskBadge extends StatelessWidget {
         border: Border.all(color: c.withValues(alpha: .25)),
         borderRadius: BorderRadius.circular(4),
       ),
+      // One line: where a scaled page has no room for the badge, a
+      // Flexible around it ellipsizes instead of overflowing.
       child: Text(
         text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
         style: TextStyle(fontSize: 10, color: c, fontWeight: FontWeight.w500),
       ),
     );

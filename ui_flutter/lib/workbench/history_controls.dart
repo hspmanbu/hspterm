@@ -441,27 +441,43 @@ class _HistoryControlsPanelState extends State<HistoryControlsPanel> {
           runSpacing: 8,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            DropdownButton<String?>(
-              key: const ValueKey('history-command-host-filter'),
-              value: _commandHostFilter,
-              items: [
-                const DropdownMenuItem<String?>(
-                  value: null,
-                  child: Text('全部主机'),
+            // A host name longer than the row must not push the actions off
+            // the page: an item ellipsizes at 240dp, and on a row narrower
+            // than that the button takes the width it has.
+            LayoutBuilder(
+              builder: (context, box) => ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 264),
+                child: DropdownButton<String?>(
+                  key: const ValueKey('history-command-host-filter'),
+                  value: _commandHostFilter,
+                  isExpanded: box.maxWidth < 264,
+                  items: [
+                    const DropdownMenuItem<String?>(
+                      value: null,
+                      child: Text('全部主机'),
+                    ),
+                    ...?source?.hosts.map(
+                      (h) => DropdownMenuItem<String?>(
+                        value: h.id,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 240),
+                          child: Text(
+                            h.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                  onChanged: _busy
+                      ? null
+                      : (value) {
+                          setState(() => _commandHostFilter = value);
+                          _searchCommands();
+                        },
                 ),
-                ...?source?.hosts.map(
-                  (h) => DropdownMenuItem<String?>(
-                    value: h.id,
-                    child: Text(h.name),
-                  ),
-                ),
-              ],
-              onChanged: _busy
-                  ? null
-                  : (value) {
-                      setState(() => _commandHostFilter = value);
-                      _searchCommands();
-                    },
+              ),
             ),
             if (_commandLoading)
               const SizedBox(

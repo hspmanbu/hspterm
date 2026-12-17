@@ -174,9 +174,17 @@ void main() {
           // No second sample yet: CPU and rates read —, memory and disk
           // are single-sample values.
           expect(label, 'CPU — · 内存 75% · 根盘 75% · 收↓— 发↑—');
-          // The whole sample reads in full at a phone bar's width; a narrower
-          // bar ellipsizes the line instead of overflowing.
-          expect(sample.didExceedMaxLines, !fits, reason: 'width $width');
+          // The whole sample reads in full at a phone bar's width; a
+          // narrower bar (a large interface scale) wraps the line instead
+          // of ellipsizing it — nothing of the sample is hidden.
+          expect(sample.didExceedMaxLines, isFalse, reason: 'width $width');
+          expect(
+            sample.size.height,
+            fits
+                ? lessThanOrEqualTo(sample.preferredLineHeight + 1)
+                : greaterThan(sample.preferredLineHeight * 1.5),
+            reason: 'a narrow bar wraps, a wide one keeps one line',
+          );
           expect(
             tester.getRect(connection).top - tester.getRect(resource).bottom,
             lessThan(6),
