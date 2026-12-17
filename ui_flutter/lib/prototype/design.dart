@@ -123,6 +123,22 @@ Future<T?> showBoundedDialog<T>(
   barrierDismissible: barrierDismissible,
 );
 
+/// A point in window coordinates (pointer `globalPosition`, a box's
+/// `localToGlobal`) converted to the coordinate space of the root overlay —
+/// the space `showMenu` places its route in. The identity unless the touch
+/// shell's interface scale (see `UiScale`) lays the overlay subtree out in
+/// a smaller window than it paints; then the menu would otherwise open
+/// `scale` times too far to the bottom right.
+Offset overlayMenuPoint(BuildContext context, Offset global) {
+  final overlay = Overlay.maybeOf(
+    context,
+    rootOverlay: true,
+  )?.context.findRenderObject();
+  return overlay is RenderBox && overlay.attached
+      ? overlay.globalToLocal(global)
+      : global;
+}
+
 abstract final class Desk {
   static const accent = Color(0xff70cbb2);
   static const warning = Color(0xffe5b975);

@@ -330,7 +330,10 @@ Future<void> showDirectoryBookmarkPopup(
 }) async {
   final directory = source.path, generation = source.connectionGeneration;
   final box = context.findRenderObject() as RenderBox?;
-  final anchor = box?.localToGlobal(Offset(0, box.size.height)) ?? Offset.zero;
+  final anchor = overlayMenuPoint(
+    context,
+    box?.localToGlobal(Offset(0, box.size.height)) ?? Offset.zero,
+  );
   final items = (await model.listPathBookmarks(source))
       .where(
         (item) => global ? item.hostId == null : item.hostId == source.host.id,

@@ -7,6 +7,7 @@ import 'command_palette.dart';
 import 'dart:async';
 import 'dart:ui' show AppExitResponse;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -18,9 +19,11 @@ import 'model.dart';
 import 'back_policy.dart';
 import '../platform/touch_shell.dart';
 import 'settings.dart';
+import 'queue.dart';
 import 'workspace.dart';
 import 'tabs.dart';
 import 'window_chrome.dart';
+import '../workbench/ui_layout_prefs.dart' show UiScale;
 
 const prototypeWindow = MethodChannel('hspterm/prototype_window');
 
@@ -67,7 +70,11 @@ class PrototypeApp extends StatefulWidget {
     this.sftpViewSettingsBuilder,
     this.touchKeybarBuilder,
     this.touchKeybarSettingsBuilder,
+    this.uiScaleSettingsBuilder,
     this.localFilesBuilder,
+    this.panelQueueBuilder,
+    this.uiScale,
+    this.onPanelWidthSettled,
   });
   final WorkbenchModel? model;
   final bool frameInitialized;
@@ -103,6 +110,21 @@ class PrototypeApp extends StatefulWidget {
   /// Android touch shell: settings entry of the key strip (hides with the
   /// soft keyboard, or stays at the bottom of the terminal).
   final WidgetBuilder? touchKeybarSettingsBuilder;
+
+  /// Android touch shell: settings entry of the interface scale (外观).
+  final WidgetBuilder? uiScaleSettingsBuilder;
+
+  /// Android touch shell: the interface scale applied to the whole app (see
+  /// [UiScale]); null or 1 leaves the shell exactly as it was.
+  final ValueListenable<double>? uiScale;
+
+  /// Android touch shell landscape: the transfer queue as a panel content of
+  /// its own (the rail's 传输队列 entry); defaults to the prototype queue.
+  final WidgetBuilder? panelQueueBuilder;
+
+  /// Android touch shell landscape: the side panel width once a drag of its
+  /// boundary settled, for the device-local memory.
+  final ValueChanged<double>? onPanelWidthSettled;
   @override
   State<PrototypeApp> createState() => PrototypeAppState();
 }
@@ -192,6 +214,44 @@ class PrototypeAppState extends State<PrototypeApp> {
     m.show(WorkPage.workspace);
   }
 
+  /// The workspace page: the quick-connect page or the workbench. On a
+  /// phone (one pane at a time) 本地文件 is the one pane that shows without
+  /// a host: no start page in front of it. Landscape has a terminal area
+  /// beside the rail that no session fills yet — there the start page stays
+  /// in it (see [_WorkbenchBody.startPage]), with 本地文件 in the panel.
+  Widget _workspace({required bool narrow, required bool keyboardOpen}) {
+    final start = StartPage(
+      model: m,
+      manage: () => navigate(WorkPage.hosts),
+      create: () async {
+        await navigate(WorkPage.hosts);
+        await WidgetsBinding.instance.endOfFrame;
+        if (m.page == WorkPage.hosts) {
+          _hosts.currentState?.choose(null);
+        }
+      },
+    );
+    Widget body(WidgetBuilder? startPage) => _WorkbenchBody(
+      model: m,
+      terminalBuilder: widget.terminalBuilder,
+      sidebarBuilder: widget.sidebarBuilder,
+      localFilesBuilder: widget.localFilesBuilder,
+      panelQueueBuilder: widget.panelQueueBuilder,
+      touchKeybarBuilder: widget.touchKeybarBuilder,
+      keyboardOpen: keyboardOpen,
+      onPanelWidthSettled: widget.onPanelWidthSettled,
+      narrow: narrow,
+      startPage: startPage,
+    );
+    final hostless = m.root == null;
+    if (!(touchShell && !narrow)) {
+      return m.startPage || (hostless && !m.localFiles) ? start : body(null);
+    }
+    // Landscape: the + strip's new tab, or no session at all — the page
+    // fills the terminal area, whatever pane the panel selected.
+    return body(m.startPage || hostless ? (_) => start : null);
+  }
+
   void _backHint(BuildContext context, String text, {Duration? duration}) {
     final messenger = ScaffoldMessenger.maybeOf(context);
     if (messenger == null) return;
@@ -217,8 +277,9 @@ class PrototypeAppState extends State<PrototypeApp> {
     final status = widget.statusBarBuilder?.call(context);
     if (status != null) {
       // Tablets keep the desktop's quiet notice box beside the status; a
-      // phone has no room for it (warnings and errors still pop up).
-      if (MediaQuery.sizeOf(context).width >= touchNarrowBreakpoint) {
+      // phone has no room for it (warnings and errors still pop up). The
+      // phone/tablet split counts the width before the interface scale.
+      if (!touchNarrowLayout(context)) {
         return Row(
           children: [
             SizedBox(
@@ -266,7 +327,12 @@ class PrototypeAppState extends State<PrototypeApp> {
       await hosts.touchBackToList();
       return;
     }
-    final panelOpen = m.page == WorkPage.workspace && !m.startPage && m.sidebar;
+    // Landscape: the 本地文件 panel beside the quick-connect page (which
+    // stays in the terminal area) closes first too.
+    final panelOpen =
+        m.page == WorkPage.workspace &&
+        m.sidebar &&
+        (!m.startPage || (touchShell && !m.touchNarrow && m.localFiles));
     switch (_back.press(
       panelOpen: panelOpen,
       onWorkspace: m.page == WorkPage.workspace,
@@ -437,22 +503,37 @@ class PrototypeAppState extends State<PrototypeApp> {
       navigatorKey: widget.navigatorKey ?? _navigator,
       debugShowCheckedModeBanner: false,
       theme: Desk.theme(m.light),
-      builder: (_, child) => ApplicationKeyScope(
-        binding: widget.paletteBinding,
-        openPalette: () async {
-          final context = (widget.navigatorKey ?? _navigator).currentContext;
-          if (mounted && context != null) await commandPanel(context);
-        },
-        child: child!,
-      ),
+      builder: (_, child) {
+        final scoped = ApplicationKeyScope(
+          binding: widget.paletteBinding,
+          openPalette: () async {
+            final context = (widget.navigatorKey ?? _navigator).currentContext;
+            if (mounted && context != null) await commandPanel(context);
+          },
+          child: child!,
+        );
+        // Touch shell interface scale: the whole shell below the navigator
+        // (routes, dialogs and menus included) lays out in a window `scale`
+        // times smaller and paints `scale` times larger. The same widget
+        // instance stays the child, so a scale change resizes without
+        // rebuilding any state. Desktop passes no scale.
+        final scale = widget.uiScale;
+        return scale == null
+            ? scoped
+            : ValueListenableBuilder<double>(
+                valueListenable: scale,
+                builder: (_, value, _) => UiScale(scale: value, child: scoped),
+              );
+      },
       home: Builder(
         builder: (context) {
           // Android touch shell: one pane at a time below the breakpoint, the
           // soft-keyboard key strip and the system back policy. Desktop keeps
-          // its exact widget tree.
+          // its exact widget tree. The breakpoint counts the window width
+          // before the interface scale, so enlarging the interface never
+          // turns a tablet into the phone layout.
           final touch = touchShell;
-          final narrow =
-              touch && MediaQuery.sizeOf(context).width < touchNarrowBreakpoint;
+          final narrow = touch && touchNarrowLayout(context);
           final keyboardOpen =
               touch && MediaQuery.viewInsetsOf(context).bottom > 0;
           m.touchNarrow = narrow;
@@ -685,41 +766,20 @@ class PrototypeAppState extends State<PrototypeApp> {
                         widget.terminalPreferencesBuilder,
                     touchKeybarSettingsBuilder:
                         widget.touchKeybarSettingsBuilder,
+                    uiScaleSettingsBuilder: widget.uiScaleSettingsBuilder,
                     diagnosticsBuilder: widget.diagnosticsBuilder,
                     fileOpenSettingsBuilder: widget.fileOpenSettingsBuilder,
                     sshNetworkSettingsBuilder: widget.sshNetworkSettingsBuilder,
                   ),
-                  WorkPage.workspace =>
-                    // 本地文件 is the one pane that shows without a host
-                    // (touch shell): no start page in front of it.
-                    m.startPage || (m.root == null && !m.localFiles)
-                        ? StartPage(
-                            model: m,
-                            manage: () => navigate(WorkPage.hosts),
-                            create: () async {
-                              await navigate(WorkPage.hosts);
-                              await WidgetsBinding.instance.endOfFrame;
-                              if (m.page == WorkPage.hosts) {
-                                _hosts.currentState?.choose(null);
-                              }
-                            },
-                          )
-                        : _WorkbenchBody(
-                            model: m,
-                            terminalBuilder: widget.terminalBuilder,
-                            sidebarBuilder: widget.sidebarBuilder,
-                            localFilesBuilder: widget.localFilesBuilder,
-                            narrow: narrow,
-                          ),
+                  WorkPage.workspace => _workspace(
+                    narrow: narrow,
+                    keyboardOpen: keyboardOpen,
+                  ),
                 },
               ),
-              // The key strip hugs the terminal's bottom edge: directly under
-              // it while the keyboard is closed (the user kept it on), or
-              // right above the IME while typing, where the navigation and the
-              // status line step aside.
-              if (touch && !keyboardOpen)
-                widget.touchKeybarBuilder?.call(context, keyboardOpen) ??
-                    const SizedBox.shrink(),
+              // The key strip lives under the terminal area (see
+              // _WorkbenchBody): with the SFTP panel in front on a phone
+              // there is no terminal to reach, so nothing shows here.
               if (narrow && !keyboardOpen)
                 _TouchNavBar(
                   model: m,
@@ -799,9 +859,6 @@ class PrototypeAppState extends State<PrototypeApp> {
                           ],
                         ),
                 ),
-              if (touch && keyboardOpen)
-                widget.touchKeybarBuilder?.call(context, keyboardOpen) ??
-                    const SizedBox.shrink(),
             ],
           );
           // Edge-to-edge Android: keep the shell off the status,
@@ -958,33 +1015,221 @@ class _TouchNavBar extends StatelessWidget {
   }
 }
 
+/// Fixed left rail of the touch shell in landscape (width ≥ 600dp before the
+/// interface scale): SFTP / 传输队列 / 本地文件. A tap shows that content in
+/// the side panel beside the terminal; tapping the entry already in front
+/// collapses the panel, leaving the terminal the whole width. Only the entry
+/// whose panel is open is highlighted; with the panel collapsed none is.
+/// The queue is a panel content of its own here, exactly like the two file
+/// lists — not a page inside the SFTP panel. The rail stands beside the
+/// quick-connect page as well (see [_WorkbenchBody.startPage]): there only
+/// 本地文件 opens a panel, SFTP and the queue leave the page for the
+/// workbench, and nothing is lit while the page is up alone.
+class _TouchPanelRail extends StatelessWidget {
+  const _TouchPanelRail({required this.model, this.onStartPage = false});
+  final WorkbenchModel model;
+
+  /// The quick-connect page is in front of the terminal area.
+  final bool onStartPage;
+
+  static const width = 46.0;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = model, scheme = Theme.of(context).colorScheme;
+    final connected = m.sessions.isNotEmpty;
+    // Beside the start page the only panel that can be in front is 本地文件
+    // (SFTP and the queue need the workbench's session).
+    final panel = !m.sidebar
+        ? null
+        : onStartPage
+        ? (m.localFiles ? WorkbenchPanel.local : null)
+        : m.touchPanel;
+    Widget entry(String id, WorkbenchPanel kind, IconData icon, String label) {
+      final active = panel == kind;
+      final locked = !connected && kind != WorkbenchPanel.local;
+      final color = active
+          ? scheme.primary
+          : (locked
+                ? scheme.onSurfaceVariant.withValues(alpha: .35)
+                : scheme.onSurfaceVariant);
+      return Semantics(
+        button: true,
+        selected: active,
+        enabled: !locked,
+        child: InkWell(
+          key: ValueKey('touch-rail-$id'),
+          onTap: locked
+              ? () => showTouchNotice(
+                  context,
+                  '请先连接主机',
+                  duration: const Duration(seconds: 3),
+                )
+              : onStartPage && kind != WorkbenchPanel.local
+              ? () => m.leaveStartPageForTouchPanel(kind)
+              : () => m.toggleTouchPanel(kind),
+          child: Container(
+            width: width,
+            height: 50,
+            color: active ? scheme.primary.withValues(alpha: .14) : null,
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Badge(
+                  isLabelVisible: id == 'queue' && m.hasTransferErrors,
+                  backgroundColor: Desk.warning,
+                  child: Icon(icon, size: 20, color: color),
+                ),
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 9, color: color),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      key: const ValueKey('touch-rail'),
+      width: width,
+      color: scheme.surface,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const SizedBox(height: 6),
+          entry(
+            'sftp',
+            WorkbenchPanel.sftp,
+            Icons.folder_open_outlined,
+            'SFTP',
+          ),
+          entry('queue', WorkbenchPanel.queue, Icons.swap_vert, '传输队列'),
+          entry(
+            'local',
+            WorkbenchPanel.local,
+            Icons.phone_android_outlined,
+            '本地文件',
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _WorkbenchBody extends StatelessWidget {
   const _WorkbenchBody({
     required this.model,
     this.terminalBuilder,
     this.sidebarBuilder,
     this.localFilesBuilder,
+    this.panelQueueBuilder,
+    this.touchKeybarBuilder,
+    this.keyboardOpen = false,
+    this.onPanelWidthSettled,
     this.narrow = false,
+    this.startPage,
   });
   final WorkbenchModel model;
   final TerminalSurfaceBuilder? terminalBuilder;
   final WidgetBuilder? sidebarBuilder;
   final WidgetBuilder? localFilesBuilder;
 
+  /// Touch shell landscape: the transfer queue as a panel of its own.
+  final WidgetBuilder? panelQueueBuilder;
+
+  /// Touch shell: the soft-keyboard key strip, built under the terminal
+  /// area only — never under the side panel, and not at all when no
+  /// terminal is on screen (the SFTP pane in front on a phone).
+  final Widget Function(BuildContext context, bool keyboardOpen)?
+  touchKeybarBuilder;
+  final bool keyboardOpen;
+
+  /// Touch shell landscape: the side panel width after a drag settled.
+  final ValueChanged<double>? onPanelWidthSettled;
+
   /// Touch shell below the breakpoint: the SFTP panel (or 本地文件) and the
   /// terminal are never side by side; whichever is open takes the full width.
   final bool narrow;
+
+  /// Touch shell landscape: the quick-connect page in front of the terminal
+  /// area — the + strip's new tab with a session behind it, or no session at
+  /// all. The rail stays beside it; only 本地文件 opens a panel there (SFTP
+  /// and the queue belong to the workbench, see [_TouchPanelRail]), and no
+  /// key strip shows: there is no terminal.
+  final WidgetBuilder? startPage;
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, b) {
       final m = model;
-      Widget files() => m.localFiles
-          ? localFilesBuilder?.call(context) ?? LocalFilesSidebar(model: m)
-          : sidebarBuilder?.call(context) ?? SftpSidebar(model: m);
+      Widget sftp() => sidebarBuilder?.call(context) ?? SftpSidebar(model: m);
+      Widget local() =>
+          localFilesBuilder?.call(context) ?? LocalFilesSidebar(model: m);
+      Widget files() => m.localFiles ? local() : sftp();
+      // The terminal column: the terminal takes everything that is left,
+      // the key strip sits directly under it (right above the IME while
+      // typing, since the shell already yielded the keyboard inset).
+      Widget terminal() => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: TerminalWorkspace(
+              model: m,
+              terminalBuilder: terminalBuilder,
+            ),
+          ),
+          if (touchShell)
+            touchKeybarBuilder?.call(context, keyboardOpen) ??
+                const SizedBox.shrink(),
+        ],
+      );
       if (narrow) {
-        return m.sidebar
-            ? files()
-            : TerminalWorkspace(model: m, terminalBuilder: terminalBuilder);
+        return m.sidebar ? files() : terminal();
+      }
+      if (touchShell) {
+        // Landscape: the fixed rail, the open panel at its remembered width,
+        // and the terminal (or the quick-connect page) in the remaining width.
+        final available = b.maxWidth - _TouchPanelRail.width;
+        final upper = (available - 245).clamp(276.0, 660.0);
+        final width = m.sidebarWidth.clamp(276.0, upper).toDouble();
+        // Beside the start page only 本地文件 has content of its own: the
+        // panel that was open for the terminal does not open over the page.
+        final open = m.sidebar && (startPage == null || m.localFiles);
+        final content = startPage != null
+            ? local()
+            : switch (m.touchPanel) {
+                WorkbenchPanel.queue =>
+                  panelQueueBuilder?.call(context) ?? TransferQueue(model: m),
+                _ => files(),
+              };
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _TouchPanelRail(model: m, onStartPage: startPage != null),
+            if (open) ...[
+              SizedBox(width: width, child: content),
+              ResizeGrip(
+                key: const ValueKey('sidebar-grip'),
+                horizontal: true,
+                onDelta: (d) {
+                  // Accumulate against the live value: a build-time base
+                  // loses pan deltas that arrive between rebuilds.
+                  final content = m.sftpContentBound;
+                  final cap = content <= 0
+                      ? upper
+                      : content.clamp(276.0, upper);
+                  m.sidebarWidth = (m.sidebarWidth + d).clamp(276.0, cap);
+                  m.changed();
+                },
+                onEnd: () => onPanelWidthSettled?.call(m.sidebarWidth),
+              ),
+            ],
+            Expanded(child: startPage?.call(context) ?? terminal()),
+          ],
+        );
       }
       final width = m.filesMaximized
           ? b.maxWidth

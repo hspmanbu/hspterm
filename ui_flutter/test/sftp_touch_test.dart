@@ -827,6 +827,312 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     m.dispose();
   });
+  testWidgets(
+    'Android: both bookmarks sit at the right end of the toolbar, directly left of 更多; below 400dp 新建文件夹 moves into 更多',
+    (tester) => onAndroid(() async {
+      final m = WorkbenchModel()..demo();
+      m.transfers.clear();
+      await mount(tester, m, width: 400);
+      double right(String key) =>
+          tester.getRect(find.byKey(ValueKey(key))).right;
+      double left(String key) => tester.getRect(find.byKey(ValueKey(key))).left;
+      // A wide row: everything on the bar. The actions on the left, the two
+      // bookmark entries at the right end right before 更多.
+      for (final tool in [
+        'sftp-tool-new-folder',
+        'sftp-tool-upload',
+        'sftp-tool-bookmarks',
+        'sftp-tool-global-bookmarks',
+        'sftp-view-options',
+      ]) {
+        expect(find.byKey(ValueKey(tool)), findsOneWidget, reason: tool);
+      }
+      expect(
+        right('sftp-tool-upload'),
+        lessThanOrEqualTo(left('sftp-tool-bookmarks')),
+      );
+      expect(left('sftp-tool-bookmarks'), greaterThanOrEqualTo(200));
+      expect(
+        right('sftp-tool-bookmarks'),
+        lessThanOrEqualTo(left('sftp-tool-global-bookmarks')),
+      );
+      expect(
+        right('sftp-tool-global-bookmarks'),
+        lessThanOrEqualTo(left('sftp-view-options')),
+      );
+      // Not in the menu any more: the bar carries them.
+      await tester.tap(find.byKey(const ValueKey('sftp-view-options')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('sftp-menu-global-bookmarks')),
+        findsNothing,
+      );
+      expect(find.byKey(const ValueKey('sftp-menu-new-folder')), findsNothing);
+      await tester.tapAt(const Offset(760, 560));
+      await tester.pumpAndSettle();
+
+      // A 360dp phone: the bookmarks stay, 新建文件夹 gives way.
+      await mount(tester, m, width: 360);
+      expect(find.byKey(const ValueKey('sftp-tool-new-folder')), findsNothing);
+      for (final tool in [
+        'sftp-tool-upload',
+        'sftp-tool-bookmarks',
+        'sftp-tool-global-bookmarks',
+        'sftp-view-options',
+      ]) {
+        expect(find.byKey(ValueKey(tool)), findsOneWidget, reason: tool);
+      }
+      expect(
+        right('sftp-tool-upload'),
+        lessThanOrEqualTo(left('sftp-tool-bookmarks')),
+      );
+      expect(
+        right('sftp-tool-bookmarks'),
+        lessThanOrEqualTo(left('sftp-tool-global-bookmarks')),
+      );
+      expect(
+        right('sftp-tool-global-bookmarks'),
+        lessThanOrEqualTo(left('sftp-view-options')),
+      );
+      expect(tester.takeException(), isNull, reason: 'the narrow row fits');
+      // 更多 has the folder entry and the column settings.
+      await tester.tap(find.byKey(const ValueKey('sftp-view-options')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('sftp-menu-new-folder')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('sftp-menu-column-widths')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('sftp-menu-new-folder')));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(find.textContaining('新建文件夹'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: the 12dp zone at a column boundary resizes (guide line through the list, saved per host); the middle of the cell still sorts',
+    (tester) => onAndroid(() async {
+      final m = _RecordingModel()..demo();
+      m.transfers.clear();
+      await mount(tester, m, width: 400);
+      Rect cell(String id) =>
+          tester.getRect(find.byKey(ValueKey('sftp-column-$id')));
+      final name = cell('name');
+      expect(name.width, 210);
+      expect(cell('size').left, name.right);
+      final boundary = name.right, y = name.center.dy;
+      expect(
+        find.byKey(const ValueKey('file-column-name')),
+        findsNothing,
+        reason: 'no desktop grip on the touch shell',
+      );
+      // Press 6dp left of the boundary (the name column's trailing zone)
+      // and drag right: the guide line appears while dragging, at the
+      // boundary's new position, and runs through the whole list.
+      // Like a finger, the movement crossing the touch slop comes first
+      // (the recognizers consume it), then the real 40dp.
+      Future<void> fingerDrag(Offset from, Offset by) async {
+        final gesture = await tester.startGesture(
+          from,
+          kind: PointerDeviceKind.touch,
+        );
+        await gesture.moveBy(Offset(by.dx.sign * 20.0, 0));
+        await tester.pump();
+        await gesture.moveBy(by);
+        await tester.pump();
+        await gesture.up();
+        await tester.pumpAndSettle();
+      }
+
+      final drag = await tester.startGesture(
+        Offset(boundary - 6, y),
+        kind: PointerDeviceKind.touch,
+      );
+      await drag.moveBy(const Offset(20, 0));
+      await tester.pump();
+      final guide = find.byKey(const ValueKey('touch-column-guide'));
+      expect(guide, findsOneWidget);
+      await drag.moveBy(const Offset(40, 0));
+      await tester.pump();
+      expect(guide, findsOneWidget);
+      final line = tester.getRect(guide);
+      expect(line.left, greaterThan(boundary + 20));
+      expect(line.top, lessThan(y));
+      expect(line.bottom, greaterThan(y + 200));
+      expect(cell('size').left, closeTo(line.left + 1, 1));
+      expect(find.text('名称  ↓'), findsNothing, reason: 'no sort');
+      expect(find.text('大小  ↑'), findsNothing, reason: 'no sort');
+      await drag.moveBy(const Offset(10, 0));
+      await tester.pump();
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(guide, findsNothing);
+      final saved = m.columns[m.focus!.host.id]!.widths['name']!;
+      // The 20dp that crossed the touch slop are consumed; 40 + 10 applied.
+      expect(saved, 260);
+      expect(cell('size').width, 90, reason: 'only the left column moved');
+      expect(cell('size').left, closeTo(name.right + (saved - 210), .5));
+      // Dragging from the size column's leading zone (6dp right of the
+      // boundary) also adjusts the name column: a boundary belongs to the
+      // column on its left, from either side.
+      await fingerDrag(Offset(cell('size').left + 6, y), const Offset(-30, 0));
+      final shrunk = m.columns[m.focus!.host.id]!.widths['name']!;
+      // The slop move is consumed, the 30dp applied.
+      expect(shrunk, 230);
+      expect(cell('name').width, 230);
+      // The middle of a cell sorts as before, and never resizes.
+      final sizeCell = cell('size');
+      await tester.tapAt(sizeCell.center, kind: PointerDeviceKind.touch);
+      await tester.pumpAndSettle();
+      expect(find.text('大小  ↑'), findsOneWidget);
+      expect(cell('size').width, 90);
+      // A tap right in the zone is a resize area: it sorts nothing.
+      await tester.tapAt(
+        Offset(cell('size').right - 4, y),
+        kind: PointerDeviceKind.touch,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('修改时间  ↑'), findsNothing);
+      expect(find.text('大小  ↑'), findsOneWidget, reason: 'unchanged');
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: a long press on the header enters the adjust mode with handles; dragging a handle resizes, tapping outside or 完成 leaves it',
+    (tester) => onAndroid(() async {
+      final m = _RecordingModel()..demo();
+      m.transfers.clear();
+      await mount(tester, m, width: 400);
+      Rect cell(String id) =>
+          tester.getRect(find.byKey(ValueKey('sftp-column-$id')));
+      Finder handle(String id) =>
+          find.byKey(ValueKey('touch-column-handle-$id'));
+      expect(handle('name'), findsNothing);
+      final name = cell('name');
+      // Long press the name header: every column boundary shows its handle.
+      await longPressAt(tester, name.center);
+      await tester.pumpAndSettle();
+      for (final id in ['name', 'size', 'modified', 'kind']) {
+        expect(handle(id), findsOneWidget, reason: id);
+      }
+      expect(find.byKey(const ValueKey('touch-column-done')), findsOneWidget);
+      expect(handle('name').hitTestable(), findsOneWidget);
+      // The handle sits on the name/size boundary.
+      expect(tester.getRect(handle('name')).center.dx, closeTo(name.right, .5));
+      // A tap on the header in this mode sorts nothing (名称 ascending is
+      // the default sort; a tap would turn it descending).
+      await tester.tapAt(name.center, kind: PointerDeviceKind.touch);
+      await tester.pumpAndSettle();
+      expect(find.text('名称  ↓'), findsNothing);
+      expect(handle('name'), findsOneWidget, reason: 'still adjusting');
+      // Drag the handle left: the name column narrows, the guide follows,
+      // and the settled width is saved.
+      // The touch slop comes first (consumed), then the real 30dp.
+      final handleDrag = await tester.startGesture(
+        tester.getCenter(handle('name')),
+        kind: PointerDeviceKind.touch,
+      );
+      await handleDrag.moveBy(const Offset(-20, 0));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('touch-column-guide')), findsOneWidget);
+      await handleDrag.moveBy(const Offset(-30, 0));
+      await tester.pump();
+      await handleDrag.up();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('touch-column-guide')), findsNothing);
+      expect(cell('name').width, closeTo(180, 1));
+      expect(m.columns[m.focus!.host.id]!.widths['name'], closeTo(180, 1));
+      expect(handle('name'), findsOneWidget);
+      // A press outside the header (the blank part of the list) leaves the
+      // mode; the handles are gone, the widths stay.
+      await tester.tapAt(const Offset(200, 520), kind: PointerDeviceKind.touch);
+      await tester.pumpAndSettle();
+      expect(handle('name'), findsNothing);
+      expect(find.byKey(const ValueKey('touch-column-done')), findsNothing);
+      expect(cell('name').width, closeTo(180, 1));
+      // Back in: 完成 leaves it as well.
+      await longPressAt(tester, cell('name').center);
+      await tester.pumpAndSettle();
+      expect(handle('name'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('touch-column-done')));
+      await tester.pumpAndSettle();
+      expect(handle('name'), findsNothing);
+      // Sorting works again.
+      await tester.tapAt(cell('name').center, kind: PointerDeviceKind.touch);
+      await tester.pumpAndSettle();
+      expect(find.text('名称  ↓'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: 更多 → 列设置 adjusts every column with − / + and a slider, and 应用 saves the widths',
+    (tester) => onAndroid(() async {
+      final m = _RecordingModel()..demo();
+      m.transfers.clear();
+      await mount(tester, m, width: 400);
+      Rect cell(String id) =>
+          tester.getRect(find.byKey(ValueKey('sftp-column-$id')));
+      await tester.tap(find.byKey(const ValueKey('sftp-view-options')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('sftp-menu-column-widths')));
+      await tester.pumpAndSettle();
+      expect(find.text('列设置'), findsOneWidget);
+      String value(String id) => tester
+          .widget<Text>(find.byKey(ValueKey('column-width-value-$id')))
+          .data!;
+      expect(value('name'), '210');
+      expect(value('size'), '90');
+      await tester.tap(find.byKey(const ValueKey('column-width-plus-size')));
+      await tester.pump();
+      expect(value('size'), '110');
+      await tester.tap(find.byKey(const ValueKey('column-width-minus-size')));
+      await tester.pump();
+      expect(value('size'), '90');
+      // The slider moves in 10dp steps.
+      final slider = find.byKey(const ValueKey('column-width-slider-size'));
+      await tester.tapAt(tester.getCenter(slider));
+      await tester.pump();
+      final moved = int.parse(value('size'));
+      expect(moved % 10, 0);
+      expect(moved, greaterThan(90));
+      // Cancel keeps the list as it was.
+      await tester.tap(find.byKey(const ValueKey('column-widths-cancel')));
+      await tester.pumpAndSettle();
+      expect(cell('size').width, 90);
+      expect(m.columns, isEmpty);
+      // Apply writes the widths.
+      await tester.tap(find.byKey(const ValueKey('sftp-view-options')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('sftp-menu-column-widths')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('column-width-plus-size')));
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('column-width-plus-size')));
+      await tester.pump();
+      expect(value('size'), '130');
+      await tester.tap(find.byKey(const ValueKey('column-widths-apply')));
+      await tester.pumpAndSettle();
+      expect(cell('size').width, 130);
+      expect(m.columns[m.focus!.host.id]!.widths['size'], 130);
+      expect(cell('name').width, 210);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
 }
 
 /// Memory storage whose app root maps to a real host directory, like the
@@ -843,4 +1149,16 @@ class _PathedBackend extends MemoryLocalStorage {
   );
   @override
   Future<List<LocalRoot>> roots() async => [appRoot];
+}
+
+/// A mock that keeps column layouts in memory like the live model's
+/// device-local record, so remembered widths can be checked.
+class _RecordingModel extends WorkbenchModel {
+  final columns = <String, SftpColumnLayout>{};
+  @override
+  SftpColumnLayout? rememberedColumns(String hostId) => columns[hostId];
+  @override
+  void rememberColumns(String hostId, SftpColumnLayout layout) {
+    columns[hostId] = layout;
+  }
 }

@@ -11,6 +11,7 @@ import '../workbench/file_preview.dart' show openAsMimes;
 import '../workbench/local_files_model.dart';
 import '../workbench/model.dart' show LiveTerminalSession;
 import 'design.dart';
+import 'file_columns_touch.dart';
 import 'file_scrollbar.dart';
 import 'files.dart';
 import 'model.dart';
@@ -139,6 +140,16 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
   int sortColumn = 0;
   bool ascending = true;
   final widths = <String, double>{...fileColumnDefaultWidths};
+
+  /// Touch shell column resizing, the same three paths as the SFTP list
+  /// (boundary zones with a guide line, long-press handles, 列设置 under
+  /// 更多); the widths are remembered on this device under 本地.
+  bool get _touch => touchShell;
+  bool _touchColumns = false;
+  double? _touchGuideX, _touchGuideOrigin, _touchDragBase;
+  final _listStackKey = GlobalKey();
+  final _headerKey = GlobalKey();
+  Timer? _widthSave;
   List<DemoFile>? _visible;
   Object? _visibleKey;
   final _horizontal = ScrollController();
@@ -155,7 +166,183 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
     // Desktop has no settings page to return from; only Android resumes
     // with a permission that may have changed.
     if (androidSafSupported) WidgetsBinding.instance.addObserver(this);
+    _applyRememberedWidths();
     _start();
+  }
+
+  /// The widths of the last visit, remembered on this device under the
+  /// reserved 本地 key; only ids this build shows survive, anything else
+  /// keeps the default width.
+  void _applyRememberedWidths() {
+    final layout = m.rememberedColumns(localFilesColumnKey);
+    if (layout == null) return;
+    for (final entry in layout.widths.entries) {
+      final width = entry.value;
+      if (_localColumnIds.contains(entry.key) &&
+          width.isFinite &&
+          width >= fileColumnMinWidth &&
+          width <= fileColumnMaxWidth) {
+        widths[entry.key] = width;
+      }
+    }
+  }
+
+  /// Remembers the widths under 本地 (drag updates are debounced, a settled
+  /// drag or a dialog applies at once).
+  void _rememberWidths({bool debounce = false}) {
+    _widthSave?.cancel();
+    void save() => m.rememberColumns(
+      localFilesColumnKey,
+      SftpColumnLayout(
+        order: List.of(_localColumnIds),
+        hidden: const {},
+        widths: Map.of(widths),
+      ),
+    );
+    if (debounce) {
+      _widthSave = Timer(const Duration(milliseconds: 800), save);
+    } else {
+      save();
+    }
+  }
+
+  /// The column an edge of [cell]'s header adjusts and the drag bookkeeping
+  /// for it (the guide line follows the width, not the finger).
+  TouchColumnResizeCallbacks _touchResize(String cell, TouchColumnEdge edge) =>
+      (
+        start: (strip) {
+          final target = touchResizeTargetColumn(_localColumnIds, cell, edge);
+          if (target == null) return;
+          final stripBox = strip.findRenderObject();
+          final stack = _listStackKey.currentContext?.findRenderObject();
+          if (stripBox is! RenderBox || stack is! RenderBox) return;
+          final boundary = stripBox.localToGlobal(
+            Offset(
+              edge == TouchColumnEdge.trailing ? touchColumnResizeZone : 0,
+              0,
+            ),
+          );
+          _touchDragBase = widths[target] ?? fileColumnDefaultWidths[target]!;
+          _touchGuideOrigin = stack.globalToLocal(boundary).dx;
+          setState(() => _touchGuideX = _touchGuideOrigin);
+          unawaited(touchColumnHaptic());
+        },
+        delta: (dx) {
+          final target = touchResizeTargetColumn(_localColumnIds, cell, edge);
+          final base = _touchDragBase, origin = _touchGuideOrigin;
+          if (target == null || base == null || origin == null) return;
+          setState(() {
+            final next = clampFileColumnWidth((widths[target] ?? base) + dx);
+            widths[target] = next;
+            _touchGuideX = origin + (next - base);
+            _rememberWidths(debounce: true);
+          });
+        },
+        end: () {
+          if (_touchDragBase == null) return;
+          _touchDragBase = null;
+          setState(() => _touchGuideX = null);
+          _rememberWidths();
+        },
+      );
+
+  /// 更多 → 列设置: every column's width with − / + and a slider.
+  Future<void> _touchColumnSettings() async {
+    final result = await showFileColumnWidthsDialog(
+      context,
+      columns: _localColumnIds,
+      labels: fileColumnLabels,
+      widths: widths,
+      defaults: fileColumnDefaultWidths,
+    );
+    if (result == null || !mounted) return;
+    setState(() {
+      for (final entry in result.entries) {
+        if (_localColumnIds.contains(entry.key)) {
+          widths[entry.key] = clampFileColumnWidth(entry.value);
+        }
+      }
+    });
+    _rememberWidths();
+  }
+
+  /// A press outside the header leaves the adjust mode.
+  void _touchOutsideHeader(PointerDownEvent event) {
+    if (!_touchColumns) return;
+    final header = _headerKey.currentContext?.findRenderObject();
+    if (header is RenderBox &&
+        (header.localToGlobal(Offset.zero) & header.size).contains(
+          event.position,
+        )) {
+      return;
+    }
+    setState(() => _touchColumns = false);
+  }
+
+  /// Header cell of the touch shell: sorting tap in the middle, ±12dp
+  /// resize zones at the edges, long press enters the adjust mode.
+  Widget _touchHeaderCell(BuildContext context, String id) {
+    final index = fileColumnIds.indexOf(id);
+    return Stack(
+      children: [
+        Positioned.fill(
+          key: ValueKey('local-column-cell-$id'),
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onLongPress: _touchColumns
+                ? null
+                : () {
+                    setState(() => _touchColumns = true);
+                    unawaited(touchColumnHaptic());
+                  },
+            child: InkWell(
+              key: ValueKey('local-column-$id'),
+              onTap: _touchColumns
+                  ? null
+                  : () => setState(() {
+                      ascending = sortColumn == index ? !ascending : true;
+                      sortColumn = index;
+                    }),
+              child: Padding(
+                padding: const EdgeInsets.only(left: 10, right: 10),
+                child: Text(
+                  '${fileColumnLabels[id] ?? id}${sortColumn == index ? (ascending ? '  ↑' : '  ↓') : ''}',
+                  style: TextStyle(
+                    fontSize: _metaSize,
+                    color: Theme.of(context).hintColor,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        TouchColumnResizeZone(
+          edge: TouchColumnEdge.leading,
+          callbacks: _touchResize(id, TouchColumnEdge.leading),
+        ),
+        TouchColumnResizeZone(
+          edge: TouchColumnEdge.trailing,
+          callbacks: _touchResize(id, TouchColumnEdge.trailing),
+        ),
+      ],
+    );
+  }
+
+  /// One handle on every column's right boundary (adjust mode).
+  List<Widget> _touchHandles() {
+    final handles = <Widget>[];
+    var x = 0.0;
+    for (final id in _localColumnIds) {
+      x += widths[id] ?? fileColumnDefaultWidths[id]!;
+      handles.add(
+        TouchColumnHandle(
+          key: ValueKey('local-column-handle-$id'),
+          left: x,
+          callbacks: _touchResize(id, TouchColumnEdge.trailing),
+        ),
+      );
+    }
+    return handles;
   }
 
   @override
@@ -180,6 +367,7 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _widthSave?.cancel();
     _filter.dispose();
     _horizontal.dispose();
     _vertical.dispose();
@@ -849,6 +1037,10 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
         run(_releaseRoot(directory.root));
         return;
       }
+      if (s == 'column-widths') {
+        unawaited(_touchColumnSettings());
+        return;
+      }
       if (s == 'all-files-access') {
         run(store.requestAllFilesAccess());
         return;
@@ -865,6 +1057,13 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
       });
     },
     itemBuilder: (_) => [
+      // Touch shell: the car-friendly fallback for the column widths.
+      if (_touch)
+        const DeskMenuItem(
+          value: 'column-widths',
+          key: ValueKey('local-menu-column-widths'),
+          child: Text('列设置…'),
+        ),
       if (androidSafSupported)
         DeskMenuItem(
           value: 'add-root',
@@ -1036,6 +1235,7 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
   }
 
   Widget _headerCell(BuildContext context, String id) {
+    if (_touch) return _touchHeaderCell(context, id);
     final index = fileColumnIds.indexOf(id);
     return InkWell(
       key: ValueKey('local-column-$id'),
@@ -1084,355 +1284,409 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
     final parts =
         directory?.relative.split('/').where((s) => s.isNotEmpty).toList() ??
         const <String>[];
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        // Compact tools like the SFTP header: the row must fit a 360dp phone.
-        Theme(
-          data: Theme.of(context).copyWith(
-            visualDensity: VisualDensity.compact,
-            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          ),
-          child: SizedBox(
-            height: 33,
-            child: Row(
-              children: [
-                const SizedBox(width: 10),
-                const Icon(Icons.phone_android_outlined, size: 16),
-                const SizedBox(width: 7),
-                Text(
-                  _picker ? '保存位置' : '本地文件',
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
+    return Listener(
+      // Touch shell: a press outside the header leaves the adjust mode.
+      onPointerDown: _touch ? _touchOutsideHeader : null,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // Compact tools like the SFTP header: the row must fit a 360dp phone.
+          Theme(
+            data: Theme.of(context).copyWith(
+              visualDensity: VisualDensity.compact,
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            child: SizedBox(
+              height: 33,
+              child: Row(
+                children: [
+                  const SizedBox(width: 10),
+                  const Icon(Icons.phone_android_outlined, size: 16),
+                  const SizedBox(width: 7),
+                  Text(
+                    _picker ? '保存位置' : '本地文件',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
-                ),
-                const SizedBox(width: 7),
-                // Locations: the app's storage, the phone's storage (the way
-                // to its authorization where not granted) and every
-                // authorized folder — visibly a dropdown.
-                _locationsMenu(context),
-                // 上级 / 刷新 / 队列 / 收起 fit a 360dp phone beside the root
-                // name; the breadcrumb and the parent row cover the rest of
-                // the navigation (back/forward stay on the controller).
-                const Spacer(),
-                Tool(
-                  Icons.arrow_upward,
-                  '上级目录',
-                  directory == null ||
-                          directory.relative.isEmpty ||
-                          store.loading
-                      ? null
-                      : () => run(store.up()),
-                  key: const ValueKey('local-up'),
-                  size: 16,
-                ),
-                Tool(
-                  Icons.refresh,
-                  '刷新目录',
-                  store.loading ? null : () => run(store.refresh()),
-                  key: const ValueKey('local-refresh'),
-                  size: 16,
-                ),
-                if (touchShell && !_picker)
+                  const SizedBox(width: 7),
+                  // Locations: the app's storage, the phone's storage (the way
+                  // to its authorization where not granted) and every
+                  // authorized folder — visibly a dropdown.
+                  _locationsMenu(context),
+                  // 上级 / 刷新 / 队列 / 收起 fit a 360dp phone beside the root
+                  // name; the breadcrumb and the parent row cover the rest of
+                  // the navigation (back/forward stay on the controller).
+                  const Spacer(),
                   Tool(
-                    Icons.swap_vert,
-                    '传输队列',
-                    m.queueToggle,
-                    key: const ValueKey('local-queue'),
-                    size: 17,
+                    Icons.arrow_upward,
+                    '上级目录',
+                    directory == null ||
+                            directory.relative.isEmpty ||
+                            store.loading
+                        ? null
+                        : () => run(store.up()),
+                    key: const ValueKey('local-up'),
+                    size: 16,
                   ),
-                if (!_picker)
                   Tool(
-                    Icons.chevron_left,
-                    '收起本地文件',
-                    m.toggleSidebar,
-                    key: const ValueKey('collapse-local-files'),
+                    Icons.refresh,
+                    '刷新目录',
+                    store.loading ? null : () => run(store.refresh()),
+                    key: const ValueKey('local-refresh'),
+                    size: 16,
                   ),
-              ],
+                  if (touchShell && !_picker)
+                    Tool(
+                      Icons.swap_vert,
+                      '传输队列',
+                      m.queueToggle,
+                      key: const ValueKey('local-queue'),
+                      size: 17,
+                    ),
+                  if (!_picker)
+                    Tool(
+                      Icons.chevron_left,
+                      '收起本地文件',
+                      m.toggleSidebar,
+                      key: const ValueKey('collapse-local-files'),
+                    ),
+                ],
+              ),
             ),
           ),
-        ),
-        if (store.loading) const LinearProgressIndicator(minHeight: 2),
-        if (store.error != null)
+          if (store.loading) const LinearProgressIndicator(minHeight: 2),
+          if (store.error != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 6, 10, 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      store.error!,
+                      key: const ValueKey('local-files-error'),
+                      style: const TextStyle(fontSize: 11, color: Desk.warning),
+                    ),
+                  ),
+                  TextButton(
+                    key: const ValueKey('local-files-retry'),
+                    onPressed: store.loading
+                        ? null
+                        : () => run(store.refresh()),
+                    child: const Text('重试', style: TextStyle(fontSize: 11)),
+                  ),
+                ],
+              ),
+            ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(10, 6, 10, 4),
+            padding: const EdgeInsets.symmetric(horizontal: 5),
             child: Row(
               children: [
                 Expanded(
-                  child: Text(
-                    store.error!,
-                    key: const ValueKey('local-files-error'),
-                    style: const TextStyle(fontSize: 11, color: Desk.warning),
-                  ),
-                ),
-                TextButton(
-                  key: const ValueKey('local-files-retry'),
-                  onPressed: store.loading ? null : () => run(store.refresh()),
-                  child: const Text('重试', style: TextStyle(fontSize: 11)),
-                ),
-              ],
-            ),
-          ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 5),
-          child: Row(
-            children: [
-              Expanded(
-                child: SizedBox(
-                  height: 36,
-                  child: SingleChildScrollView(
-                    key: ValueKey(
-                      'local-breadcrumbs-${directory?.displayPath}',
-                    ),
-                    reverse: true,
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        InkWell(
-                          key: const ValueKey('local-breadcrumb-root'),
-                          onTap: directory == null || store.loading
-                              ? null
-                              : () => run(
-                                  store.navigate(
-                                    LocalDirectory(directory.root, ''),
-                                  ),
-                                ),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 8,
-                            ),
-                            child: Text(
-                              directory == null
-                                  ? ''
-                                  : '/${directory.root.name}',
-                              key: const ValueKey('local-breadcrumb-root-name'),
-                            ),
-                          ),
-                        ),
-                        for (var i = 0; i < parts.length; i++) ...[
-                          const Icon(Icons.chevron_right, size: 13),
+                  child: SizedBox(
+                    height: 36,
+                    child: SingleChildScrollView(
+                      key: ValueKey(
+                        'local-breadcrumbs-${directory?.displayPath}',
+                      ),
+                      reverse: true,
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
                           InkWell(
-                            onTap: store.loading
+                            key: const ValueKey('local-breadcrumb-root'),
+                            onTap: directory == null || store.loading
                                 ? null
                                 : () => run(
                                     store.navigate(
-                                      LocalDirectory(
-                                        directory!.root,
-                                        parts.take(i + 1).join('/'),
-                                      ),
+                                      LocalDirectory(directory.root, ''),
                                     ),
                                   ),
                             child: Padding(
                               padding: const EdgeInsets.symmetric(
-                                horizontal: 5,
+                                horizontal: 7,
                                 vertical: 8,
                               ),
-                              child: Text(parts[i]),
+                              child: Text(
+                                directory == null
+                                    ? ''
+                                    : '/${directory.root.name}',
+                                key: const ValueKey(
+                                  'local-breadcrumb-root-name',
+                                ),
+                              ),
                             ),
                           ),
+                          for (var i = 0; i < parts.length; i++) ...[
+                            const Icon(Icons.chevron_right, size: 13),
+                            InkWell(
+                              onTap: store.loading
+                                  ? null
+                                  : () => run(
+                                      store.navigate(
+                                        LocalDirectory(
+                                          directory!.root,
+                                          parts.take(i + 1).join('/'),
+                                        ),
+                                      ),
+                                    ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 5,
+                                  vertical: 8,
+                                ),
+                                child: Text(parts[i]),
+                              ),
+                            ),
+                          ],
                         ],
-                      ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
-        _toolbar(context),
-        if (filtering)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
-            child: SizedBox(
-              height: 30,
-              child: TextField(
-                key: const ValueKey('local-filter-field'),
-                controller: _filter,
-                onChanged: (_) => setState(() {}),
-                decoration: const InputDecoration(
-                  hintText: '筛选当前目录',
-                  prefixIcon: Icon(Icons.search, size: 15),
+          _toolbar(context),
+          if (filtering)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+              child: SizedBox(
+                height: 30,
+                child: TextField(
+                  key: const ValueKey('local-filter-field'),
+                  controller: _filter,
+                  onChanged: (_) => setState(() {}),
+                  decoration: const InputDecoration(
+                    hintText: '筛选当前目录',
+                    prefixIcon: Icon(Icons.search, size: 15),
+                  ),
                 ),
               ),
             ),
-          ),
-        Expanded(
-          child: Stack(
-            children: [
-              Positioned(
-                left: 0,
-                top: 0,
-                child: MenuAnchor(
-                  key: _fileMenuAnchor,
-                  controller: _fileMenu,
-                  style: panelMenuStyle(context),
-                  menuChildren: _menuChildren(),
-                  consumeOutsideTap: true,
-                  child: const SizedBox(width: 0, height: 0),
+          Expanded(
+            child: Stack(
+              key: _listStackKey,
+              children: [
+                // Touch shell: the reference line of a column resize runs
+                // through the whole list at the dragged boundary; the adjust
+                // mode has its explicit way out at the top right.
+                if (_touchGuideX case final guideX?)
+                  TouchColumnGuide(x: guideX),
+                if (_touchColumns)
+                  Positioned(
+                    top: 6,
+                    right: 18,
+                    child: FilledButton.tonal(
+                      key: const ValueKey('local-column-done'),
+                      onPressed: () => setState(() => _touchColumns = false),
+                      child: const Text('完成'),
+                    ),
+                  ),
+                Positioned(
+                  left: 0,
+                  top: 0,
+                  child: MenuAnchor(
+                    key: _fileMenuAnchor,
+                    controller: _fileMenu,
+                    style: panelMenuStyle(context),
+                    menuChildren: _menuChildren(),
+                    consumeOutsideTap: true,
+                    child: const SizedBox(width: 0, height: 0),
+                  ),
                 ),
-              ),
-              Positioned.fill(
-                child: FileViewportScrollbar(
-                  axis: Axis.vertical,
-                  viewportChrome: 27 + 15,
-                  controller: _vertical,
-                  thumbVisibility: true,
-                  scrollbarOrientation: ScrollbarOrientation.right,
-                  notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
-                  padding: const EdgeInsets.only(top: 28, bottom: 14),
+                Positioned.fill(
                   child: FileViewportScrollbar(
-                    axis: Axis.horizontal,
-                    viewportChrome: 14,
-                    controller: _horizontal,
+                    axis: Axis.vertical,
+                    viewportChrome: 27 + 15,
+                    controller: _vertical,
                     thumbVisibility: true,
-                    scrollbarOrientation: ScrollbarOrientation.bottom,
+                    scrollbarOrientation: ScrollbarOrientation.right,
                     notificationPredicate: (n) =>
-                        n.metrics.axis == Axis.horizontal,
-                    padding: const EdgeInsets.only(right: 14),
-                    child: Padding(
-                      padding: const EdgeInsets.only(right: 14, bottom: 14),
-                      child: ScrollConfiguration(
-                        behavior: ScrollConfiguration.of(context)
-                            .copyWith(scrollbars: false),
-                        child: SingleChildScrollView(
-                          controller: _horizontal,
-                          scrollDirection: Axis.horizontal,
-                          child: SizedBox(
-                            width: _localColumnIds.fold<double>(
-                              0,
-                              (sum, i) => sum + (widths[i] ?? 90),
-                            ),
-                            child: Column(
-                              children: [
-                                SizedBox(
-                                  height: 27,
-                                  child: Row(
-                                    children: [
-                                      for (final id in _localColumnIds)
-                                        SizedBox(
-                                          width:
-                                              widths[id] ??
-                                              fileColumnDefaultWidths[id]!,
-                                          child: Row(
-                                            children: [
-                                              Expanded(
-                                                child: _headerCell(context, id),
-                                              ),
-                                              ResizeGrip(
-                                                key: ValueKey(
-                                                  'local-column-grip-$id',
-                                                ),
-                                                horizontal: true,
-                                                onDelta: (d) => setState(
-                                                  () => widths[id] =
-                                                      ((widths[id] ?? 90).clamp(
-                                                                70,
-                                                                500,
-                                                              ) +
-                                                              d)
-                                                          .clamp(70, 500),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                                Divider(
-                                  height: 1,
-                                  color: Theme.of(context).dividerColor,
-                                ),
-                                Expanded(
-                                  child: ScrollConfiguration(
-                                    behavior: ScrollConfiguration.of(context)
-                                        .copyWith(scrollbars: false),
-                                    child: ListView.builder(
-                                      controller: _vertical,
-                                      padding: EdgeInsets.zero,
-                                      itemCount: visible.length + 1,
-                                      itemBuilder: (c, index) {
-                                        if (index == 0) {
-                                          return InkWell(
-                                            key: const ValueKey(
-                                              'local-parent-directory',
-                                            ),
-                                            onTap:
-                                                directory == null ||
-                                                    directory
-                                                        .relative
-                                                        .isEmpty ||
-                                                    store.loading
-                                                ? null
-                                                : () => run(store.up()),
-                                            child: SizedBox(
-                                              height: _rowHeight,
-                                              child: const Row(
-                                                children: [
-                                                  SizedBox(width: 10),
-                                                  Icon(
-                                                    Icons
-                                                        .drive_folder_upload_outlined,
-                                                    size: 16,
-                                                  ),
-                                                  SizedBox(width: 8),
-                                                  Text('..'),
-                                                ],
-                                              ),
-                                            ),
-                                          );
-                                        }
-                                        final f = visible[index - 1];
-                                        final content = Container(
-                                          key: ValueKey('local-file-${f.name}'),
-                                          height: _rowHeight,
-                                          color: selected.contains(f.id)
-                                              ? Theme.of(c).colorScheme.primary
-                                                    .withValues(alpha: .12)
-                                              : null,
-                                          child: Row(
+                        n.metrics.axis == Axis.vertical,
+                    padding: const EdgeInsets.only(top: 28, bottom: 14),
+                    child: FileViewportScrollbar(
+                      axis: Axis.horizontal,
+                      viewportChrome: 14,
+                      controller: _horizontal,
+                      thumbVisibility: true,
+                      scrollbarOrientation: ScrollbarOrientation.bottom,
+                      notificationPredicate: (n) =>
+                          n.metrics.axis == Axis.horizontal,
+                      padding: const EdgeInsets.only(right: 14),
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 14, bottom: 14),
+                        child: ScrollConfiguration(
+                          behavior: ScrollConfiguration.of(context)
+                              .copyWith(scrollbars: false),
+                          child: SingleChildScrollView(
+                            controller: _horizontal,
+                            scrollDirection: Axis.horizontal,
+                            child: SizedBox(
+                              width: _localColumnIds.fold<double>(
+                                0,
+                                (sum, i) => sum + (widths[i] ?? 90),
+                              ),
+                              child: Column(
+                                children: [
+                                  SizedBox(
+                                    key: _headerKey,
+                                    height: 27,
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        color: _touchColumns
+                                            ? Theme.of(context)
+                                                  .colorScheme
+                                                  .primary
+                                                  .withValues(alpha: .06)
+                                            : null,
+                                      ),
+                                      // Touch shell: the adjust mode draws a
+                                      // handle on every column boundary over
+                                      // the row; no 7px grips there.
+                                      child: Stack(
+                                        children: [
+                                          Row(
                                             children: [
                                               for (final id in _localColumnIds)
-                                                if (id == 'name')
-                                                  _nameCell(
-                                                    c,
-                                                    f,
-                                                    widths[id] ??
-                                                        fileColumnDefaultWidths[id]!,
-                                                  )
-                                                else
-                                                  _metaCell(
-                                                    c,
-                                                    f,
-                                                    id,
-                                                    widths[id] ??
-                                                        fileColumnDefaultWidths[id]!,
+                                                SizedBox(
+                                                  width:
+                                                      widths[id] ??
+                                                      fileColumnDefaultWidths[id]!,
+                                                  child: Row(
+                                                    children: [
+                                                      Expanded(
+                                                        child: _headerCell(
+                                                          context,
+                                                          id,
+                                                        ),
+                                                      ),
+                                                      if (!_touch)
+                                                        ResizeGrip(
+                                                          key: ValueKey(
+                                                            'local-column-grip-$id',
+                                                          ),
+                                                          horizontal: true,
+                                                          onEnd: () =>
+                                                              _rememberWidths(),
+                                                          onDelta: (d) => setState(
+                                                            () => widths[id] =
+                                                                clampFileColumnWidth(
+                                                                  (widths[id] ??
+                                                                          90) +
+                                                                      d,
+                                                                ),
+                                                          ),
+                                                        ),
+                                                    ],
                                                   ),
+                                                ),
                                             ],
                                           ),
-                                        );
-                                        return GestureDetector(
-                                          behavior: HitTestBehavior.opaque,
-                                          onTap: () => _tap(f),
-                                          onLongPress: _picker
-                                              ? null
-                                              : () => _longPress(f),
-                                          onSecondaryTapUp: _picker
-                                              ? null
-                                              : (d) => _openMenu(
-                                                  d.globalPosition,
-                                                  f,
-                                                ),
-                                          child: content,
-                                        );
-                                      },
+                                          if (_touchColumns) ..._touchHandles(),
+                                        ],
+                                      ),
                                     ),
                                   ),
-                                ),
-                              ],
+                                  Divider(
+                                    height: 1,
+                                    color: Theme.of(context).dividerColor,
+                                  ),
+                                  Expanded(
+                                    child: ScrollConfiguration(
+                                      behavior: ScrollConfiguration.of(context)
+                                          .copyWith(scrollbars: false),
+                                      child: ListView.builder(
+                                        controller: _vertical,
+                                        padding: EdgeInsets.zero,
+                                        itemCount: visible.length + 1,
+                                        itemBuilder: (c, index) {
+                                          if (index == 0) {
+                                            return InkWell(
+                                              key: const ValueKey(
+                                                'local-parent-directory',
+                                              ),
+                                              onTap:
+                                                  directory == null ||
+                                                      directory
+                                                          .relative
+                                                          .isEmpty ||
+                                                      store.loading
+                                                  ? null
+                                                  : () => run(store.up()),
+                                              child: SizedBox(
+                                                height: _rowHeight,
+                                                child: const Row(
+                                                  children: [
+                                                    SizedBox(width: 10),
+                                                    Icon(
+                                                      Icons
+                                                          .drive_folder_upload_outlined,
+                                                      size: 16,
+                                                    ),
+                                                    SizedBox(width: 8),
+                                                    Text('..'),
+                                                  ],
+                                                ),
+                                              ),
+                                            );
+                                          }
+                                          final f = visible[index - 1];
+                                          final content = Container(
+                                            key: ValueKey(
+                                              'local-file-${f.name}',
+                                            ),
+                                            height: _rowHeight,
+                                            color: selected.contains(f.id)
+                                                ? Theme.of(c)
+                                                      .colorScheme
+                                                      .primary
+                                                      .withValues(alpha: .12)
+                                                : null,
+                                            child: Row(
+                                              children: [
+                                                for (final id
+                                                    in _localColumnIds)
+                                                  if (id == 'name')
+                                                    _nameCell(
+                                                      c,
+                                                      f,
+                                                      widths[id] ??
+                                                          fileColumnDefaultWidths[id]!,
+                                                    )
+                                                  else
+                                                    _metaCell(
+                                                      c,
+                                                      f,
+                                                      id,
+                                                      widths[id] ??
+                                                          fileColumnDefaultWidths[id]!,
+                                                    ),
+                                              ],
+                                            ),
+                                          );
+                                          return GestureDetector(
+                                            behavior: HitTestBehavior.opaque,
+                                            onTap: () => _tap(f),
+                                            onLongPress: _picker
+                                                ? null
+                                                : () => _longPress(f),
+                                            onSecondaryTapUp: _picker
+                                                ? null
+                                                : (d) => _openMenu(
+                                                    d.globalPosition,
+                                                    f,
+                                                  ),
+                                            child: content,
+                                          );
+                                        },
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
                         ),
@@ -1440,11 +1694,11 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
                     ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 

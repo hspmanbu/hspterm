@@ -966,7 +966,12 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
     ];
     final command = await showMenu<String>(
       context: context,
-      position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx, at.dy),
+      // The overlay's own coordinates (the interface scale lays it out in
+      // a smaller window than it paints).
+      position: () {
+        final point = overlayMenuPoint(context, at);
+        return RelativeRect.fromLTRB(point.dx, point.dy, point.dx, point.dy);
+      }(),
       items: items,
     );
     if (command == null || !mounted) return;

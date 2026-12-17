@@ -44,6 +44,7 @@ Future<void> terminalTabMenu(
   TerminalTab t,
   Offset position,
 ) async {
+  final at = overlayMenuPoint(context, position);
   final g = model.groupOf(t.id)!;
   // Live forwarding counts are refreshed on menu open (no polling); the mock
   // workbench has no forwarding runtime and gets no entry.
@@ -66,12 +67,7 @@ Future<void> terminalTabMenu(
     // Same (left, top, right, bottom) anchor as every other right-click menu:
     // zeroed right/bottom make Flutter treat the pointer as screen-edge
     // adjacent and reopen the menu docked to the top-right corner.
-    position: RelativeRect.fromLTRB(
-      position.dx,
-      position.dy,
-      position.dx,
-      position.dy,
-    ),
+    position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx, at.dy),
     items: [
       const DeskMenuItem(value: 'rename', child: Text('重命名终端')),
       DeskMenuItem(value: 'pin', child: Text(t.pinned ? '取消固定' : '固定标签')),

@@ -63,6 +63,8 @@ import 'ssh_network_defaults.dart';
 import 'display_settings.dart';
 import 'temporary_connection.dart';
 import '../platform/touch_shell.dart';
+import 'ui_layout_prefs.dart';
+import 'ui_scale_settings.dart';
 
 /// Real workbench entry. Mock mode remains a separate explicit entrypoint.
 class WorkbenchApp extends StatefulWidget {
@@ -143,6 +145,11 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
   /// Android touch shell: whether the key strip hides with the soft keyboard.
   final _touchKeybarPreference = TouchKeybarPreferenceController();
 
+  /// Android touch shell: the interface scale and the side panel width,
+  /// both device-local. Created on the touch shell only; desktop never
+  /// touches the store.
+  UiLayoutPreferenceController? _uiLayout;
+
   /// Android touch shell: system notifications while the app is in the
   /// background (session lost, transfer ended, terminal notices) and the
   /// permission dialog behind their switch. Desktop keeps its Windows
@@ -220,6 +227,10 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
         enabled: () => systemNoticesAllowed(m),
         activate: _activateSystemNotice,
       );
+      // Interface scale and panel width: a plain file beside the vault,
+      // readable before it opens, so the lock screen is scaled as well.
+      _uiLayout = UiLayoutPreferenceController();
+      unawaited(_loadUiLayout());
     }
     _noticeHub = TerminalNoticeHub(
       inline: (notice, activate) {
@@ -754,6 +765,7 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     _password.dispose();
     _confirmation.dispose();
     _touchKeybarPreference.dispose();
+    _uiLayout?.dispose();
     _systemNotices?.dispose();
     if (widget.model == null) m.dispose();
     super.dispose();
@@ -790,14 +802,31 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     if (touchShell) unawaited(_touchKeybarPreference.load());
   }
 
+  /// Touch shell layout preferences. The scale drives the root as soon as it
+  /// arrives (the lock screen included); the remembered panel width lands
+  /// on the workbench model.
+  Future<void> _loadUiLayout() async {
+    final prefs = _uiLayout;
+    if (prefs == null) return;
+    await prefs.load();
+    if (!mounted || !identical(prefs, _uiLayout)) return;
+    final width = prefs.sidePanelWidth;
+    if (width != null) {
+      m.sidebarWidth = width;
+      if (_unlocked) m.changed();
+    }
+  }
+
   /// Android soft-keyboard key strip for the focused terminal. Keys take the
   /// focused view's hardware-key path (controller.key); nothing is typed
   /// locally. While the IME is open the strip always shows; once it closes
   /// the user's preference decides (hidden, or kept under the terminal —
   /// and then only while the terminal is in front: the SFTP panel and the
   /// queue page replace it on a phone, and the SFTP panel maximized hides
-  /// it on a tablet too).
-  Widget _touchKeybar(bool keyboardOpen) {
+  /// it on a tablet too). The shell builds it under the terminal area only.
+  /// Landscape (width ≥ 600dp before the interface scale) gets one
+  /// scrollable row; portrait keeps the two aligned rows.
+  Widget _touchKeybar(BuildContext context, bool keyboardOpen) {
     final source = m.focus as LiveTerminalSession?;
     if (source == null || m.page != WorkPage.workspace || m.startPage) {
       return const SizedBox.shrink();
@@ -815,6 +844,7 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
           ? TouchKeybar(
               key: ValueKey('touch-keybar-${source.id}'),
               controller: source.controller,
+              singleLine: touchLandscapeLayout(context),
               onKey: (input) {
                 final view = source.view.currentState;
                 if (view != null && identical(view.c, source.controller)) {
@@ -844,9 +874,17 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
         sftpViewSettingsBuilder: (_) =>
             SftpViewSettingsPanel(controller: m.sftpView),
         touchKeybarBuilder: (context, keyboardOpen) =>
-            _touchKeybar(keyboardOpen),
+            _touchKeybar(context, keyboardOpen),
         touchKeybarSettingsBuilder: (_) =>
             TouchKeybarSettingsPanel(controller: _touchKeybarPreference),
+        // Touch shell: the interface scale (device-local) and the queue as a
+        // panel of its own in landscape; the panel width is remembered once
+        // a drag settled.
+        uiScale: _uiLayout?.scale,
+        uiScaleSettingsBuilder: (_) =>
+            UiScaleSettingsPanel(controller: _uiLayout!),
+        panelQueueBuilder: (_) => LiveTransferQueue(model: m),
+        onPanelWidthSettled: _uiLayout?.setSidePanelWidth,
         backupSettingsBuilder: (_) => Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -1166,11 +1204,21 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
       ),
     );
 
+    // Touch shell: the lock screen follows the interface scale too (the
+    // preference file is readable before the vault opens), so the first
+    // frame after unlock does not jump from one scale to another.
+    final scale = _uiLayout?.scale;
     return MaterialApp(
       navigatorKey: _lockNavigator,
       title: 'HSPTerm',
       debugShowCheckedModeBanner: false,
       theme: Desk.theme(false),
+      builder: scale == null
+          ? null
+          : (_, child) => ValueListenableBuilder<double>(
+              valueListenable: scale,
+              builder: (_, value, _) => UiScale(scale: value, child: child!),
+            ),
       home: Scaffold(
         appBar: widget.frameInitialized ? const _VaultCaption() : null,
         body: touchShell ? SafeArea(child: lockBody) : lockBody,

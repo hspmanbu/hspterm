@@ -83,6 +83,44 @@ const touchKeyRow2 = [
   TouchKey('del', 'Del', key: 'Delete', repeat: true),
 ];
 
+/// One row for landscape: the same keys in the order a terminal wants them
+/// (Esc / Tab / the three modifiers, the arrows, then the rest), in a
+/// horizontally scrollable line — the low-frequency keys sit past the right
+/// edge until the user scrolls for them.
+const touchKeyLandscapeOrder = [
+  'esc',
+  'tab',
+  'shift',
+  'ctrl',
+  'alt',
+  'left',
+  'down',
+  'up',
+  'right',
+  'del',
+  'pgup',
+  'pgdn',
+  'home',
+  'end',
+  'minus',
+  'slash',
+  'pipe',
+  'tilde',
+];
+
+/// Width of one key in the single landscape row (scrolls instead of
+/// squeezing 18 keys into the width).
+const touchKeyLandscapeKeyWidth = 58.0;
+
+/// The single landscape row, built from the two portrait rows' keys.
+final touchKeyLandscapeRow = List<TouchKey>.unmodifiable([
+  for (final id in touchKeyLandscapeOrder)
+    touchKeyRow1.firstWhere(
+      (k) => k.id == id,
+      orElse: () => touchKeyRow2.firstWhere((k) => k.id == id),
+    ),
+]);
+
 /// Auxiliary key strip shown by the touch shell while the soft keyboard is
 /// open, or — by the user's preference — at the bottom of the terminal all
 /// the time. Every key is handed to [onKey], which the workbench routes into
@@ -98,6 +136,9 @@ const touchKeyRow2 = [
 /// firing while held (see [touchKeyRepeatDelay]); lifting the finger or
 /// sliding it off the key stops the repeat, and a repeat key event carries
 /// kind 1 exactly like a hardware key's auto-repeat.
+///
+/// Portrait shows the two aligned rows; landscape ([singleLine]) shows one
+/// horizontally scrollable row with every key (see [touchKeyLandscapeRow]).
 class TouchKeybar extends StatelessWidget {
   const TouchKeybar({
     super.key,
@@ -105,14 +146,54 @@ class TouchKeybar extends StatelessWidget {
     required this.onKey,
     this.row1 = touchKeyRow1,
     this.row2 = touchKeyRow2,
+    this.singleLine = false,
   });
   final TerminalController controller;
   final void Function(rust.KeyboardInput input) onKey;
   final List<TouchKey> row1, row2;
+  final bool singleLine;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    if (singleLine) {
+      return Material(
+        key: const ValueKey('touch-keybar'),
+        color: scheme.surface,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Divider(height: 1),
+            SizedBox(
+              key: const ValueKey('touch-keybar-row-single'),
+              height: touchKeybarHeight,
+              child: SingleChildScrollView(
+                key: const ValueKey('touch-keybar-scroll'),
+                scrollDirection: Axis.horizontal,
+                child: SizedBox(
+                  width:
+                      touchKeyLandscapeRow.length * touchKeyLandscapeKeyWidth,
+                  child: Row(
+                    children: [
+                      for (final key in touchKeyLandscapeRow)
+                        SizedBox(
+                          width: touchKeyLandscapeKeyWidth,
+                          child: _TouchKeyButton(
+                            key: ValueKey('touch-key-${key.id}'),
+                            definition: key,
+                            controller: controller,
+                            onKey: onKey,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
     // The wider row decides the column count; the other is padded with empty
     // slots so the keys of both rows stay the same width.
     final columns = row1.length > row2.length ? row1.length : row2.length;

@@ -85,14 +85,12 @@ class _TransferQueueState extends State<TransferQueue> {
   Future<void> menu(Offset position, DemoTransfer t) async {
     if (!selected.contains(t.id)) select(t);
     final group = demoTransferGroup(t.state);
+    // The overlay's own coordinates (the interface scale lays it out in a
+    // smaller window than it paints).
+    final at = overlayMenuPoint(context, position);
     final value = await showMenu<String>(
       context: context,
-      position: RelativeRect.fromLTRB(
-        position.dx,
-        position.dy,
-        position.dx,
-        position.dy,
-      ),
+      position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx, at.dy),
       items: [
         if (group == QueueGroup.active && t.state != TransferState.waiting)
           const DeskMenuItem(value: 'pause', child: Text('暂停任务')),

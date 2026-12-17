@@ -29,6 +29,7 @@ class SettingsPage extends StatefulWidget {
     this.typographySettingsBuilder,
     this.terminalPreferencesBuilder,
     this.touchKeybarSettingsBuilder,
+    this.uiScaleSettingsBuilder,
     this.diagnosticsBuilder,
     this.backupSettingsBuilder,
     this.appearanceSettingsBuilder,
@@ -48,6 +49,9 @@ class SettingsPage extends StatefulWidget {
   /// Android touch shell: the key strip preference (hides with the soft
   /// keyboard, or stays at the bottom of the terminal).
   final WidgetBuilder? touchKeybarSettingsBuilder;
+
+  /// Android touch shell: the interface scale (six steps, device-local).
+  final WidgetBuilder? uiScaleSettingsBuilder;
   final WidgetBuilder? diagnosticsBuilder;
   final WidgetBuilder? backupSettingsBuilder;
   final WidgetBuilder? appearanceSettingsBuilder;
@@ -252,6 +256,20 @@ class SettingsPageState extends State<SettingsPage> {
         ],
       ),
       const SizedBox(height: 24),
+      // Android only: the interface scale — layout and text together, six
+      // steps kept on the device. Desktop has no such entry.
+      if (touchShell) ...[
+        widget.uiScaleSettingsBuilder?.call(context) ??
+            select('界面缩放', const [
+              '1.0×',
+              '1.15×',
+              '1.3×',
+              '1.5×',
+              '1.75×',
+              '2.0×',
+            ]),
+        const SizedBox(height: 14),
+      ],
       if (widget.appearanceSettingsBuilder != null)
         widget.appearanceSettingsBuilder!(context)
       else

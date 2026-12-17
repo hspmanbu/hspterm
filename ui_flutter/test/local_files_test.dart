@@ -919,6 +919,115 @@ void main() {
       m.dispose();
     }),
   );
+  testWidgets(
+    'Android: column widths resize from the boundary zone or a handle, 列设置 adjusts them, and they are remembered under 本地',
+    (tester) => onAndroid(() async {
+      final m = _RecordingModel();
+      await mount(tester, m, width: 400);
+      Rect cell(String id) =>
+          tester.getRect(find.byKey(ValueKey('local-column-cell-$id')));
+      final name = cell('name');
+      expect(name.width, 210);
+      expect(
+        find.byKey(const ValueKey('local-column-grip-name')),
+        findsNothing,
+        reason: 'no desktop grip on the touch shell',
+      );
+      // The trailing zone of the name column (6dp inside its right edge):
+      // the slop move is consumed, then the real 40dp; the guide line runs
+      // through the list meanwhile.
+      final gesture = await tester.startGesture(
+        Offset(name.right - 6, name.center.dy),
+        kind: PointerDeviceKind.touch,
+      );
+      await gesture.moveBy(const Offset(20, 0));
+      await tester.pump();
+      final guide = find.byKey(const ValueKey('touch-column-guide'));
+      expect(guide, findsOneWidget);
+      await gesture.moveBy(const Offset(40, 0));
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(guide, findsNothing);
+      expect(cell('name').width, 250);
+      expect(m.columns[localFilesColumnKey]!.widths['name'], 250);
+      expect(cell('size').width, 90);
+      // 更多 → 列设置: + on 大小, then 应用.
+      await tester.tap(find.byKey(const ValueKey('local-view-options')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('local-menu-column-widths')));
+      await tester.pumpAndSettle();
+      expect(find.text('列设置'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('column-width-plus-size')));
+      await tester.pump();
+      expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('column-width-value-size')))
+            .data,
+        '110',
+      );
+      await tester.tap(find.byKey(const ValueKey('column-widths-apply')));
+      await tester.pumpAndSettle();
+      expect(cell('size').width, 110);
+      expect(m.columns[localFilesColumnKey]!.widths['size'], 110);
+      // Long press on a header: handles on every boundary; the 大小 handle
+      // dragged left narrows 大小 to 90 again. The blank list area below
+      // the rows leaves the mode.
+      await longPressAt(tester, cell('size').center);
+      expect(
+        find.byKey(const ValueKey('local-column-handle-size')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('local-column-handle-name')),
+        findsOneWidget,
+      );
+      final handle = await tester.startGesture(
+        tester.getCenter(
+          find.byKey(const ValueKey('local-column-handle-size')),
+        ),
+        kind: PointerDeviceKind.touch,
+      );
+      await handle.moveBy(const Offset(-20, 0));
+      await tester.pump();
+      expect(guide, findsOneWidget);
+      await handle.moveBy(const Offset(-20, 0));
+      await handle.up();
+      await tester.pumpAndSettle();
+      expect(cell('size').width, 90);
+      expect(
+        find.byKey(const ValueKey('local-column-handle-size')),
+        findsOneWidget,
+        reason: 'still adjusting',
+      );
+      await tester.tapAt(const Offset(200, 560), kind: PointerDeviceKind.touch);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('local-column-handle-size')),
+        findsNothing,
+      );
+      expect(cell('size').width, 90);
+      // A fresh panel restores what 本地 remembered; SFTP hosts never see it.
+      await mount(tester, m, width: 400);
+      expect(cell('name').width, 250);
+      expect(cell('size').width, 90);
+      expect(m.columns.keys, [localFilesColumnKey]);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+}
+
+/// A mock that keeps column layouts in memory like the live model's
+/// device-local record, so remembered widths can be checked.
+class _RecordingModel extends WorkbenchModel {
+  final columns = <String, SftpColumnLayout>{};
+  @override
+  SftpColumnLayout? rememberedColumns(String hostId) => columns[hostId];
+  @override
+  void rememberColumns(String hostId, SftpColumnLayout layout) {
+    columns[hostId] = layout;
+  }
 }
 
 /// A phone whose "所有文件访问权限" the test flips; the shared-storage

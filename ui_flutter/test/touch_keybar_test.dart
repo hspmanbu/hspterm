@@ -545,4 +545,101 @@ void main() {
       await unmount(tester);
     }
   });
+
+  testWidgets(
+    'landscape: one scrollable row with every key — the frequent ones in reach, the rest one swipe away',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(600, 400);
+      addTearDown(tester.view.reset);
+      b = FakeBackend();
+      c = TerminalController(b);
+      await c.start();
+      c.phase = 'Connected';
+      c.generation = 1;
+      c.applyFrame(fixture(line: 'input', cursorRow: 1));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.bottomLeft,
+              child: TouchKeybar(
+                controller: c,
+                singleLine: true,
+                onKey: (input) => c.key(input),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      try {
+        // One line, as tall as one portrait row.
+        expect(
+          find.byKey(const ValueKey('touch-keybar-row-single')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('touch-keybar-row-1')), findsNothing);
+        expect(find.byKey(const ValueKey('touch-keybar-row-2')), findsNothing);
+        expect(
+          tester.getSize(find.byKey(const ValueKey('touch-keybar'))).height,
+          touchKeybarHeight + 1,
+        );
+        // All 18 keys, terminal order: Esc / Tab / modifiers, arrows, rest.
+        expect(touchKeyLandscapeRow.map((k) => k.id).take(9), [
+          'esc',
+          'tab',
+          'shift',
+          'ctrl',
+          'alt',
+          'left',
+          'down',
+          'up',
+          'right',
+        ]);
+        expect(touchKeyLandscapeRow, hasLength(18));
+        expect(
+          {for (final key in touchKeyLandscapeRow) key.id},
+          {...touchKeyRow1.map((k) => k.id), ...touchKeyRow2.map((k) => k.id)},
+        );
+        for (final key in touchKeyLandscapeRow) {
+          expect(find.byKey(ValueKey('touch-key-${key.id}')), findsOneWidget);
+        }
+        // The row scrolls: the arrows are in reach, PgUp and the rest sit
+        // past the right edge.
+        expect(
+          tester.getRect(find.byKey(const ValueKey('touch-key-right'))).right,
+          lessThanOrEqualTo(600),
+        );
+        expect(
+          tester.getRect(find.byKey(const ValueKey('touch-key-home'))).left,
+          greaterThanOrEqualTo(600),
+        );
+        final position = tester
+            .state<ScrollableState>(
+              find.descendant(
+                of: find.byKey(const ValueKey('touch-keybar-scroll')),
+                matching: find.byType(Scrollable),
+              ),
+            )
+            .position;
+        expect(position.maxScrollExtent, greaterThan(0));
+        await tester.tap(find.byKey(const ValueKey('touch-key-left')));
+        await tester.pump();
+        expect(b.keys.last.key, 'ArrowLeft');
+        // One swipe: the low-frequency keys arrive and work.
+        await tester.drag(
+          find.byKey(const ValueKey('touch-keybar-scroll')),
+          const Offset(-600, 0),
+        );
+        await tester.pumpAndSettle();
+        expect(position.pixels, greaterThan(0));
+        await tester.tap(find.byKey(const ValueKey('touch-key-tilde')));
+        await tester.pump();
+        expect(b.keys.last.text, '~');
+      } finally {
+        await unmount(tester);
+      }
+    },
+  );
 }

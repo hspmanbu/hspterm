@@ -1318,14 +1318,18 @@ class TerminalViewState extends State<TerminalView>
         : frame.historyLines - frame.displayOffset + cell.y;
     final connected = id != null && c.connected;
     final canLocate = selected && selectedText.isNotEmpty && connected;
+    // The menu's coordinates are the overlay's own (the interface scale
+    // lays it out in a smaller window than it paints); `global` stays the
+    // window point the cell mapping below needs.
+    final menuAt = overlayMenuPoint(context, global);
     unawaited(
       showMenu<String>(
         context: context,
         position: RelativeRect.fromLTRB(
-          global.dx,
-          global.dy,
-          global.dx,
-          global.dy,
+          menuAt.dx,
+          menuAt.dy,
+          menuAt.dx,
+          menuAt.dy,
         ),
         items: [
           if (selected)

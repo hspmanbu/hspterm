@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
@@ -5,7 +6,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hspterm/app_notice.dart' show quietNoticeNotifier;
 import 'package:hspterm/prototype/app.dart';
 import 'package:hspterm/prototype/files.dart';
+import 'package:hspterm/prototype/local_files.dart';
 import 'package:hspterm/prototype/model.dart';
+import 'package:hspterm/prototype/queue.dart';
 import 'package:hspterm/prototype/tabs.dart';
 import 'package:hspterm/prototype/workspace.dart';
 import 'package:hspterm/platform/touch_shell.dart';
@@ -20,6 +23,8 @@ Future<void> mount(
   double keyboard = 0,
   Widget Function(BuildContext, bool)? keybar,
   Future<bool?> Function(MethodCall)? native,
+  ValueChanged<double>? onPanelWidthSettled,
+  ValueListenable<double>? uiScale,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = size;
@@ -38,6 +43,8 @@ Future<void> mount(
       terminalBuilder: (_, _) =>
           const SizedBox.expand(key: ValueKey('fake-terminal')),
       touchKeybarBuilder: keybar,
+      onPanelWidthSettled: onPanelWidthSettled,
+      uiScale: uiScale,
     ),
   );
   await tester.pumpAndSettle();
@@ -220,21 +227,434 @@ void main() {
   );
 
   testWidgets(
-    'wide Android keeps the side-by-side split and no navigation bar',
+    'wide Android keeps the side-by-side split and no navigation bar, with the fixed rail',
     (tester) => onAndroid(() async {
       final m = demoWithoutTiles();
       await mount(tester, m, size: const Size(1100, 800));
       expect(find.byKey(const ValueKey('touch-nav')), findsNothing);
+      // The fixed left rail with the three panel entries replaces the
+      // desktop's collapsed-strip icons.
+      final rail = find.byKey(const ValueKey('touch-rail'));
+      expect(rail, findsOneWidget);
+      expect(tester.getRect(rail).left, 0);
+      expect(tester.getRect(rail).width, 46);
+      for (final id in ['sftp', 'queue', 'local']) {
+        expect(find.byKey(ValueKey('touch-rail-$id')), findsOneWidget);
+      }
+      expect(find.byKey(const ValueKey('expand-sftp')), findsNothing);
+      // No temporary maximize on the touch shell: the terminal always keeps
+      // the remaining width beside the panel.
+      expect(find.byKey(const ValueKey('maximize-files')), findsNothing);
       expect(find.byKey(const ValueKey('sidebar-grip')), findsOneWidget);
       expect(find.byType(TerminalWorkspace), findsOneWidget);
       expect(find.byType(FilesPanel), findsOneWidget);
-      expect(tester.getSize(find.byType(SftpSidebar)).width, lessThan(500));
-      // The side-by-side layout has no queue strip either: the queue stays
-      // the page behind the SFTP header button.
+      // The remembered default: about 380dp, beside the rail.
+      final panel = tester.getRect(find.byType(SftpSidebar));
+      expect(panel.width, 380);
+      expect(panel.left, 46);
+      final terminal = tester.getRect(
+        find.byKey(const ValueKey('fake-terminal')),
+      );
+      expect(terminal.left, greaterThanOrEqualTo(panel.right));
+      expect(terminal.right, greaterThan(1090));
+      expect(terminal.right, lessThanOrEqualTo(1100));
+      // The side-by-side layout has no queue strip either: the queue is the
+      // rail's own panel entry.
       expect(find.byKey(const ValueKey('queue-grip')), findsNothing);
-      expect(find.text('传输队列'), findsNothing);
-      expect(find.byKey(const ValueKey('sftp-queue')), findsOneWidget);
+      expect(find.byType(TransferQueue), findsNothing);
       expect(find.byTooltip('关闭窗口'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'landscape rail: the three panels switch, the open one is highlighted, a second tap collapses it',
+    (tester) => onAndroid(() async {
+      final m = demoWithoutTiles();
+      await mount(tester, m, size: const Size(1100, 800));
+      bool selected(String id) => tester
+          .widget<Semantics>(
+            find
+                .ancestor(
+                  of: find.byKey(ValueKey('touch-rail-$id')),
+                  matching: find.byType(Semantics),
+                )
+                .first,
+          )
+          .properties
+          .selected!;
+      Color tint(String id) => tester
+          .widget<Icon>(
+            find.descendant(
+              of: find.byKey(ValueKey('touch-rail-$id')),
+              matching: find.byType(Icon),
+            ),
+          )
+          .color!;
+      // SFTP open by default: its entry lit, the queue's and 本地文件's not.
+      expect(selected('sftp'), isTrue);
+      expect(selected('queue'), isFalse);
+      expect(selected('local'), isFalse);
+      expect(tint('sftp'), isNot(tint('queue')));
+      expect(find.byType(FilesPanel), findsOneWidget);
+      double terminalLeft() =>
+          tester.getRect(find.byKey(const ValueKey('fake-terminal'))).left;
+      final open = terminalLeft();
+      expect(open, greaterThan(46 + 380));
+      // 传输队列: a panel of its own beside the terminal — the queue itself,
+      // never inside the SFTP panel.
+      await tester.tap(find.byKey(const ValueKey('touch-rail-queue')));
+      await tester.pumpAndSettle();
+      expect(selected('queue'), isTrue);
+      expect(selected('sftp'), isFalse);
+      expect(selected('local'), isFalse);
+      expect(find.byType(SftpSidebar), findsNothing);
+      expect(find.byType(FilesPanel), findsNothing);
+      expect(find.byType(TransferQueue), findsOneWidget);
+      // The rail's own label and the queue's header both read 传输队列.
+      expect(find.text('传输队列'), findsNWidgets(2));
+      expect(find.byType(TerminalWorkspace), findsOneWidget);
+      expect(terminalLeft(), open, reason: 'the panel kept its width');
+      // 本地文件 takes the panel's place the same way.
+      await tester.tap(find.byKey(const ValueKey('touch-rail-local')));
+      await tester.pumpAndSettle();
+      expect(selected('local'), isTrue);
+      expect(selected('queue'), isFalse);
+      expect(find.byType(LocalFilesPanel), findsOneWidget);
+      expect(find.byType(TransferQueue), findsNothing);
+      expect(find.byType(TransferQueue), findsNothing);
+      // Tapping the entry in front collapses the panel: no entry is lit and
+      // the terminal takes everything right of the rail.
+      await tester.tap(find.byKey(const ValueKey('touch-rail-local')));
+      await tester.pumpAndSettle();
+      expect(m.sidebar, isFalse);
+      expect(selected('sftp'), isFalse);
+      expect(selected('queue'), isFalse);
+      expect(selected('local'), isFalse);
+      expect(find.byKey(const ValueKey('sidebar-grip')), findsNothing);
+      expect(find.byType(LocalFilesPanel), findsNothing);
+      // Right of the rail (plus the terminal area's own 4dp padding and
+      // 1dp pane border).
+      expect(terminalLeft(), 51);
+      expect(terminalLeft(), lessThan(open));
+      // SFTP opens again on its entry; the queue's restore button inside the
+      // panel returns to the files like before.
+      await tester.tap(find.byKey(const ValueKey('touch-rail-sftp')));
+      await tester.pumpAndSettle();
+      expect(selected('sftp'), isTrue);
+      expect(find.byType(FilesPanel), findsOneWidget);
+      expect(terminalLeft(), open);
+      await tester.tap(find.byKey(const ValueKey('sftp-queue')));
+      await tester.pumpAndSettle();
+      expect(selected('queue'), isTrue);
+      expect(find.byType(TransferQueue), findsOneWidget);
+      expect(find.byType(SftpSidebar), findsNothing);
+      // The queue page's own button hands the panel back to the files.
+      await tester.tap(find.byKey(const ValueKey('maximize-queue')));
+      await tester.pumpAndSettle();
+      expect(selected('sftp'), isTrue);
+      expect(find.byType(FilesPanel), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'landscape start page: the rail stands beside 开始新的连接 — SFTP and the queue greyed without a host, 本地文件 opens the panel while the page stays; a second tap and the back key close it',
+    (tester) => onAndroid(() async {
+      final m = WorkbenchModel();
+      final settled = <double>[];
+      await mount(
+        tester,
+        m,
+        size: const Size(1100, 800),
+        onPanelWidthSettled: settled.add,
+      );
+      expect(m.sessions, isEmpty);
+      // The page fills the terminal area; the rail stands at the left edge
+      // exactly as beside the workbench, and nothing else does.
+      expect(find.text('开始新的连接'), findsOneWidget);
+      final rail = find.byKey(const ValueKey('touch-rail'));
+      expect(rail, findsOneWidget);
+      expect(tester.getRect(rail).left, 0);
+      expect(tester.getRect(rail).width, 46);
+      expect(find.byKey(const ValueKey('touch-nav')), findsNothing);
+      expect(find.byType(TerminalWorkspace), findsNothing);
+      expect(find.byKey(const ValueKey('fake-terminal')), findsNothing);
+      expect(find.byKey(const ValueKey('sidebar-grip')), findsNothing);
+      double pageLeft() => tester.getRect(find.text('开始新的连接')).left;
+      expect(pageLeft(), greaterThan(46));
+      expect(tester.getRect(find.byType(StartPage)).right, 1100);
+      // SFTP and the queue are greyed like the phone's tabs (a tap says
+      // 请先连接主机 and opens nothing); 本地文件 is not.
+      bool enabled(String id) => tester
+          .widget<Semantics>(
+            find
+                .ancestor(
+                  of: find.byKey(ValueKey('touch-rail-$id')),
+                  matching: find.byType(Semantics),
+                )
+                .first,
+          )
+          .properties
+          .enabled!;
+      bool selected(String id) => tester
+          .widget<Semantics>(
+            find
+                .ancestor(
+                  of: find.byKey(ValueKey('touch-rail-$id')),
+                  matching: find.byType(Semantics),
+                )
+                .first,
+          )
+          .properties
+          .selected!;
+      Color tint(String id) => tester
+          .widget<Icon>(
+            find.descendant(
+              of: find.byKey(ValueKey('touch-rail-$id')),
+              matching: find.byType(Icon),
+            ),
+          )
+          .color!;
+      expect(enabled('sftp'), isFalse);
+      expect(enabled('queue'), isFalse);
+      expect(enabled('local'), isTrue);
+      final lockedTint = tint('sftp');
+      expect(tint('sftp'), tint('queue'));
+      expect(tint('local'), isNot(tint('sftp')));
+      await tester.tap(find.byKey(const ValueKey('touch-rail-sftp')));
+      await tester.pumpAndSettle();
+      expect(find.text('请先连接主机'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('touch-rail-queue')));
+      await tester.pumpAndSettle();
+      expect(find.text('请先连接主机'), findsOneWidget);
+      expect(find.byType(FilesPanel), findsNothing);
+      expect(find.byType(TransferQueue), findsNothing);
+      expect(find.byKey(const ValueKey('sidebar-grip')), findsNothing);
+      expect(find.text('开始新的连接'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      expect(find.text('请先连接主机'), findsNothing);
+      // 本地文件: the panel opens at its remembered width beside the page,
+      // which keeps the terminal area — there is no session to show there.
+      await tester.tap(find.byKey(const ValueKey('touch-rail-local')));
+      await tester.pumpAndSettle();
+      expect(find.byType(LocalFilesPanel), findsOneWidget);
+      expect(find.text('开始新的连接'), findsOneWidget);
+      expect(find.byType(TerminalWorkspace), findsNothing);
+      expect(m.startPage, isTrue);
+      expect(m.sidebar, isTrue);
+      expect(m.localFiles, isTrue);
+      final panel = tester.getRect(find.byType(LocalFilesSidebar));
+      expect(panel.left, 46);
+      expect(panel.width, 380);
+      expect(pageLeft(), greaterThanOrEqualTo(panel.right));
+      expect(tester.getRect(find.byType(StartPage)).right, 1100);
+      final grip = find.byKey(const ValueKey('sidebar-grip'));
+      expect(tester.getRect(grip).left, panel.right);
+      // Only 本地文件 is lit.
+      expect(selected('local'), isTrue);
+      expect(selected('sftp'), isFalse);
+      expect(selected('queue'), isFalse);
+      // The boundary drags as in the workbench and reports the width.
+      final pageBefore = pageLeft();
+      await tester.drag(grip, const Offset(60, 0));
+      await tester.pumpAndSettle();
+      expect(m.sidebarWidth, greaterThan(380));
+      expect(settled.last, m.sidebarWidth);
+      expect(pageLeft() - pageBefore, greaterThan(55));
+      expect(find.text('开始新的连接'), findsOneWidget);
+      // A second tap collapses the panel: the page alone with the rail.
+      await tester.tap(find.byKey(const ValueKey('touch-rail-local')));
+      await tester.pumpAndSettle();
+      expect(m.sidebar, isFalse);
+      expect(find.byType(LocalFilesPanel), findsNothing);
+      expect(grip, findsNothing);
+      expect(selected('local'), isFalse);
+      expect(pageLeft(), lessThan(pageBefore));
+      expect(tester.getRect(find.byType(StartPage)).left, 46);
+      expect(find.text('开始新的连接'), findsOneWidget);
+      // The system back closes the panel first: the page stays and nothing
+      // is armed for the background.
+      await tester.tap(find.byKey(const ValueKey('touch-rail-local')));
+      await tester.pumpAndSettle();
+      expect(find.byType(LocalFilesPanel), findsOneWidget);
+      await back(tester);
+      expect(m.sidebar, isFalse);
+      expect(find.byType(LocalFilesPanel), findsNothing);
+      expect(m.startPage, isTrue);
+      expect(find.text('开始新的连接'), findsOneWidget);
+      expect(find.textContaining('再按一次'), findsNothing);
+      // Connecting from the page opens the workbench: the page goes, the
+      // rail stays, and the panel stays as it was (closed).
+      await tester.tap(find.byKey(const ValueKey('home-收藏主机-web')));
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(m.sessions, hasLength(1));
+      expect(m.startPage, isFalse);
+      expect(find.text('开始新的连接'), findsNothing);
+      expect(find.byType(TerminalWorkspace), findsOneWidget);
+      expect(rail, findsOneWidget);
+      expect(find.byType(FilesPanel), findsNothing);
+      expect(find.byType(LocalFilesPanel), findsNothing);
+      // The + strip's new tab puts the page back with the session behind
+      // it: SFTP and the queue unlock, the page stands alone (nothing lit,
+      // no panel), and a tap on SFTP leaves it for the workbench.
+      m.newTab();
+      await tester.pumpAndSettle();
+      expect(m.startPage, isTrue);
+      expect(find.text('开始新的连接'), findsOneWidget);
+      expect(enabled('sftp'), isTrue);
+      expect(enabled('queue'), isTrue);
+      expect(tint('sftp'), isNot(lockedTint));
+      expect(
+        tint('sftp'),
+        tint('local'),
+        reason: 'lit like every unlocked entry',
+      );
+      expect(selected('sftp'), isFalse);
+      expect(selected('local'), isFalse);
+      expect(find.byType(LocalFilesPanel), findsNothing);
+      expect(find.byType(TerminalWorkspace), findsNothing);
+      // With 本地文件 open beside the page, a session pane tap still
+      // reaches the workbench: the page goes and that panel opens.
+      await tester.tap(find.byKey(const ValueKey('touch-rail-local')));
+      await tester.pumpAndSettle();
+      expect(find.byType(LocalFilesPanel), findsOneWidget);
+      expect(find.text('开始新的连接'), findsOneWidget);
+      expect(m.startPage, isTrue);
+      await tester.tap(find.byKey(const ValueKey('touch-rail-sftp')));
+      await tester.pumpAndSettle();
+      expect(m.startPage, isFalse);
+      expect(find.text('开始新的连接'), findsNothing);
+      expect(find.byType(FilesPanel), findsOneWidget);
+      expect(find.byType(LocalFilesPanel), findsNothing);
+      expect(find.byType(TerminalWorkspace), findsOneWidget);
+      expect(selected('sftp'), isTrue);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'turning to landscape with 本地文件 open and no host keeps the panel and puts the start page beside it',
+    (tester) => onAndroid(() async {
+      final m = WorkbenchModel();
+      await mount(tester, m);
+      await tester.tap(find.byKey(const ValueKey('touch-nav-local')));
+      await tester.pumpAndSettle();
+      expect(find.byType(LocalFilesPanel), findsOneWidget);
+      expect(find.text('开始新的连接'), findsNothing);
+      expect(m.startPage, isFalse);
+      tester.view.physicalSize = const Size(1100, 800);
+      await tester.pumpAndSettle();
+      // No terminal exists to fill the area: the quick-connect page does,
+      // and the panel stays where it was beside the rail.
+      expect(find.text('开始新的连接'), findsOneWidget);
+      expect(find.byType(LocalFilesPanel), findsOneWidget);
+      expect(find.byType(TerminalWorkspace), findsNothing);
+      expect(find.byKey(const ValueKey('touch-rail')), findsOneWidget);
+      final panel = tester.getRect(find.byType(LocalFilesSidebar));
+      expect(panel.left, 46);
+      expect(panel.width, 380);
+      expect(
+        tester.getRect(find.text('开始新的连接')).left,
+        greaterThanOrEqualTo(panel.right),
+      );
+      // Back to the phone: the one-pane layout again, the pane still open
+      // in front (no start page).
+      tester.view.physicalSize = const Size(480, 900);
+      await tester.pumpAndSettle();
+      expect(find.text('开始新的连接'), findsNothing);
+      expect(find.byType(LocalFilesPanel), findsOneWidget);
+      expect(tester.getSize(find.byType(LocalFilesSidebar)).width, 480);
+      expect(find.byKey(const ValueKey('touch-rail')), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'turning the phone switches between the bottom navigation and the rail with no other change',
+    (tester) => onAndroid(() async {
+      final m = demoWithoutTiles();
+      await mount(tester, m, size: const Size(1100, 800));
+      expect(find.byKey(const ValueKey('touch-rail')), findsOneWidget);
+      expect(find.byKey(const ValueKey('touch-nav')), findsNothing);
+      expect(m.touchNarrow, isFalse);
+      // Portrait: the one-pane layout at once — the breakpoints read the
+      // view, which does not notify, so the shell must follow the window
+      // by itself.
+      tester.view.physicalSize = const Size(480, 900);
+      await tester.pumpAndSettle();
+      expect(m.touchNarrow, isTrue);
+      expect(find.byKey(const ValueKey('touch-rail')), findsNothing);
+      expect(find.byKey(const ValueKey('touch-nav')), findsOneWidget);
+      expect(tester.getSize(find.byType(SftpSidebar)).width, 480);
+      expect(find.byType(TerminalWorkspace), findsNothing);
+      // Landscape again: the rail and the side-by-side split return.
+      tester.view.physicalSize = const Size(1100, 800);
+      await tester.pumpAndSettle();
+      expect(m.touchNarrow, isFalse);
+      expect(find.byKey(const ValueKey('touch-rail')), findsOneWidget);
+      expect(find.byKey(const ValueKey('touch-nav')), findsNothing);
+      expect(find.byType(TerminalWorkspace), findsOneWidget);
+      expect(find.byType(FilesPanel), findsOneWidget);
+      expect(tester.getRect(find.byType(SftpSidebar)).width, 380);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'landscape: the panel boundary drags, the terminal keeps the rest, and the settled width is reported',
+    (tester) => onAndroid(() async {
+      final m = demoWithoutTiles();
+      final settled = <double>[];
+      await mount(
+        tester,
+        m,
+        size: const Size(1100, 800),
+        onPanelWidthSettled: settled.add,
+      );
+      final before = m.sidebarWidth;
+      expect(before, 380);
+      final terminalBefore = tester.getRect(
+        find.byKey(const ValueKey('fake-terminal')),
+      );
+      await tester.drag(
+        find.byKey(const ValueKey('sidebar-grip')),
+        const Offset(60, 0),
+      );
+      await tester.pumpAndSettle();
+      expect(m.sidebarWidth, greaterThan(before));
+      expect(settled.last, m.sidebarWidth);
+      final terminalAfter = tester.getRect(
+        find.byKey(const ValueKey('fake-terminal')),
+      );
+      expect(
+        terminalAfter.left - terminalBefore.left,
+        closeTo(m.sidebarWidth - before, .5),
+      );
+      expect(terminalAfter.right, greaterThan(1090));
+      expect(terminalAfter.right, lessThanOrEqualTo(1100));
+      // Narrower again: bounded by the panel's own minimum.
+      await tester.drag(
+        find.byKey(const ValueKey('sidebar-grip')),
+        const Offset(-400, 0),
+      );
+      await tester.pumpAndSettle();
+      expect(m.sidebarWidth, 276);
+      expect(settled.last, 276);
+      expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       m.dispose();
     }),
@@ -609,6 +1029,18 @@ void main() {
               : const SizedBox.shrink();
         },
       );
+      // The SFTP pane is up first with the keyboard over it: no terminal on
+      // screen, so the shell asks for no strip (it never sits over the SFTP
+      // area).
+      expect(m.sidebar, isTrue);
+      expect(open, isFalse);
+      expect(find.byKey(const ValueKey('touch-keybar')), findsNothing);
+      // The terminal comes to the front (the navigation is hidden while the
+      // keyboard is up, so the pane switches like the bottom tab would):
+      // the strip sits right above the IME.
+      m.sidebar = false;
+      m.changed();
+      await tester.pumpAndSettle();
       expect(open, isTrue);
       final keybar = find.byKey(const ValueKey('touch-keybar'));
       expect(keybar, findsOneWidget);
@@ -674,20 +1106,24 @@ void main() {
       await tester.pumpAndSettle();
       expect(keybar, findsNothing);
       // The keyboard opens over the SFTP panel (editing the path): the strip
-      // is back right above the IME, whatever is in front.
+      // belongs under the terminal area alone and never invades the SFTP
+      // pane, so it does not show there.
       tester.view.viewInsets = const FakeViewPadding(bottom: 300);
       await tester.pumpAndSettle();
       expect(nav, findsNothing);
-      expect(tester.getBottomLeft(keybar).dy, 900 - 300);
+      expect(keybar, findsNothing, reason: 'no terminal on screen');
+      // The terminal comes to the front with the keyboard still open: the
+      // strip sits right above the IME.
+      m.sidebar = false;
+      m.queueMaximized = false;
+      m.changed();
+      await tester.pumpAndSettle();
       expect(keybar, findsOneWidget);
-      // Keyboard closed, terminal in front again, the user asked the strip
-      // to hide with the keyboard: gone at once.
-      await tester.tap(find.byTooltip('队列在侧栏内最大化'));
-      await tester.pumpAndSettle();
+      expect(tester.getBottomLeft(keybar).dy, 900 - 300);
+      // Keyboard closed, terminal in front again: the strip stays under the
+      // terminal by default; the user asked the strip to hide with the
+      // keyboard: gone at once.
       tester.view.viewInsets = const FakeViewPadding();
-      await tester.pumpAndSettle();
-      expect(keybar, findsNothing, reason: 'over the files, keyboard closed');
-      await tester.tap(find.byKey(const ValueKey('touch-nav-terminal')));
       await tester.pumpAndSettle();
       expect(keybar, findsOneWidget);
       hide = true;
@@ -703,6 +1139,129 @@ void main() {
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'landscape: the key strip sits under the terminal area alone, never under the side panel',
+    (tester) => onAndroid(() async {
+      final m = demoWithoutTiles();
+      await mount(
+        tester,
+        m,
+        size: const Size(1100, 800),
+        keyboard: 300,
+        keybar: (_, keyboardOpen) => keyboardOpen
+            ? const SizedBox(key: ValueKey('touch-keybar'), height: 33)
+            : const SizedBox.shrink(),
+      );
+      final keybar = find.byKey(const ValueKey('touch-keybar'));
+      final panel = tester.getRect(find.byType(SftpSidebar));
+      final terminal = tester.getRect(
+        find.byKey(const ValueKey('fake-terminal')),
+      );
+      // Right under the terminal, spanning the terminal column only: its
+      // left edge is the panel's right edge, its right edge the terminal
+      // area's (the wide layout keeps its status line below while typing).
+      expect(keybar, findsOneWidget);
+      final strip = tester.getRect(keybar);
+      final status = tester.getRect(
+        find.byKey(const ValueKey('workbench-status-bar')),
+      );
+      // Directly under the terminal area (the fake pane sits inside the
+      // workspace's own padding and border).
+      expect(strip.top, tester.getRect(find.byType(TerminalWorkspace)).bottom);
+      expect(strip.top, terminal.bottom + 6);
+      expect(strip.bottom, status.top);
+      // The panel's right edge plus the 7dp boundary grip.
+      expect(strip.left, panel.right + 7);
+      // ...to the window's right edge (the workspace has its own padding).
+      expect(strip.right, 1100);
+      // Collapsing the panel moves the strip's left edge with the terminal.
+      await tester.tap(find.byKey(const ValueKey('touch-rail-sftp')));
+      await tester.pumpAndSettle();
+      expect(tester.getRect(keybar).left, 46);
+      expect(tester.getRect(keybar).right, 1100);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'interface scale: layout and text scale together, breakpoints count the width before it',
+    (tester) => onAndroid(() async {
+      final m = demoWithoutTiles();
+      final scale = ValueNotifier<double>(1.0);
+      addTearDown(scale.dispose);
+      await mount(tester, m, size: const Size(1100, 800), uiScale: scale);
+      // The MediaQuery the shell's own widgets see (the scaled one inside
+      // the root, not the window's).
+      Size mediaSize() => MediaQuery.sizeOf(
+        tester.element(find.byKey(const ValueKey('touch-rail'))),
+      );
+      double dpr() => MediaQuery.devicePixelRatioOf(
+        tester.element(find.byKey(const ValueKey('touch-rail'))),
+      );
+      expect(mediaSize(), const Size(1100, 800));
+      expect(dpr(), 1.0);
+      // 2.0: the shell lays out for a 550x400 window and paints it twice as
+      // large — the 46dp rail covers 92 window pixels, the whole 800px
+      // height included.
+      scale.value = 2.0;
+      await tester.pumpAndSettle();
+      expect(mediaSize(), const Size(550, 400));
+      expect(dpr(), 2.0);
+      final rail = tester.getRect(find.byKey(const ValueKey('touch-rail')));
+      expect(rail.width, 92);
+      expect(rail.left, 0);
+      // The 44dp title bar above it is 88 window pixels at 2.0; the status
+      // line below takes the rest.
+      expect(rail.top, 88);
+      expect(
+        rail.bottom,
+        tester.getRect(find.byKey(const ValueKey('workbench-status-bar'))).top,
+      );
+      // A 1100-wide window is landscape before the scale: the rail stays,
+      // no bottom navigation, even though the scaled width is 550 (< 600).
+      expect(find.byKey(const ValueKey('touch-rail')), findsOneWidget);
+      expect(find.byKey(const ValueKey('touch-nav')), findsNothing);
+      expect(find.byType(TerminalWorkspace), findsOneWidget);
+      expect(find.byType(FilesPanel), findsOneWidget);
+      // The panel's 380dp are 760 window pixels; the terminal gets the rest
+      // up to the window's right edge.
+      // 276 scaled dp: the scaled window (550) leaves the terminal no more.
+      expect(tester.getRect(find.byType(SftpSidebar)).width, 552);
+      final terminal = tester.getRect(
+        find.byKey(const ValueKey('fake-terminal')),
+      );
+      // (the workspace padding and pane border are scaled too: 12px)
+      expect(terminal.right, greaterThan(1080));
+      expect(terminal.right, lessThanOrEqualTo(1100));
+      // A tap lands where the enlarged entry is drawn.
+      await tester.tap(find.byKey(const ValueKey('touch-rail-queue')));
+      await tester.pumpAndSettle();
+      expect(find.byType(TransferQueue), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+
+      // A phone in portrait stays the narrow one-pane layout at any scale:
+      // 480dp before the scale, 240dp after, still no rail.
+      final phone = demoWithoutTiles();
+      await mount(tester, phone, size: const Size(480, 900), uiScale: scale);
+      final nav = find.byKey(const ValueKey('touch-nav'));
+      expect(nav, findsOneWidget);
+      expect(find.byKey(const ValueKey('touch-rail')), findsNothing);
+      expect(MediaQuery.sizeOf(tester.element(nav)), const Size(240, 450));
+      expect(phone.touchNarrow, isTrue);
+      // 1.0 is the identity.
+      scale.value = 1.0;
+      await tester.pumpAndSettle();
+      expect(MediaQuery.sizeOf(tester.element(nav)), const Size(480, 900));
+      expect(nav, findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      phone.dispose();
     }),
   );
 }
