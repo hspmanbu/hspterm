@@ -360,7 +360,30 @@ pub fn parse_sessions(bytes: &[u8]) -> Result<Vec<Session>, TmuxError> {
 fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
-fn select(listing: &Listing, choice: Choice) -> Result<Startup, SshError> {
+/// Session option setup for the integrated Bash helper inside a tmux
+/// session, as one `/bin/sh` script tmux runs through `run-shell` (TMUX is
+/// set in that job, so the `tmux` client finds the server). Both probes run
+/// first; every set-option is best effort and the script always ends with
+/// `true`, so a server lacking an option still reaches the attach action.
+/// `allow-passthrough` lets the pane helper's private packets reach the
+/// client through tmux; `default-command` makes every new window and pane
+/// run the fixed helper Bash instead of a plain shell. Scoped to this one
+/// session; server/global defaults are never touched.
+fn integration_setup(session_id: &str, launch: &str) -> String {
+    let target = quote(&format!("{session_id}:"));
+    format!(
+        "tmux show-options -t {target} allow-passthrough >/dev/null 2>&1 && \
+         tmux show-options -t {target} default-command >/dev/null 2>&1 && {{ \
+         tmux set-option -t {target} allow-passthrough on >/dev/null 2>&1; \
+         tmux set-option -t {target} default-command {} >/dev/null 2>&1; }}; true",
+        quote(launch),
+    )
+}
+fn select(
+    listing: &Listing,
+    choice: Choice,
+    integration: Option<&str>,
+) -> Result<Startup, SshError> {
     let (command, lock_size, readonly, session, ensure_locale) = match choice {
         Choice::Cancel => return Err(SshError::Cancelled),
         Choice::Shell => (None, false, false, None, false),
@@ -421,7 +444,14 @@ fn select(listing: &Listing, choice: Choice) -> Result<Startup, SshError> {
             // command queue before attach; do not check then blindly attach via
             // a second independent shell command. IDs/numbers are validated.
             let identity = session.identity();
-            let command = guarded_attach_options(&identity, &action, readonly, ensure_locale);
+            // A read-only viewer never modifies the session it watches.
+            let command = guarded_attach_options(
+                &identity,
+                &action,
+                readonly,
+                ensure_locale,
+                if readonly { None } else { integration },
+            );
             (
                 Some(command),
                 lock_size,
@@ -440,14 +470,20 @@ fn select(listing: &Listing, choice: Choice) -> Result<Startup, SshError> {
         ensure_locale,
     })
 }
-fn guarded_attach(identity: &Identity, action: &str, ensure_locale: bool) -> String {
-    guarded_attach_options(identity, action, false, ensure_locale)
+fn guarded_attach(
+    identity: &Identity,
+    action: &str,
+    ensure_locale: bool,
+    integration: Option<&str>,
+) -> String {
+    guarded_attach_options(identity, action, false, ensure_locale, integration)
 }
 fn guarded_attach_options(
     identity: &Identity,
     action: &str,
     readonly: bool,
     ensure_locale: bool,
+    integration: Option<&str>,
 ) -> String {
     let target = quote(&format!("{}:", identity.id));
     // Explicit dialog consent: publish the UTF-8 locale into the tmux
@@ -457,6 +493,18 @@ fn guarded_attach_options(
         "set-environment -g LANG en_US.UTF-8 ; set-environment -g LC_ALL en_US.UTF-8 ; "
     } else {
         ""
+    };
+    // Optional Bash integration inside this tmux session: the queue runs the
+    // session-scoped option setup (passthrough for the helper's private
+    // packets, default-command so new panes run the helper) before the
+    // attach action. run-shell is synchronous in a tmux command queue and
+    // the script never fails the queue, so the attach itself is untouched.
+    let integration = match integration {
+        Some(launch) if !readonly => {
+            let script = integration_setup(&identity.id, launch);
+            format!("run-shell -t {target} {} ; ", quote(&script))
+        }
+        _ => String::new(),
     };
     // Capability probe, not a version guess. Unknown options leave the original
     // attach untouched. Never change server defaults or a read-only session.
@@ -469,7 +517,7 @@ fn guarded_attach_options(
             quote(&identity.id)
         );
         format!(
-            "if-shell {} {} {}",
+            "{integration}if-shell {} {} {}",
             quote(&probe),
             quote(&enabled),
             quote(action)
@@ -516,9 +564,20 @@ fn parse_created(bytes: &[u8]) -> Result<Identity, TmuxError> {
         created,
     })
 }
-fn create_command(name: &str, size: (u16, u16), needs_agent: bool) -> String {
+fn create_command(
+    name: &str,
+    size: (u16, u16),
+    needs_agent: bool,
+    command: Option<&str>,
+) -> String {
+    // With the optional integration the first window starts the fixed helper
+    // Bash directly; later windows follow the session's default-command.
+    let start = match command {
+        Some(command) => format!(" {}", quote(command)),
+        None => String::new(),
+    };
     let create = format!(
-        "TERM=xterm-256color LC_ALL=C tmux -u new-session -d -P -F {} -x {} -y {} -s {}",
+        "TERM=xterm-256color LC_ALL=C tmux -u new-session -d -P -F {} -x {} -y {} -s {}{start}",
         quote("#{pid}\t#{session_id}\t#{session_created}"),
         size.0,
         size.1,
@@ -533,6 +592,7 @@ fn create_command(name: &str, size: (u16, u16), needs_agent: bool) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare(
     handle: &mut client::Handle<Client>,
     budget: &mut Budget,
@@ -541,6 +601,7 @@ pub(crate) async fn prepare(
     size: (u16, u16),
     verified_host: &crate::HostKey,
     username: &str,
+    integration: Option<&str>,
 ) -> Result<Startup, SshError> {
     let probe = exec(handle, budget, "LC_ALL=C tmux -V").await?;
     let mut listing = Listing {
@@ -582,7 +643,7 @@ pub(crate) async fn prepare(
         _ = &mut *handle => return Err(SshError::Disconnected),
         value = response => value.map_err(|_| SshError::Cancelled)?,
     };
-    let mut startup = select(&listing, choice.clone())?;
+    let mut startup = select(&listing, choice.clone(), integration)?;
     if let Choice::CreateRemembered { name, .. } | Choice::Create { name, .. } = choice {
         // Wait until the original PTY's Agent setup has completed before
         // creating a pane, so remembering cannot silently lose Agent support.
@@ -596,6 +657,7 @@ pub(crate) async fn complete_creation(
     budget: &mut Budget,
     size: (u16, u16),
     agent_request: Option<bool>,
+    integration: Option<&str>,
 ) -> Result<(), SshError> {
     if let Some(name) = startup.deferred_create.take() {
         // The actual create ACK, not an earlier list or a name lookup, proves
@@ -603,7 +665,7 @@ pub(crate) async fn complete_creation(
         let reply = exec_routed(
             handle,
             budget,
-            &create_command(&name, size, agent_request.is_some()),
+            &create_command(&name, size, agent_request.is_some(), integration),
             agent_request,
         )
         .await?;
@@ -620,6 +682,7 @@ pub(crate) async fn complete_creation(
             &identity,
             &format!("attach-session -t {}", quote(&identity.id)),
             startup.ensure_locale,
+            integration,
         ));
         startup.session = Some(identity);
     }
@@ -649,25 +712,26 @@ mod tests {
             server_pid: 123,
             created: 456,
         };
-        let command = guarded_attach_options(&id, "attach-session -t '$12'", false, false);
+        let command = guarded_attach_options(&id, "attach-session -t '$12'", false, false, None);
         assert!(command.contains("show-window-options"));
         assert!(command.contains("pane-scrollbars on"));
         assert!(!command.contains("set-option -g"));
         assert!(!command.contains("set-environment"));
-        let readonly = guarded_attach_options(&id, "attach-session -r -t '$12'", true, false);
+        let readonly = guarded_attach_options(&id, "attach-session -r -t '$12'", true, false, None);
         assert!(!readonly.contains("pane-scrollbars"));
         assert!(readonly.contains("attach-session -r"));
         // Explicit consent puts the server-global locale publish into the
         // SAME identity-guarded command queue, ahead of the attach action —
         // for both the capability-gated and the read-only branch.
-        let with_locale = guarded_attach_options(&id, "attach-session -t '$12'", false, true);
+        let with_locale = guarded_attach_options(&id, "attach-session -t '$12'", false, true, None);
         assert!(with_locale.contains("set-environment -g LANG en_US.UTF-8"));
         assert!(with_locale.contains("set-environment -g LC_ALL en_US.UTF-8"));
         assert!(
             with_locale.find("set-environment").unwrap()
                 < with_locale.find("attach-session").unwrap()
         );
-        let readonly_locale = guarded_attach_options(&id, "attach-session -r -t '$12'", true, true);
+        let readonly_locale =
+            guarded_attach_options(&id, "attach-session -r -t '$12'", true, true, None);
         assert!(readonly_locale.contains("set-environment -g LC_ALL en_US.UTF-8"));
         assert!(
             readonly_locale.find("set-environment").unwrap()
@@ -706,14 +770,14 @@ mod tests {
         ] {
             assert!(parse_created(bad).is_err());
         }
-        let command = create_command("开发 session", (101, 37), false);
+        let command = create_command("开发 session", (101, 37), false, None);
         assert!(command.contains("new-session -d -P -F"));
         assert!(command.contains("-x 101 -y 37"));
         assert!(!command.contains(" -A"));
-        let with_agent = create_command("fixture", (80, 24), true);
+        let with_agent = create_command("fixture", (80, 24), true, None);
         assert!(with_agent.contains("[ ! -S \"$SSH_AUTH_SOCK\" ]"));
         assert!(with_agent.find("exit 73").unwrap() < with_agent.find("new-session").unwrap());
-        let attach = guarded_attach(&identity, "attach-session -t '$12'", false);
+        let attach = guarded_attach(&identity, "attach-session -t '$12'", false, None);
         assert!(attach.contains("#{pid},123"));
         assert!(attach.contains("#{session_created},456"));
         assert!(!attach.contains(" -d"));
@@ -749,7 +813,8 @@ mod tests {
                     takeover_confirmed: false,
                     lock_size: false,
                     ensure_locale: false,
-                }
+                },
+                None,
             )
             .is_err()
         );
@@ -762,7 +827,8 @@ mod tests {
                     takeover_confirmed: false,
                     lock_size: false,
                     ensure_locale: false,
-                }
+                },
+                None,
             )
             .is_err()
         );
@@ -775,6 +841,7 @@ mod tests {
                 lock_size: true,
                 ensure_locale: false,
             },
+            None,
         )
         .unwrap();
         assert!(viewer.readonly && viewer.lock_size);
@@ -795,7 +862,8 @@ mod tests {
                         name: name.into(),
                         lock_size: false,
                         ensure_locale: false,
-                    }
+                    },
+                    None,
                 )
                 .is_err()
             );
@@ -807,6 +875,7 @@ mod tests {
                 lock_size: false,
                 ensure_locale: false,
             },
+            None,
         )
         .unwrap();
         assert!(!new.command.unwrap().contains(" -A"));
@@ -820,6 +889,7 @@ mod tests {
                 lock_size: false,
                 ensure_locale: true,
             },
+            None,
         )
         .unwrap();
         assert!(localized.ensure_locale);
@@ -833,6 +903,7 @@ mod tests {
                 lock_size: false,
                 ensure_locale: true,
             },
+            None,
         )
         .unwrap();
         assert!(attached.ensure_locale);
@@ -843,8 +914,105 @@ mod tests {
                 .unwrap()
                 .contains("set-environment -g LC_ALL en_US.UTF-8")
         );
-        assert!(select(&l, Choice::Cancel).is_err());
-        assert!(select(&l, Choice::Shell).unwrap().command.is_none());
+        assert!(select(&l, Choice::Cancel, None).is_err());
+        assert!(select(&l, Choice::Shell, None).unwrap().command.is_none());
+    }
+    #[test]
+    fn integration_setup_is_session_scoped_best_effort_and_never_touches_a_readonly_attach() {
+        let id = Identity {
+            id: "$12".into(),
+            server_pid: 123,
+            created: 456,
+        };
+        let l = listing();
+        let launch = "exec bash --noprofile --rcfile /dev/fd/3 -i 3<<'HSPTERM_BASH_V1'\nline 'quote' $x\nHSPTERM_BASH_V1\n";
+        let script = integration_setup("$12", launch);
+        // /bin/sh runs the script: the launch is one single-quoted argument
+        // of default-command, its own quotes escaped, so nothing in the
+        // helper breaks out into the shell. (The braces are a plain `{ ...; }`
+        // group: `{{`/`}}` in the format! literal are the escaped braces.)
+        assert!(script.contains(
+            "default-command 'exec bash --noprofile --rcfile /dev/fd/3 -i 3<<'\\''HSPTERM_BASH_V1'\\''\nline '\\''quote'\\'' $x\nHSPTERM_BASH_V1\n' >/dev/null 2>&1; }; true"
+        ));
+        assert!(script.contains("allow-passthrough on"));
+        assert!(!script.contains("set-option -g"));
+        assert!(script.trim_end().ends_with("; true"));
+        // Both capability probes precede both writes.
+        let probes = script
+            .find("show-options -t '$12:' allow-passthrough")
+            .unwrap();
+        let second = script
+            .find("show-options -t '$12:' default-command")
+            .unwrap();
+        let write = script
+            .find("set-option -t '$12:' allow-passthrough on")
+            .unwrap();
+        let command_write = script.find("default-command 'exec").unwrap();
+        assert!(probes < second && second < write && write < command_write);
+        // The setup runs in the identity-guarded queue ahead of the attach.
+        // (The queue quotes the whole command once more, so the needles stop
+        // before the action's own quotes.)
+        let command =
+            guarded_attach_options(&id, "attach-session -t '$12'", false, false, Some(launch));
+        let setup = command.find("run-shell -t ").expect("integration setup");
+        let attach = command.find("attach-session -t ").unwrap();
+        assert!(setup < attach);
+        assert!(command.contains("if-shell"));
+        // A read-only viewer never modifies the session, even when asked.
+        let readonly =
+            guarded_attach_options(&id, "attach-session -r -t '$12'", true, false, Some(launch));
+        assert!(!readonly.contains("run-shell"));
+        assert!(!readonly.contains("default-command"));
+        assert!(!readonly.contains("allow-passthrough"));
+        // Without integration the attach command is unchanged.
+        let plain = guarded_attach_options(&id, "attach-session -t '$12'", false, false, None);
+        assert!(!plain.contains("run-shell"));
+        // A created session starts its first window with the helper Bash.
+        let create = create_command("fixture", (80, 24), false, Some(launch));
+        assert!(create.contains(
+            "-s 'fixture' 'exec bash --noprofile --rcfile /dev/fd/3 -i 3<<'\\''HSPTERM_BASH_V1'\\''"
+        ));
+        assert!(!create_command("fixture", (80, 24), false, None).contains("exec bash"));
+        // The dialog's attach to an existing session carries it only for a
+        // confirmed takeover; the viewer path drops it.
+        let attached = select(
+            &l,
+            Choice::Attach {
+                id: "$12".into(),
+                readonly: false,
+                takeover_confirmed: true,
+                lock_size: false,
+                ensure_locale: false,
+            },
+            Some(launch),
+        )
+        .unwrap();
+        assert!(
+            attached
+                .command
+                .as_ref()
+                .unwrap()
+                .contains("allow-passthrough on")
+        );
+        let viewer = select(
+            &l,
+            Choice::Attach {
+                id: "$12".into(),
+                readonly: true,
+                takeover_confirmed: false,
+                lock_size: false,
+                ensure_locale: false,
+            },
+            Some(launch),
+        )
+        .unwrap();
+        assert!(
+            !viewer
+                .command
+                .as_ref()
+                .unwrap()
+                .contains("allow-passthrough")
+        );
     }
     #[test]
     fn version_and_capacity_are_bounded_instead_of_optimistically_parsed() {

@@ -486,6 +486,230 @@ void main() {
     await oldStore.resumed();
     expect(oldStore.roots.length, 1, reason: 'unsupported: nothing to pick up');
   });
+
+  test('Android 11+: a mounted U 盘 is a root of its own under the grant (browsed by path); pulled out, it leaves and the panel returns to the app root', () async {
+    androidSafOverride = true;
+    final storage = Directory.systemTemp.createTempSync('hspterm-storage-');
+    // The drive's mount point: outside the phone's storage, as /storage/
+    // XXXX-XXXX is outside /storage/emulated/0.
+    final usb = Directory.systemTemp.createTempSync('hspterm-usb-');
+    addTearDown(() => storage.deleteSync(recursive: true));
+    addTearDown(() {
+      if (usb.existsSync()) usb.deleteSync(recursive: true);
+    });
+    File('${usb.path}/notes.txt').writeAsStringSync('n');
+    Directory('${usb.path}/DCIM').createSync();
+    final backend = PlatformLocalStorage();
+    addTearDown(
+      () => Directory(
+        '${Directory.systemTemp.path}/${PlatformLocalStorage.appDirectoryName}',
+      ).deleteSync(recursive: true),
+    );
+    // The drive the Kotlin side reports (StorageManager: its description
+    // and mount point), or none once unplugged.
+    var mounted = true;
+    final calls = mock((call) async {
+      switch (call.method) {
+        case 'allFilesAccess':
+          return {'supported': true, 'granted': true, 'root': storage.path};
+        case 'listVolumes':
+          return [
+            if (mounted)
+              {
+                'path': usb.path,
+                'name': 'U 盘 Kingston',
+                'state': 'mounted',
+                'removable': true,
+              },
+          ];
+        case 'listRoots':
+          return [];
+        default:
+          return null;
+      }
+    });
+    // The channel's volumes become roots named by the volume description.
+    final volumes = await backend.volumes();
+    expect(calls.last.method, 'listVolumes');
+    expect(calls.last.arguments, isNull);
+    expect(volumes, hasLength(1));
+    final volume = volumes.single;
+    expect(volume.kind, LocalRootKind.volume);
+    expect(volume.id, 'volume:${usb.path}');
+    expect(volume.name, 'U 盘 Kingston');
+    expect(volume.path, usb.path);
+    // roots() itself names only the fixed roots; the controller adds the
+    // volumes it can read by path.
+    expect((await backend.roots()).map((r) => r.name), ['应用内部存储', '手机内部存储']);
+    final store = LocalFilesController(backend: backend);
+    await store.start();
+    expect(store.volumes.map((v) => v.name), ['U 盘 Kingston']);
+    expect(store.roots.map((r) => r.name), [
+      '应用内部存储',
+      '手机内部存储',
+      'U 盘 Kingston',
+    ]);
+    expect(store.locations.map((r) => r.name), [
+      '应用内部存储',
+      '手机内部存储',
+      'U 盘 Kingston',
+    ]);
+    expect(store.needsStorageAccess(volume), isFalse);
+    // Browsed like any path-backed root: the drive's own files.
+    await store.navigate(LocalDirectory(volume, ''));
+    expect(store.directory?.root.kind, LocalRootKind.volume);
+    expect(store.directory?.displayPath, '/U 盘 Kingston');
+    expect(
+      store.entries.map((e) => e.name),
+      unorderedEquals(['DCIM', 'notes.txt']),
+    );
+    await store.openEntry(store.entries.firstWhere((e) => e.name == 'DCIM'));
+    expect(store.directory?.displayPath, '/U 盘 Kingston/DCIM');
+    expect(store.directory?.path, '${usb.path}/DCIM');
+    // A download that landed on the drive is revealed there too.
+    expect(await store.revealPath('${usb.path}/notes.txt'), isTrue);
+    expect(store.directory?.root.id, volume.id);
+    expect(store.directory?.relative, isEmpty);
+    // Pulled out while the app was away: back in front, the volume is gone
+    // from the locations and the panel is back in the app root, with no
+    // error about a directory that no longer exists.
+    mounted = false;
+    calls.clear();
+    await store.resumed();
+    expect(calls.map((c) => c.method), contains('listVolumes'));
+    expect(store.volumes, isEmpty);
+    expect(store.roots.map((r) => r.name), ['应用内部存储', '手机内部存储']);
+    expect(store.locations.map((r) => r.name), ['应用内部存储', '手机内部存储']);
+    expect(store.directory?.root.kind, LocalRootKind.app);
+    expect(store.error, isNull);
+    // Plugged in again: it returns with the next enumeration.
+    mounted = true;
+    await store.resumed();
+    expect(store.locations.map((r) => r.name), [
+      '应用内部存储',
+      '手机内部存储',
+      'U 盘 Kingston',
+    ]);
+    await store.navigate(LocalDirectory(store.volumes.single, ''));
+    expect(store.directory?.root.kind, LocalRootKind.volume);
+    // Pulled out while the app stayed in front: a refresh of the stale
+    // listing notices it and returns to the app root instead of failing.
+    mounted = false;
+    await store.refresh();
+    expect(store.volumes, isEmpty);
+    expect(store.directory?.root.kind, LocalRootKind.app);
+    expect(store.error, isNull);
+    // Entering a folder of the stale listing: the same fallback.
+    mounted = true;
+    await store.refresh();
+    await store.navigate(LocalDirectory(store.volumes.single, ''));
+    final stale = store.entries.firstWhere((e) => e.name == 'DCIM');
+    usb.deleteSync(recursive: true);
+    mounted = false;
+    await store.openEntry(stale);
+    expect(store.directory?.root.kind, LocalRootKind.app);
+    expect(store.error, isNull);
+    expect(await store.revealPath('${usb.path}/DCIM'), isFalse);
+  });
+
+  test('Android 11+: without the grant a mounted U 盘 is listed as the way to the authorization, not as a root', () async {
+    androidSafOverride = true;
+    final backend = PlatformLocalStorage();
+    addTearDown(
+      () => Directory(
+        '${Directory.systemTemp.path}/${PlatformLocalStorage.appDirectoryName}',
+      ).deleteSync(recursive: true),
+    );
+    mock((call) async {
+      switch (call.method) {
+        case 'allFilesAccess':
+          return {
+            'supported': true,
+            'granted': false,
+            'root': '/storage/emulated/0',
+          };
+        case 'listVolumes':
+          return [
+            {
+              'path': '/storage/1234-5678',
+              'name': 'USB 存储设备',
+              'state': 'mounted',
+              'removable': true,
+            },
+            // A report without a description keeps its mount point as the
+            // name; one without a path is dropped.
+            {'path': '/storage/8765-4321', 'name': '', 'state': 'mounted'},
+            {'name': 'nowhere', 'state': 'mounted'},
+          ];
+        case 'listRoots':
+          return [];
+        default:
+          return null;
+      }
+    });
+    final volumes = await backend.volumes();
+    expect(volumes.map((v) => v.name), ['USB 存储设备', '/storage/8765-4321']);
+    final store = LocalFilesController(backend: backend);
+    await store.start();
+    expect(store.volumes, hasLength(2));
+    expect(store.roots.map((r) => r.name), ['应用内部存储']);
+    expect(store.locations.map((r) => r.name), [
+      '应用内部存储',
+      '手机内部存储',
+      'USB 存储设备',
+      '/storage/8765-4321',
+    ]);
+    expect(store.needsStorageAccess(store.locations[1]), isTrue);
+    expect(store.needsStorageAccess(store.locations[2]), isTrue);
+    expect(store.needsStorageAccess(store.roots.first), isFalse);
+    // Desktop has no channel to ask: nothing is listed.
+    androidSafOverride = false;
+    expect(await PlatformLocalStorage().volumes(), isEmpty);
+  });
+
+  test('Android 10 and below: a mounted U 盘 is detected (best effort) and offered as the way to the directory authorization', () async {
+    androidSafOverride = true;
+    final backend = PlatformLocalStorage();
+    addTearDown(
+      () => Directory(
+        '${Directory.systemTemp.path}/${PlatformLocalStorage.appDirectoryName}',
+      ).deleteSync(recursive: true),
+    );
+    mock((call) async {
+      switch (call.method) {
+        case 'allFilesAccess':
+          return {
+            'supported': false,
+            'granted': false,
+            'root': '/storage/emulated/0',
+          };
+        case 'listVolumes':
+          return [
+            {
+              'path': '/storage/1234-5678',
+              'name': '可移动存储 1234-5678',
+              'state': 'mounted',
+              'removable': true,
+            },
+          ];
+        case 'listRoots':
+          return [];
+        default:
+          return null;
+      }
+    });
+    final store = LocalFilesController(backend: backend);
+    await store.start();
+    expect(store.access.supported, isFalse);
+    expect(store.locations.map((r) => r.name), [
+      '应用内部存储',
+      '手机内部存储',
+      '可移动存储 1234-5678',
+    ]);
+    expect(store.needsStorageAccess(store.locations.last), isTrue);
+    // Not browsable by path there: no root of its own.
+    expect(store.roots.map((r) => r.name), ['应用内部存储']);
+  });
 }
 
 /// A phone whose "所有文件访问权限" the test flips; the shared-storage

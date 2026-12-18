@@ -14,6 +14,11 @@ __hspterm_prompt_id=0
 __hspterm_active=0
 __hspterm_pending=''
 __hspterm_command_open=0
+# Inside a tmux pane tmux consumes every unknown OSC sequence, including this
+# helper's private packets. The DCS passthrough wrapper (ESC doubled) carries
+# them to HSPTerm once the attached session allows passthrough.
+__hspterm_tmux=0
+[[ -n ${TMUX-} ]] && __hspterm_tmux=1
 __hspterm_previous_prompt=("${PROMPT_COMMAND[@]}")
 __hspterm_supported() {
     [[ $- != *x* && $- != *v* && $- != *a* && ! -o functrace ]] &&
@@ -41,8 +46,13 @@ __hspterm_decode() {
 }
 __hspterm_emit() {
     # All arguments are fixed kinds or bounded numbers/hex, never terminal text.
-    builtin printf '\033]777;hspterm;HSP1;%s;%s;%s;%s;%s;%s\033\\' \
-        "$__hspterm_nonce" "$__hspterm_prompt_id" "$1" "$2" "$3" "$4"
+    if [[ $__hspterm_tmux == 1 ]]; then
+        builtin printf '\033Ptmux;\033\033]777;hspterm;HSP1;%s;%s;%s;%s;%s;%s\033\033\\\033\\' \
+            "$__hspterm_nonce" "$__hspterm_prompt_id" "$1" "$2" "$3" "$4"
+    else
+        builtin printf '\033]777;hspterm;HSP1;%s;%s;%s;%s;%s;%s\033\\' \
+            "$__hspterm_nonce" "$__hspterm_prompt_id" "$1" "$2" "$3" "$4"
+    fi
 }
 __hspterm_ready() {
     if [[ $__hspterm_active == 1 ]] && __hspterm_supported; then
@@ -103,6 +113,21 @@ __hspterm_submit() {
     fi
     # A second Enter/PS2 cannot qualify an earlier incomplete command.
     __hspterm_active=0
+}
+__hspterm_tab() {
+    # Readline has just run `complete` through the private macro on Tab.
+    # Report the whole resulting line and the insertion point so the client's
+    # mirror stays exact: completion is otherwise an unknowable edit and
+    # would end candidates for this line and its history record.
+    local point=$READLINE_POINT prefix=${READLINE_LINE:0:point}
+    local LC_ALL=C
+    if [[ $__hspterm_active == 1 && ${#READLINE_LINE} -le 4096 &&
+          $READLINE_LINE != *[$'\x01'-$'\x1f\x7f']* ]] && __hspterm_supported; then
+        __hspterm_hex "$READLINE_LINE"
+        # Wire fields: caret byte offset (request slot), line byte length.
+        __hspterm_emit T "${#prefix}" "${#READLINE_LINE}" "$__hspterm_encoded"
+        __hspterm_encoded=''
+    fi
 }
 __hspterm_before_exec() {
     local LC_ALL=C hex
@@ -170,7 +195,25 @@ builtin bind '"\e[9878~":""'
 builtin bind '"\e[9879~":accept-line'
 builtin bind '"\C-m":"\e[9877~\e[9879~"'
 builtin bind '"\C-j":"\e[9877~\e[9879~"'
+# Tab completion keeps running the user's readline function (`complete`, or
+# `menu-complete` when bound to Tab); any other custom Tab binding (an fzf
+# menu for example) is left untouched and completion then remains an
+# unknowable edit. The key runs a private two-step macro: the completion,
+# then a report of the resulting line and insertion point, so the client's
+# mirror stays exact instead of ending candidates until the next prompt.
+__hspterm_tab_command=''
+for candidate in complete menu-complete; do
+    if [[ $(builtin bind -q "$candidate" 2>/dev/null) == *'"\C-i"'* ]]; then
+        __hspterm_tab_command=$candidate
+        break
+    fi
+done
+if [[ -n $__hspterm_tab_command ]]; then
+    builtin bind "\"\\e[9874~\":$__hspterm_tab_command"
+    builtin bind -x '"\e[9875~":__hspterm_tab'
+    builtin bind '"\C-i":"\e[9874~\e[9875~"'
+fi
 PROMPT_COMMAND=(__hspterm_prompt)
 # Do not inherit this trap into arbitrary functions/subshells. Each top-level
 # command relinquishes proof before it can run a TUI or password-reading tool.
-trap 'case "$BASH_COMMAND" in __hspterm_prompt|__hspterm_apply|__hspterm_submit) ;; *) __hspterm_before_exec ;; esac' DEBUG
+trap 'case "$BASH_COMMAND" in __hspterm_prompt|__hspterm_apply|__hspterm_submit|__hspterm_tab) ;; *) __hspterm_before_exec ;; esac' DEBUG

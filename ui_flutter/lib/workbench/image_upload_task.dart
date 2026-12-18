@@ -1,7 +1,12 @@
 /// Ephemeral queue metadata. PNG bytes remain on disk and in bounded SFTP chunks.
 class ImageUploadTask {
-  ImageUploadTask(this.session, this.host, {this.name});
+  ImageUploadTask(this.session, this.host, {this.name, this.hostId});
   final String session, host;
+
+  /// Saved host the pasted terminal belonged to; lets the finished task
+  /// locate its remote file through any connected tab of that host once the
+  /// original session is gone.
+  final String? hostId;
 
   /// Display fallback before the remote path exists (clipboard file tasks
   /// know their file name up front; image tiles keep the generic label).

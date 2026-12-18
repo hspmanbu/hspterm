@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12 and later: cloud backup and device-to-device transfer both skip
+     the "信任本机" unlock records (files/hspterm/unlock/). The sealing key lives
+     in this device's Keystore and is non-exportable, so a transferred record is
+     only unusable data; the setting itself is device-local. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="hspterm/unlock" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="hspterm/unlock" />
+    </device-transfer>
+</data-extraction-rules>

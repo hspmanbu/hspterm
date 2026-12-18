@@ -244,6 +244,133 @@ void main() {
   );
 
   test(
+    'locate reloads a cached directory before selecting a file the cache predates',
+    () async {
+      await initializeRust();
+      final server = await LocalSshd.start();
+      var pages = 0;
+      final m = LiveWorkbenchModel(
+        directoryReader: PagedDirectoryReader(
+          page:
+              ({
+                required id,
+                required generation,
+                required request,
+                required limit,
+              }) async {
+                pages++;
+                return rust.sftpDirectoryPage(
+                  id: id,
+                  generation: generation,
+                  request: request,
+                  limit: limit,
+                );
+              },
+        ),
+      );
+      try {
+        await rust.unlockVault(
+          path: '${server.directory.path}/locate.vault',
+          password: 'synthetic locate master',
+        );
+        await rust.saveProfile(
+          profile: rust.Profile(
+            id: '',
+            name: 'Locate fixture',
+            address: '127.0.0.1',
+            port: server.port,
+            username: server.username,
+            privateKey: true,
+          ),
+          secret: server.privateKey,
+          passphrase: 'test-only-passphrase',
+        );
+        await m.load();
+        m.confirmHostKey = (_, _) async => true;
+        m.openHost(m.hosts.single);
+        final a = m.sessions[0] as LiveTerminalSession;
+        await waitFor(() => a.controller.connected, 'locate SSH session');
+        await a.controller.setVisible(true);
+        final directory = await Directory('${server.directory.path}/locate-dir')
+            .create();
+        final file = await File('${directory.path}/target.txt')
+            .writeAsString('body');
+        // First locate: fresh read publishes the directory.
+        await m.locateTerminalPath(a, file.path);
+        expect(a.path, directory.path);
+        expect(a.pendingFileLocation?.file, file.path);
+        expect(a.directoryCache.files, contains(directory.path));
+
+        // A file created after the listing was cached is not in the cache:
+        // locating its path re-reads the directory instead of publishing a
+        // selection the cached list cannot show.
+        final late = await File('${directory.path}/created-later.txt')
+            .writeAsString('later');
+        await m.loadDirectory(a, server.directory.path);
+        expect(
+          a.directoryCache.files[directory.path]!.any(
+            (f) => f.name == 'created-later.txt',
+          ),
+          isFalse,
+        );
+        a.pendingFileLocation = null;
+        final before = pages;
+        await m.locateTerminalPath(a, late.path);
+        expect(pages, greaterThan(before), reason: 'directory re-read');
+        expect(a.path, directory.path);
+        expect(a.pendingFileLocation?.file, late.path);
+        expect(a.files.any((f) => f.name == 'created-later.txt'), isTrue);
+        expect(
+          a.directoryCache.files[directory.path]!.any(
+            (f) => f.name == 'created-later.txt',
+          ),
+          isTrue,
+          reason: 'the refreshed listing replaces the stale cache entry',
+        );
+        // A file the current listing still shows is selected locally with no
+        // remote round trip (the list is a snapshot like any other: this row
+        // is selected exactly as clicking it would be), so the listing is
+        // not re-read for it.
+        await late.delete();
+        a.pendingFileLocation = null;
+        final cached = a.directoryCache.files[directory.path]!;
+        expect(
+          cached.any((f) => f.name == 'created-later.txt'),
+          isTrue,
+          reason: 'the stale cache entry still lists the deleted file',
+        );
+        final listed = pages;
+        await m.locateTerminalPath(a, late.path);
+        expect(pages, listed, reason: 'a listed file is selected locally');
+        expect(a.pendingFileLocation?.file, late.path);
+        // From another directory the locate is a metadata request: the file
+        // the server no longer has is reported and nothing is selected.
+        a.pendingFileLocation = null;
+        await m.loadDirectory(a, server.directory.path);
+        expect(
+          a.directoryCache.files[directory.path]!.any(
+            (f) => f.name == 'created-later.txt',
+          ),
+          isTrue,
+          reason: 'the cache entry is untouched by navigating away',
+        );
+        await expectLater(
+          m.locateTerminalPath(a, late.path),
+          throwsA(anything),
+          reason: 'the path no longer exists on the server',
+        );
+        expect(a.pendingFileLocation, isNull);
+      } finally {
+        await m.shutdown();
+        m.dispose();
+        await server.close();
+      }
+    },
+    skip: !Platform.isLinux,
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
     'directory follow toggle persists per host and survives reload',
     () async {
       await initializeRust();

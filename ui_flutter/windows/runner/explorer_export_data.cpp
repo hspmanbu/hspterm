@@ -1,6 +1,7 @@
 #include "explorer_export_data.h"
 
 #include <ole2.h>
+#include <shldisp.h>  // IDataObjectAsyncCapability (MSVC SDK and MinGW ship it here)
 #include <shlobj.h>
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cwchar>
 #include <memory>
 #include <mutex>
+#include <string>
 
 namespace hspterm {
 namespace {
@@ -20,12 +22,19 @@ void copy_wide(wchar_t* dst, const wchar_t* src, size_t count) {
   for (; n < count; ++n) dst[n] = L'\0';
 }
 
-
 // Largest single pull per IStream::Read. A short read is legal and keeps one
 // chunk per Dart round trip; the whole file is never buffered here.
 constexpr uint32_t kChunk = 64 * 1024;
 constexpr size_t kMaxDescriptors = 32768;
 constexpr size_t kMaxNameUnits = 259;
+// The watch window polls the end facts (explorer_export_timing.h) while the
+// shell may still pull after DoDragDrop; a posted check wakes it at once.
+constexpr wchar_t kWatchClass[] = L"HSPTermExplorerExportDelivery";
+constexpr UINT_PTR kWatchTimerId = 1;
+constexpr UINT kWatchIntervalMs = 250;
+constexpr UINT kCheckMessage = WM_APP + 0x31;
+// Progress is traced every 64 reads (4 MiB) per stream; milestones always.
+constexpr uint32_t kProgressEveryReads = 64;
 
 UINT DescriptorFormat() {
   static const UINT format = RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW);
@@ -44,27 +53,96 @@ UINT LogicalPerformedEffectFormat() {
   return format;
 }
 
-struct Shared {
+class DataObject;
+
+// State of one drag shared by the data object and every stream it handed out.
+// All access is on the OLE STA thread (Flutter's platform thread): COM calls
+// arrive through its message loop, and the watch window's messages too.
+struct Shared final : std::enable_shared_from_this<Shared>, VirtualDelivery {
   std::vector<VirtualFileDescriptor> files;
   OpenStream open;
   ReadStream read;
   CloseStream close;
   std::function<bool()> cancel_requested;
   std::function<void(const VirtualDragReport&)> on_finished;
+  Trace trace;
+
   std::vector<std::atomic<uint64_t>> delivered;
   std::atomic<uint32_t> errors{0};
   std::atomic<uint32_t> next_stream{1};
-  std::atomic<bool> object_alive{true};
+  std::atomic<uint32_t> streams_opened{0};
+  std::atomic<uint32_t> read_calls{0};
   std::atomic<int> live_streams{0};
+  std::atomic<int> active_reads{0};
+  std::atomic<bool> cancel{false};
   std::atomic<bool> drag_returned{false};
-  std::atomic<bool> finished{false};
+  std::atomic<bool> done{false};
+  std::atomic<bool> end_operation{false};
+  // Asynchronous extraction is supported unconditionally: the shell reads
+  // on its copy thread after Drop returned, EndOperation is its "done".
+  std::atomic<bool> async_mode{true};
+  std::atomic<bool> operation_started{false};
+  std::atomic<HRESULT> end_hr{S_FALSE};
+  std::atomic<DWORD> end_effects{DROPEFFECT_NONE};
   std::atomic<DWORD> drop_effect{DROPEFFECT_NONE};
   std::atomic<DWORD> performed_effect{DROPEFFECT_NONE};
   std::atomic<bool> performed_set{false};
   std::atomic<bool> dropped{false};
+  std::atomic<DWORD> started_at{0};
+  std::atomic<DWORD> returned_at{0};
+  std::atomic<DWORD> finished_at{0};
+  std::atomic<DWORD> last_activity{0};
+  std::atomic<DWORD> first_accept_at{0};
+  std::atomic<DWORD> first_read_at{0};
+  std::atomic<DeliveryEnd> end_kind{DeliveryEnd::NotYet};
+  // The data object is kept alive past DoDragDrop so the shell can keep
+  // pulling; this is the only reference this code owns, released in Finish.
+  DataObject* object = nullptr;
+  HWND watch = nullptr;
 
-  explicit Shared(std::vector<VirtualFileDescriptor> descriptors)
-      : files(std::move(descriptors)), delivered(files.size()) {}
+  explicit Shared(std::vector<VirtualFileDescriptor> descriptors, Trace sink)
+      : files(std::move(descriptors)), trace(std::move(sink)), delivered(files.size()) {}
+  ~Shared() {
+    // Finish() stops it; only a delivery dropped before any finalization
+    // (engine gone during the gesture) still owns one here.
+    StopWatching();
+  }
+
+  void Touch() { last_activity = GetTickCount(); }
+
+  // Numbers and fixed words only; `ms` (since the drag started) is stamped
+  // here, `duration_ms` is the step's own latency when it has one.
+  void Note(const std::string& stage, int32_t index = -1, uint32_t stream = 0,
+             HRESULT hr = S_OK, uint64_t bytes = 0, DWORD duration_ms = 0,
+             uint32_t count = 0, DWORD effect = DROPEFFECT_NONE) {
+    if (!trace) return;
+    VirtualDragTrace record;
+    record.stage = stage;
+    record.index = index;
+    record.stream = stream;
+    record.hr = hr;
+    record.ms = GetTickCount() - started_at.load();
+    record.duration_ms = duration_ms;
+    record.bytes = bytes;
+    record.count = count;
+    record.effect = effect;
+    trace(record);
+  }
+
+  int ExternalRefs() const;  // defined after DataObject
+
+  bool AllDelivered() const {
+    for (size_t i = 0; i < files.size(); ++i) {
+      if (delivered[i].load() < files[i].bytes) return false;
+    }
+    return true;
+  }
+
+  uint64_t TotalDelivered(const VirtualDragReport& report) const {
+    uint64_t total = 0;
+    for (uint64_t bytes : report.delivered) total += bytes;
+    return total;
+  }
 
   VirtualDragReport Snapshot() const {
     VirtualDragReport report;
@@ -73,22 +151,127 @@ struct Shared {
     report.effect = performed_set.load() ? performed_effect.load() : drop_effect.load();
     report.delivered.resize(files.size());
     for (size_t i = 0; i < files.size(); ++i) report.delivered[i] = delivered[i].load();
+    report.all_delivered = AllDelivered();
+    report.end = end_kind.load();
+    report.async_mode = async_mode.load();
+    report.end_hr = end_hr.load();
+    report.end_effects = end_effects.load();
+    report.streams = streams_opened.load();
+    report.read_calls = read_calls.load();
+    const DWORD start = started_at.load();
+    report.gesture_ms = returned_at.load() ? returned_at.load() - start : 0;
+    report.first_accept_ms = first_accept_at.load() ? first_accept_at.load() - start : 0;
+    report.first_read_ms = first_read_at.load() ? first_read_at.load() - start : 0;
+    report.total_ms = (finished_at.load() ? finished_at.load() : GetTickCount()) - start;
     return report;
   }
 
-  // The delivery is over once the gesture ended and the shell holds neither
-  // the data object nor any stream. Explorer may keep reading long after
-  // DoDragDrop returned, so the gesture alone is not the end.
-  void MaybeFinished() {
-    if (drag_returned.load() && !object_alive.load() && live_streams.load() == 0 &&
-        !finished.exchange(true)) {
-      if (on_finished) on_finished(Snapshot());
+  DeliveryFacts Facts() const {
+    DeliveryFacts facts;
+    facts.drag_returned = drag_returned.load();
+    facts.end_operation = end_operation.load();
+    facts.cancel_requested = cancel.load() || (cancel_requested && cancel_requested());
+    facts.live_streams = live_streams.load();
+    facts.active_reads = active_reads.load();
+    facts.external_refs = ExternalRefs();
+    facts.streams_opened = streams_opened.load();
+    facts.now_ms = GetTickCount();
+    facts.returned_at_ms = returned_at.load();
+    facts.last_activity_ms = last_activity.load();
+    return facts;
+  }
+
+  // Every caller holds a shared_ptr (watch window handler, Abort, or the
+  // gesture's own stack): Finish may drop the last other owner.
+  void MaybeFinish() {
+    if (done.load()) return;
+    const DeliveryEnd end = DecideDeliveryEnd(Facts());
+    if (end == DeliveryEnd::NotYet) return;
+    Finish(end);
+  }
+
+  void Finish(DeliveryEnd end);  // defined after DataObject
+
+  // VirtualDelivery: the window is closing or the queue asked to stop.
+  void Abort() override {
+    cancel = true;
+    if (!drag_returned.load()) {
+      // QueryContinueDrag ends the gesture; RunVirtualFileDrag's tail runs
+      // the first check right after it returns.
+      RequestCheck();
+      return;
     }
+    auto keep = shared_from_this();
+    MaybeFinish();
+  }
+
+  bool finished() const override { return done.load(); }
+
+  void RequestCheck() {
+    if (watch) PostMessageW(watch, kCheckMessage, 0, 0);
+  }
+
+  // Destroys the watch window; a stale posted check can then no longer reach
+  // this object (posted messages of a destroyed window are discarded).
+  void StopWatching() {
+    if (!watch) return;
+    KillTimer(watch, kWatchTimerId);
+    SetWindowLongPtrW(watch, GWLP_USERDATA, 0);
+    DestroyWindow(watch);
+    watch = nullptr;
+  }
+
+  // After DoDragDrop returned: poll the end facts on this thread.
+  bool StartWatching() {
+    if (watch) return true;
+    if (!EnsureWatchClass()) return false;
+    watch = CreateWindowExW(0, kWatchClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
+                            GetModuleHandleW(nullptr), this);
+    if (!watch) return false;
+    if (!SetTimer(watch, kWatchTimerId, kWatchIntervalMs, nullptr)) {
+      DestroyWindow(watch);
+      watch = nullptr;
+      return false;
+    }
+    return true;
+  }
+
+ private:
+  static bool EnsureWatchClass() {
+    static std::once_flag once;
+    static bool registered = false;
+    std::call_once(once, [] {
+      WNDCLASSEXW wc;
+      std::memset(&wc, 0, sizeof(wc));
+      wc.cbSize = sizeof(wc);
+      wc.lpfnWndProc = &Shared::WatchProc;
+      wc.hInstance = GetModuleHandleW(nullptr);
+      wc.lpszClassName = kWatchClass;
+      registered = RegisterClassExW(&wc) != 0;
+    });
+    return registered;
+  }
+
+  static LRESULT CALLBACK WatchProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    Shared* self = reinterpret_cast<Shared*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+      self = static_cast<Shared*>(static_cast<const CREATESTRUCTW*>(
+                                      reinterpret_cast<void*>(lparam))->lpCreateParams);
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    }
+    if (!self) return DefWindowProcW(hwnd, message, wparam, lparam);
+    if (message == kCheckMessage || message == WM_TIMER) {
+      auto keep = self->shared_from_this();
+      self->MaybeFinish();
+      return 0;
+    }
+    return DefWindowProcW(hwnd, message, wparam, lparam);
   }
 };
 
-// One ISequentialStream/IStream per FILECONTENTS request. The shell reads
-// sequentially; Read blocks in a nested message pump until Dart answers.
+// One ISequentialStream/IStream per FILECONTENTS request. GetData hands it
+// out at once; the first Read opens the source (blocking, bounded, in a
+// nested message pump until Dart answers) and every Read pulls one chunk.
 class StreamReader final : public IStream {
  public:
   StreamReader(std::shared_ptr<Shared> shared, size_t index, uint32_t stream)
@@ -98,7 +281,10 @@ class StreamReader final : public IStream {
   ~StreamReader() {
     if (shared_->close) shared_->close(stream_, static_cast<uint32_t>(index_));
     shared_->live_streams.fetch_sub(1);
-    shared_->MaybeFinished();
+    const uint64_t bytes = shared_->delivered[index_].load();
+    if (bytes < size_) shared_->Note("stream_partial", static_cast<int32_t>(index_), stream_, S_OK, bytes);
+    shared_->Touch();
+    shared_->RequestCheck();
   }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** value) override {
@@ -125,7 +311,11 @@ class StreamReader final : public IStream {
     if (read) *read = 0;
     if (!target) return capacity ? E_POINTER : S_OK;
     if (capacity == 0) return S_OK;
-    if (position_ >= size_) return S_FALSE;  // EOF
+    if (dead_ || shared_->done.load()) return E_FAIL;  // this stream or the delivery is over
+    if (position_ >= size_) {
+      shared_->Touch();
+      return S_FALSE;  // EOF; an empty file never opens a source
+    }
     const uint64_t remaining = size_ - position_;
     const uint32_t length = static_cast<uint32_t>((std::min)((uint64_t)kChunk, (std::min)((uint64_t)capacity, remaining)));
     // All calls arrive on this STA thread, but the nested pump below can
@@ -134,14 +324,48 @@ class StreamReader final : public IStream {
     // (the outer frame cannot resume until this one returns).
     if (busy_.exchange(true)) {
       shared_->errors.fetch_add(1);
+      shared_->Note("read_reentered", static_cast<int32_t>(index_), stream_, E_FAIL);
       return E_FAIL;
+    }
+    shared_->active_reads.fetch_add(1);
+    struct Guard {
+      std::atomic<bool>& busy;
+      std::atomic<int>& active;
+      ~Guard() {
+        active.fetch_sub(1);
+        busy.store(false);
+      }
+    } guard{busy_, shared_->active_reads};
+    shared_->Touch();
+    if (shared_->first_read_at.load() == 0) {
+      shared_->first_read_at = GetTickCount();
+      shared_->Note("first_read", static_cast<int32_t>(index_), stream_);
+    }
+    if (!opened_) {
+      // Lazy open: the source handle is acquired on the shell's first pull,
+      // not in GetData, so the drop itself never waits on Dart.
+      std::wstring error;
+      const DWORD begun = GetTickCount();
+      const bool ok = shared_->open && shared_->open(static_cast<uint32_t>(index_), stream_, error);
+      shared_->Note(ok ? "stream_opened" : "stream_open_failed", static_cast<int32_t>(index_),
+                     stream_, ok ? S_OK : E_FAIL, 0, GetTickCount() - begun);
+      if (!ok) {
+        dead_ = true;
+        shared_->errors.fetch_add(1);
+        return E_FAIL;
+      }
+      opened_ = true;
     }
     std::vector<unsigned char> bytes;
     std::wstring error;
-    const bool ok = shared_->read && shared_->read(stream_, static_cast<uint32_t>(index_), position_, length, bytes, error);
-    busy_ = false;
+    const DWORD begun = GetTickCount();
+    const bool ok = shared_->read && shared_->read(stream_, static_cast<uint32_t>(index_), position_,
+                                                   length, bytes, error);
     if (!ok || bytes.empty() || bytes.size() > length) {
+      dead_ = true;
       shared_->errors.fetch_add(1);
+      shared_->Note("read_failed", static_cast<int32_t>(index_), stream_, E_FAIL, position_,
+                     GetTickCount() - begun);
       return E_FAIL;
     }
     std::memcpy(target, bytes.data(), bytes.size());
@@ -149,6 +373,15 @@ class StreamReader final : public IStream {
     uint64_t known = shared_->delivered[index_].load();
     while (position_ > known && !shared_->delivered[index_].compare_exchange_weak(known, position_)) {
     }
+    const uint32_t calls = shared_->read_calls.fetch_add(1) + 1;
+    if (position_ >= size_) {
+      shared_->Note("stream_eof", static_cast<int32_t>(index_), stream_, S_OK, position_,
+                     GetTickCount() - begun);
+    } else if (calls % kProgressEveryReads == 1) {
+      shared_->Note("read_progress", static_cast<int32_t>(index_), stream_, S_OK, position_,
+                     GetTickCount() - begun, calls);
+    }
+    shared_->Touch();
     if (read) *read = static_cast<ULONG>(bytes.size());
     return bytes.size() == capacity ? S_OK : S_FALSE;
   }
@@ -205,6 +438,8 @@ class StreamReader final : public IStream {
  private:
   std::atomic<ULONG> references_{1};
   std::atomic<bool> busy_{false};
+  bool opened_ = false;  // source acquired on the first Read
+  bool dead_ = false;    // a failed open/read; later Reads fail at once
   std::shared_ptr<Shared> shared_;
   const size_t index_;
   const uint32_t stream_;
@@ -213,13 +448,16 @@ class StreamReader final : public IStream {
 };
 
 
-class DataObject final : public IDataObject, public IDropSource {
+class DataObject final : public IDataObject, public IDropSource, public IDataObjectAsyncCapability {
  public:
   explicit DataObject(std::shared_ptr<Shared> shared) : shared_(std::move(shared)) {}
   ~DataObject() {
-    shared_->object_alive = false;
-    shared_->MaybeFinished();
+    // Nobody holds the object any more, not even this process: the shell
+    // released it long ago or Finish let it go.
+    shared_->RequestCheck();
   }
+
+  ULONG references() const { return references_.load(); }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** value) override {
     if (!value) return E_POINTER;
@@ -228,6 +466,8 @@ class DataObject final : public IDataObject, public IDropSource {
       *value = static_cast<IDataObject*>(this);
     } else if (IsEqualIID(iid, IID_IDropSource)) {
       *value = static_cast<IDropSource*>(this);
+    } else if (IsEqualIID(iid, IID_IDataObjectAsyncCapability)) {
+      *value = static_cast<IDataObjectAsyncCapability*>(this);
     } else {
       return E_NOINTERFACE;
     }
@@ -237,7 +477,12 @@ class DataObject final : public IDataObject, public IDropSource {
   ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
   ULONG STDMETHODCALLTYPE Release() override {
     const ULONG left = --references_;
-    if (!left) delete this;
+    if (!left) {
+      delete this;
+      return 0;
+    }
+    // Only this process' own reference remains: the shell let go.
+    if (left == 1) shared_->RequestCheck();
     return left;
   }
 
@@ -245,6 +490,11 @@ class DataObject final : public IDataObject, public IDropSource {
   HRESULT STDMETHODCALLTYPE GetData(FORMATETC* format, STGMEDIUM* medium) override {
     if (!format || !medium) return E_POINTER;
     if (format->cfFormat == DescriptorFormat()) {
+      if (!(format->tymed & TYMED_HGLOBAL)) return DV_E_TYMED;
+      if (!descriptors_served_.exchange(true)) {
+        shared_->Note("descriptors_served", -1, 0, S_OK, 0, 0, static_cast<uint32_t>(shared_->files.size()));
+      }
+      shared_->Touch();
       return Descriptors(format, medium);
     }
     if (format->cfFormat == ContentsFormat()) {
@@ -252,15 +502,16 @@ class DataObject final : public IDataObject, public IDropSource {
       if (!(format->tymed & TYMED_ISTREAM)) return DV_E_TYMED;
       if (format->lindex < 0 || static_cast<size_t>(format->lindex) >= shared_->files.size())
         return DV_E_LINDEX;
+      if (shared_->done.load()) return E_FAIL;  // the delivery is final; nothing is served any more
       const size_t index = static_cast<size_t>(format->lindex);
       if (shared_->files[index].directory) return E_FAIL;
       const uint32_t stream = shared_->next_stream.fetch_add(1);
-      std::wstring error;
-      if (!shared_->open || !shared_->open(static_cast<uint32_t>(index), stream, error)) {
-        shared_->errors.fetch_add(1);
-        return E_FAIL;
-      }
+      // No Dart round trip here: Explorer calls this on its drop thread and
+      // expects an answer at once. The stream opens its source on first Read.
       auto* reader = new StreamReader(shared_, index, stream);
+      shared_->streams_opened.fetch_add(1);
+      shared_->Touch();
+      shared_->Note("stream_handled", static_cast<int32_t>(index), stream);
       medium->tymed = TYMED_ISTREAM;
       medium->pstm = reader;  // ReleaseStgMedium releases it; that is the end signal.
       medium->pUnkForRelease = nullptr;
@@ -275,6 +526,7 @@ class DataObject final : public IDataObject, public IDropSource {
   HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* format) override {
     if (!format) return E_POINTER;
     if (format->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
+    if (!queried_.exchange(true)) shared_->Note("first_query");
     if (format->cfFormat == DescriptorFormat()) {
       if (format->lindex != -1) return DV_E_LINDEX;
       return (format->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_TYMED;
@@ -304,6 +556,7 @@ class DataObject final : public IDataObject, public IDropSource {
     if (performed) {
       shared_->performed_effect = value;
       shared_->performed_set = true;
+      shared_->Note("performed_effect", -1, 0, S_OK, 0, 0, 0, value);
     }
     if (release) ReleaseStgMedium(medium);
     return S_OK;
@@ -327,14 +580,57 @@ class DataObject final : public IDataObject, public IDropSource {
     return OLE_E_ADVISENOTSUPPORTED;
   }
 
+  // IDataObjectAsyncCapability: tells Explorer it may pull CFSTR_FILECONTENTS
+  // on its copy thread after Drop returned, and EndOperation is its "done".
+  // Without this interface Explorer has no way to say when it stopped.
+  HRESULT STDMETHODCALLTYPE SetAsyncMode(BOOL do_async) override {
+    shared_->async_mode = do_async != FALSE;
+    shared_->Note(do_async ? "async_on" : "async_off");
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetAsyncMode(BOOL* is_async) override {
+    if (!is_async) return E_POINTER;
+    *is_async = shared_->async_mode.load() ? TRUE : FALSE;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE StartOperation(IBindCtx*) override {
+    shared_->operation_started = true;
+    shared_->Touch();
+    shared_->Note("operation_started");
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE InOperation(BOOL* in_async_op) override {
+    if (!in_async_op) return E_POINTER;
+    *in_async_op = shared_->operation_started.load() && !shared_->end_operation.load() ? TRUE : FALSE;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE EndOperation(HRESULT result, IBindCtx*, DWORD effects) override {
+    shared_->end_hr = result;
+    shared_->end_effects = effects;
+    shared_->end_operation = true;
+    shared_->Touch();
+    shared_->Note("end_operation", -1, 0, result, 0, 0, 0, effects);
+    shared_->RequestCheck();
+    return S_OK;
+  }
+
   // IDropSource
   HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL escape, DWORD keys) override {
-    if (escape || (shared_->cancel_requested && shared_->cancel_requested()))
+    if (escape || shared_->cancel.load() ||
+        (shared_->cancel_requested && shared_->cancel_requested()))
       return DRAGDROP_S_CANCEL;
     if (!(keys & (MK_LBUTTON | MK_RBUTTON))) return DRAGDROP_S_DROP;
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
+  HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD effect) override {
+    // OLE passes the effect the target returned from DragOver: the first
+    // non-NONE value is the moment the hover turned into "copy".
+    if (effect != DROPEFFECT_NONE && shared_->first_accept_at.load() == 0) {
+      shared_->first_accept_at = GetTickCount();
+      shared_->Note("target_accepts", -1, 0, S_OK, 0, 0, 0, effect);
+    }
+    return DRAGDROP_S_USEDEFAULTCURSORS;
+  }
 
  private:
   class FormatEnumerator final : public IEnumFORMATETC {
@@ -385,8 +681,7 @@ class DataObject final : public IDataObject, public IDropSource {
     std::atomic<ULONG> references_{1};
   };
 
-  HRESULT Descriptors(const FORMATETC* format, STGMEDIUM* medium) {
-    if (!(format->tymed & TYMED_HGLOBAL)) return DV_E_TYMED;
+  HRESULT Descriptors(const FORMATETC*, STGMEDIUM* medium) {
     const size_t count = shared_->files.size();
     const size_t bytes = sizeof(FILEGROUPDESCRIPTORW) + (count - 1) * sizeof(FILEDESCRIPTORW);
     HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
@@ -417,8 +712,32 @@ class DataObject final : public IDataObject, public IDropSource {
   }
 
   std::atomic<ULONG> references_{1};
+  std::atomic<bool> descriptors_served_{false};
+  std::atomic<bool> queried_{false};
   std::shared_ptr<Shared> shared_;
 };
+
+int Shared::ExternalRefs() const {
+  return object ? static_cast<int>(object->references()) - 1 : 0;
+}
+
+void Shared::Finish(DeliveryEnd end) {
+  if (done.exchange(true)) return;
+  end_kind = end;
+  finished_at = GetTickCount();
+  StopWatching();
+  const VirtualDragReport report = Snapshot();
+  Note(std::string("finished.") + Name(end), -1, 0, end_hr.load(), TotalDelivered(report), 0,
+       report.streams, report.effect);
+  // Release after the report; streams the shell still holds keep `this`
+  // alive through their own shared_ptr and fail from here on.
+  if (object) {
+    DataObject* release = object;
+    object = nullptr;
+    release->Release();
+  }
+  if (on_finished) on_finished(report);
+}
 
 }  // namespace
 
@@ -444,35 +763,62 @@ bool PumpMessagesUntil(const std::function<bool()>& done, DWORD timeout_ms) {
 
 VirtualDragResult RunVirtualFileDrag(const std::vector<VirtualFileDescriptor>& files,
                                      OpenStream open, ReadStream read, CloseStream close,
-                                     std::function<bool()> cancel_requested,
+                                     std::function<bool()> cancel_requested, Trace trace,
                                      std::function<void(const VirtualDragReport&)> on_finished,
-                                     VirtualDragReport& report) {
-  report = VirtualDragReport{false, DROPEFFECT_NONE, 0, {}};
+                                     VirtualDragReport& report,
+                                     std::shared_ptr<VirtualDelivery>& delivery) {
+  report = VirtualDragReport{};
+  delivery.reset();
   if (files.empty() || files.size() > kMaxDescriptors) return VirtualDragResult::Failed;
   for (const VirtualFileDescriptor& file : files) {
     if (file.name.empty() || file.name.size() > kMaxNameUnits ||
         file.name.find(L'\0') != std::wstring::npos)
       return VirtualDragResult::Failed;
   }
-  auto shared = std::make_shared<Shared>(files);
+  auto shared = std::make_shared<Shared>(files, std::move(trace));
   shared->open = std::move(open);
   shared->read = std::move(read);
   shared->close = std::move(close);
   shared->cancel_requested = std::move(cancel_requested);
   shared->on_finished = std::move(on_finished);
-  auto* object = new DataObject(shared);
+  // The one reference comes from new and belongs to the delivery; it outlives
+  // DoDragDrop so the shell's copy thread can keep pulling after the drop.
+  shared->object = new DataObject(shared);
+  DataObject* object = static_cast<DataObject*>(shared->object);
+  shared->started_at = GetTickCount();
+  shared->Note("drag_started", -1, 0, S_OK, 0, 0, static_cast<uint32_t>(files.size()));
   DWORD effect = DROPEFFECT_NONE;
   const HRESULT result = DoDragDrop(object, object, DROPEFFECT_COPY, &effect);
+  const DWORD now = GetTickCount();
   shared->drop_effect = effect;
-  shared->dropped = result == DRAGDROP_S_DROP;
-  // Publish before dropping our own reference: its Release may be the last.
+  shared->dropped = result == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;
   shared->drag_returned = true;
-  object->Release();
-  shared->MaybeFinished();
+  shared->returned_at = now;
+  shared->last_activity = now;
+  // The gesture is over; the delivery is not. From here the watch window
+  // decides when the shell is really finished (explorer_export_timing.h).
+  shared->Note("drag_returned", -1, 0, result, 0, now - shared->started_at.load(),
+                shared->streams_opened.load(), effect);
+  const bool watching = shared->StartWatching();
+  if (!watching) {
+    shared->Note("watch_failed", -1, 0, HRESULT_FROM_WIN32(GetLastError()));
+  }
   report = shared->Snapshot();
+  if (result != DRAGDROP_S_DROP && result != DRAGDROP_S_CANCEL) {
+    // OLE could not run the gesture: nothing can be delivered afterwards.
+    shared->Finish(DeliveryEnd::Cancelled);
+    return VirtualDragResult::Failed;
+  }
+  if (!watching) {
+    // The shell's post-drop behaviour cannot be observed: end now rather than
+    // leave the task open forever (bytes already pulled are still reported).
+    shared->Finish(DeliveryEnd::Cancelled);
+    return result == DRAGDROP_S_DROP ? VirtualDragResult::Dropped : VirtualDragResult::Cancelled;
+  }
+  delivery = shared;
+  shared->RequestCheck();
   if (result == DRAGDROP_S_DROP) return VirtualDragResult::Dropped;
-  if (result == DRAGDROP_S_CANCEL) return VirtualDragResult::Cancelled;
-  return VirtualDragResult::Failed;
+  return VirtualDragResult::Cancelled;
 }
 
 }  // namespace hspterm

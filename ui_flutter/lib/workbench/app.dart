@@ -12,7 +12,7 @@ import 'google_drive_objects_panel.dart';
 import 'configuration_sync_archives.dart';
 import 'appearance.dart';
 import 'sftp_view_settings.dart';
-import 'windows_unlock.dart';
+import 'trusted_unlock.dart';
 import 'terminal_preferences.dart';
 import 'diagnostics.dart';
 import 'connection_status.dart';
@@ -27,6 +27,9 @@ import 'tmux_choice.dart';
 import 'tmux_restore_settings.dart';
 import 'transfer_settings.dart';
 import 'vault_reset.dart';
+import 'quick_commands.dart';
+import 'quick_commands_bar.dart';
+import 'quick_commands_settings.dart';
 
 import 'dart:async';
 import 'dart:io' show File, Platform;
@@ -80,6 +83,8 @@ class WorkbenchApp extends StatefulWidget {
     this.initialNotice,
     this.modelFactory,
     this.uiLayoutGateway,
+    this.quickCommandsGateway,
+    this.unlockGateway,
   });
   final LiveWorkbenchModel? model;
 
@@ -91,6 +96,15 @@ class WorkbenchApp extends StatefulWidget {
   /// defaults to the plain file beside the vault. Tests substitute an
   /// in-memory store to start at a chosen scale.
   final UiLayoutPreferenceGateway? uiLayoutGateway;
+
+  /// Desktop: where the quick commands are stored; defaults to the plain
+  /// file beside the vault. Tests substitute an in-memory store.
+  final QuickCommandsGateway? quickCommandsGateway;
+
+  /// "信任本机": the device-local unlock cache the start-up attempt and the
+  /// settings switch use; defaults to the platform's (DPAPI on Windows,
+  /// Keystore on Android). Tests substitute a fake.
+  final UnlockCacheGateway? unlockGateway;
   final bool frameInitialized;
   final String? vaultPath;
   final Future<void> Function(String)? fileOpener;
@@ -138,6 +152,14 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
   bool _resetting = false;
   bool _lockedClosing = false;
   Future<void>? _openingVault;
+  late final UnlockCacheGateway _unlockCache =
+      widget.unlockGateway ?? platformUnlockCacheGateway();
+
+  /// "信任本机" is attempted once per launch, before the user types anything.
+  bool _trustedTried = false;
+
+  /// The automatic attempt is running: the lock button says so.
+  bool _trustedBusy = false;
   String? _error;
   late final Future<tmx.TmuxSelection?> Function(
     LiveTerminalSession,
@@ -155,6 +177,17 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
   /// both device-local. Created on the touch shell only; desktop never
   /// touches the store.
   UiLayoutPreferenceController? _uiLayout;
+
+  /// Desktop: the quick-command area under the terminal — its list and
+  /// its display preferences, both device-local. Desktop only: the touch
+  /// shell never builds the area nor reads the store.
+  late final _quickCommands = QuickCommandsController(
+    gateway: widget.quickCommandsGateway,
+  );
+
+  /// Whether the area belongs above the terminal (its position
+  /// preference), for the terminal column that re-orders on it.
+  final _quickCommandsAbove = ValueNotifier<bool>(false);
 
   /// Android touch shell: system notifications while the app is in the
   /// background (session lost, transfer ended, terminal notices) and the
@@ -222,6 +255,8 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     });
     // Threshold-gated stall/jank/counts instrumentation (round-8 feedback).
     _diagnostics.start();
+    _quickCommands.prefs.addListener(_syncQuickCommandsAbove);
+    if (!touchShell) unawaited(_quickCommands.load());
     if (touchShell) {
       // One sink behind every Android system notification: the workbench's
       // own events and the terminal notice hub's "desktop" side.
@@ -534,6 +569,9 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
           _vaultInspectionError = null;
         });
       }
+      // "信任本机": an existing vault with a device-sealed password opens
+      // itself before the user types anything. A missing vault never does.
+      if (exists) unawaited(_tryTrustedUnlock());
     } catch (_) {
       if (mounted) {
         setState(() => _vaultInspectionError = '无法读取本机配置库位置，请检查目录权限后重试。');
@@ -541,25 +579,77 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     }
   }
 
-  Future<void> _unlock({bool withWindows = false}) {
-    if (_busy || _lockedClosing || (!withWindows && _password.text.isEmpty)) {
+  /// Once per launch: the device-sealed master password of the open vault
+  /// (if the user turned "信任本机" on) opens it. A missing cache leaves the
+  /// lock screen as it is; a failure deletes the cache — the switch is off —
+  /// and explains itself on the lock screen.
+  Future<void> _tryTrustedUnlock() async {
+    if (_busy || _lockedClosing || _trustedTried || _unlocked) {
       return Future.value();
     }
-    if (!withWindows &&
-        [_password.value, _confirmation.value].any(
-          (value) => value.composing.isValid && !value.composing.isCollapsed,
-        )) {
-      setState(() => _error = '请先确认输入法候选，再打开配置库');
-      return Future.value();
-    }
-    final operation = _performUnlock(withWindows);
+    _trustedTried = true;
+    final operation = _performTrustedUnlock();
     _openingVault = operation;
     return operation.whenComplete(() {
       if (identical(_openingVault, operation)) _openingVault = null;
     });
   }
 
-  Future<void> _performUnlock(bool withWindows) async {
+  Future<void> _performTrustedUnlock() async {
+    AppRunLog.instance.event(AppLogEvent.vaultOpen);
+    setState(() {
+      _busy = true;
+      _trustedBusy = true;
+      _error = null;
+    });
+    try {
+      final path = (await _vaultFile()).path;
+      final outcome = await tryTrustedUnlock(path, gateway: _unlockCache);
+      if (!mounted || _lockedClosing) return;
+      switch (outcome.result) {
+        case TrustedUnlock.opened:
+          _createdVault = false;
+          AppRunLog.instance.event(AppLogEvent.vaultOpened);
+          await _loadWorkbench();
+          if (!mounted || _lockedClosing) return;
+          setState(() => _unlocked = true);
+          _afterUnlockFrame();
+        case TrustedUnlock.failed:
+          setState(() => _error = outcome.message);
+        case TrustedUnlock.unavailable:
+          break;
+      }
+    } catch (error) {
+      if (mounted) setState(() => _error = '无法打开加密配置：$error');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _trustedBusy = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _unlock() {
+    if (_busy || _lockedClosing || _password.text.isEmpty) {
+      return Future.value();
+    }
+    if ([
+      _password.value,
+      _confirmation.value,
+    ].any((value) => value.composing.isValid && !value.composing.isCollapsed)) {
+      setState(() => _error = '请先确认输入法候选，再打开配置库');
+      return Future.value();
+    }
+    final operation = _performUnlock();
+    _openingVault = operation;
+    return operation.whenComplete(() {
+      if (identical(_openingVault, operation)) _openingVault = null;
+    });
+  }
+
+  Future<void> _performUnlock() async {
     AppRunLog.instance.event(AppLogEvent.vaultOpen);
     setState(() {
       _busy = true;
@@ -570,17 +660,14 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
       final directory = file.parent, path = file.path;
       final exists = await File(path).exists();
       if (mounted) setState(() => _vaultExists = exists);
-      if (withWindows && !exists) throw StateError('尚未创建配置库，请先设置主密码');
-      if (!withWindows && !exists && _password.text != _confirmation.text) {
+      if (!exists && _password.text != _confirmation.text) {
         throw StateError('首次创建配置库时，两次主密码必须一致');
       }
-      final password = withWindows ? '' : _password.text;
+      final password = _password.text;
       _password.clear();
       _confirmation.clear();
       _createdVault = false;
-      if (withWindows) {
-        await openWindowsProtectedVault(path);
-      } else if (exists) {
+      if (exists) {
         final token = await rust.vaultUnlockHint(path: path);
         await rust.unlockExistingVault(
           path: path,
@@ -593,38 +680,50 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
         _createdVault = true;
       }
       AppRunLog.instance.event(AppLogEvent.vaultOpened);
-      await m.load();
-      await m.appearance.load();
-      await m.sftpView.load();
-      await m.configurationSync.start();
-      try {
-        await m.typography.load();
-      } catch (error) {
-        m.reportOperation(error);
-      }
-      await m.refreshTransfers();
-      _loadTouchKeybarPreference();
+      await _loadWorkbench();
       if (mounted && !_lockedClosing) {
         setState(() => _unlocked = true);
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || _lockedClosing) return;
-          _sampleMemory(MemorySampleTrigger.vaultReady);
-          _memoryAfterUnlock?.cancel();
-          _memoryAfterUnlock = Timer(
-            const Duration(seconds: 2),
-            () => _sampleMemory(MemorySampleTrigger.vaultSettled),
-          );
-          // Launched from a notification while the vault was locked: open
-          // what it was about now that the workbench is up.
-          unawaited(_systemNotices?.launchFromNotification() ?? Future.value());
-          if (_createdVault) unawaited(_offerPlaintextRestore());
-        });
+        _afterUnlockFrame();
       }
     } catch (error) {
       if (mounted) setState(() => _error = '无法打开加密配置：$error');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  /// Everything the workbench reads once the vault is open, whichever way it
+  /// was opened (master password or the device-sealed cache).
+  Future<void> _loadWorkbench() async {
+    await m.load();
+    await m.appearance.load();
+    await m.sftpView.load();
+    await m.configurationSync.start();
+    try {
+      await m.typography.load();
+    } catch (error) {
+      m.reportOperation(error);
+    }
+    await m.refreshTransfers();
+    _loadTouchKeybarPreference();
+  }
+
+  /// First frame of the open workbench: memory samples, a launch from a
+  /// notification, and the restore hint for a freshly created vault.
+  void _afterUnlockFrame() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _lockedClosing) return;
+      _sampleMemory(MemorySampleTrigger.vaultReady);
+      _memoryAfterUnlock?.cancel();
+      _memoryAfterUnlock = Timer(
+        const Duration(seconds: 2),
+        () => _sampleMemory(MemorySampleTrigger.vaultSettled),
+      );
+      // Launched from a notification while the vault was locked: open
+      // what it was about now that the workbench is up.
+      unawaited(_systemNotices?.launchFromNotification() ?? Future.value());
+      if (_createdVault) unawaited(_offerPlaintextRestore());
+    });
   }
 
   /// A new vault is empty. If the user reset because the master password
@@ -772,6 +871,9 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     _confirmation.dispose();
     _touchKeybarPreference.dispose();
     _uiLayout?.dispose();
+    _quickCommands.prefs.removeListener(_syncQuickCommandsAbove);
+    _quickCommands.dispose();
+    _quickCommandsAbove.dispose();
     _systemNotices?.dispose();
     if (widget.model == null) m.dispose();
     super.dispose();
@@ -806,6 +908,107 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
   /// vault is open. Desktop never asks for it.
   void _loadTouchKeybarPreference() {
     if (touchShell) unawaited(_touchKeybarPreference.load());
+  }
+
+  /// The terminal column re-orders the quick-command area when its
+  /// position preference flips between under and above the terminal.
+  void _syncQuickCommandsAbove() {
+    _quickCommandsAbove.value =
+        _quickCommands.prefs.value.position == QuickCommandsPosition.above;
+  }
+
+  /// Placeholder values of the quick commands for the focused session:
+  /// the host's address and saved name, the login user and port, and the
+  /// directory the session's file browser is in (`~` until known).
+  Map<String, String> _quickCommandVariables(LiveTerminalSession? source) {
+    final host = source?.host;
+    final path = source?.path;
+    return {
+      'host': host?.address ?? '',
+      'name': host?.name ?? '',
+      'user': host?.user ?? '',
+      'port': '${host?.port ?? 22}',
+      'address': host?.address ?? '',
+      'path': path == null || path.isEmpty || path == '.' ? '~' : path,
+    };
+  }
+
+  List<(String, String)> get _quickCommandHosts => [
+    for (final host in m.hosts) (host.id, host.name),
+  ];
+
+  /// Desktop: the quick-command area under (or above) the terminal. The
+  /// buttons show for the focused terminal's host; nothing is sent while
+  /// no connected terminal is focused.
+  Widget _quickCommandsArea(BuildContext context) {
+    final source = m.focus as LiveTerminalSession?;
+    final live =
+        source != null &&
+        m.sessions.contains(source) &&
+        source.controller.connected &&
+        !m.isClosing;
+    return QuickCommandsBar(
+      controller: _quickCommands,
+      hostId: m.focus?.host.id,
+      variables: _quickCommandVariables(source),
+      canSend: live,
+      hosts: _quickCommandHosts,
+      onSend: (command, text) =>
+          unawaited(_sendQuickCommand(source, command, text)),
+    );
+  }
+
+  /// Sends one quick command to the focused terminal's ordinary input
+  /// path — the text as typed text, Enter as the Enter key — never to a
+  /// local shell. Multi-line commands go line by line with Enter between
+  /// the lines; the entry's own flag decides whether the last line gets
+  /// Enter too. A disconnect mid-way stops the rest; the terminal takes
+  /// the focus back so typing continues there.
+  Future<void> _sendQuickCommand(
+    LiveTerminalSession? source,
+    QuickCommand command,
+    String text,
+  ) async {
+    if (source == null ||
+        !m.sessions.contains(source) ||
+        !source.controller.connected ||
+        m.isClosing) {
+      final context = _navigator.currentContext;
+      if (context != null && context.mounted) {
+        notice(context, '当前没有已连接的终端，快捷命令未发送。', level: AppNoticeLevel.warning);
+      }
+      return;
+    }
+    final controller = source.controller;
+    final view = source.view.currentState;
+    final generation = controller.generation;
+    bool current() =>
+        mounted &&
+        !m.isClosing &&
+        m.sessions.contains(source) &&
+        identical(source.controller, controller) &&
+        controller.generation == generation &&
+        controller.connected;
+    const enter = rust.KeyboardInput(key: 'Enter', modifiers: 0, kind: 0);
+    final lines = text
+        .replaceAll('\r\n', '\n')
+        .replaceAll('\r', '\n')
+        .split('\n');
+    for (var i = 0; i < lines.length && current(); i++) {
+      if (lines[i].isNotEmpty) await controller.text(lines[i]);
+      if ((i < lines.length - 1 || command.sendEnter) && current()) {
+        if (view != null && view.mounted && identical(view.c, controller)) {
+          view.sendKey(enter);
+        } else {
+          await controller.key(enter);
+        }
+      }
+    }
+    if (view != null &&
+        view.mounted &&
+        identical(source.view.currentState, view)) {
+      view.focusTerminal();
+    }
   }
 
   /// Touch shell layout preferences. The scale drives the root as soon as it
@@ -891,16 +1094,26 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
             UiScaleSettingsPanel(controller: _uiLayout!),
         panelQueueBuilder: (_) => LiveTransferQueue(model: m),
         onPanelWidthSettled: _uiLayout?.setSidePanelWidth,
+        // Desktop: the quick-command area and its settings entry.
+        quickCommandsBuilder: touchShell ? null : _quickCommandsArea,
+        quickCommandsAbove: touchShell ? null : _quickCommandsAbove,
+        quickCommandsSettingsBuilder: touchShell
+            ? null
+            : (_) => QuickCommandsSettingsPanel(
+                controller: _quickCommands,
+                hosts: _quickCommandHosts,
+                currentHostId: m.focus?.host.id,
+              ),
         backupSettingsBuilder: (_) => Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // DPAPI convenience unlock exists on Windows only.
-            if (!touchShell) ...[
-              WindowsUnlockSettingsPanel(
-                run: (action) => m.runLocalSettings(action),
-              ),
-              const SizedBox(height: 20),
-            ],
+            // "信任本机": DPAPI on Windows, Keystore on Android; the panel
+            // itself says so where neither exists.
+            TrustedUnlockSettingsPanel(
+              run: (action) => m.runLocalSettings(action),
+              gateway: _unlockCache,
+            ),
+            const SizedBox(height: 20),
             ConfigurationBackupPanel(
               controller: m.configurationBackups,
               files: widget.backupFiles,
@@ -1182,21 +1395,12 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
                   _lockedClosing
                       ? '正在退出…'
                       : _busy
-                      ? '正在打开…'
+                      ? (_trustedBusy ? '正在自动解锁…' : '正在打开…')
                       : _vaultExists == false
                       ? '创建配置库'
                       : '解锁配置库',
                 ),
               ),
-              if (Platform.isWindows && _vaultExists == true)
-                TextButton.icon(
-                  key: const ValueKey('unlock-vault-windows'),
-                  onPressed: _busy || _lockedClosing
-                      ? null
-                      : () => _unlock(withWindows: true),
-                  icon: const Icon(Icons.lock_open, size: 16),
-                  label: const Text('使用 Windows 账户解锁（需先启用）'),
-                ),
               if (_vaultExists == true)
                 TextButton.icon(
                   key: const ValueKey('vault-reset-forgotten'),

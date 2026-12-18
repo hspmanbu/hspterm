@@ -75,6 +75,9 @@ class PrototypeApp extends StatefulWidget {
     this.panelQueueBuilder,
     this.uiScale,
     this.onPanelWidthSettled,
+    this.quickCommandsBuilder,
+    this.quickCommandsAbove,
+    this.quickCommandsSettingsBuilder,
   });
   final WorkbenchModel? model;
   final bool frameInitialized;
@@ -125,6 +128,18 @@ class PrototypeApp extends StatefulWidget {
   /// Android touch shell landscape: the side panel width once a drag of its
   /// boundary settled, for the device-local memory.
   final ValueChanged<double>? onPanelWidthSettled;
+
+  /// Desktop: the quick-command area, built under the terminal column —
+  /// or above the terminal while [quickCommandsAbove] says so. Null (the
+  /// touch shell, the mock prototype) leaves the terminal as it was.
+  final WidgetBuilder? quickCommandsBuilder;
+
+  /// Desktop: true while the quick-command area belongs above the
+  /// terminal; the column re-orders when this changes.
+  final ValueListenable<bool>? quickCommandsAbove;
+
+  /// Desktop: settings entry of the quick-command area (终端与输入).
+  final WidgetBuilder? quickCommandsSettingsBuilder;
   @override
   State<PrototypeApp> createState() => PrototypeAppState();
 }
@@ -233,6 +248,7 @@ class PrototypeAppState extends State<PrototypeApp> {
     );
     Widget body(WidgetBuilder? startPage) => _WorkbenchBody(
       model: m,
+      exit: _exitApp,
       terminalBuilder: widget.terminalBuilder,
       sidebarBuilder: widget.sidebarBuilder,
       localFilesBuilder: widget.localFilesBuilder,
@@ -242,6 +258,8 @@ class PrototypeAppState extends State<PrototypeApp> {
       onPanelWidthSettled: widget.onPanelWidthSettled,
       narrow: narrow,
       startPage: startPage,
+      quickCommandsBuilder: widget.quickCommandsBuilder,
+      quickCommandsAbove: widget.quickCommandsAbove,
     );
     final hostless = m.root == null;
     if (!(touchShell && !narrow)) {
@@ -767,6 +785,8 @@ class PrototypeAppState extends State<PrototypeApp> {
                     touchKeybarSettingsBuilder:
                         widget.touchKeybarSettingsBuilder,
                     uiScaleSettingsBuilder: widget.uiScaleSettingsBuilder,
+                    quickCommandsSettingsBuilder:
+                        widget.quickCommandsSettingsBuilder,
                     diagnosticsBuilder: widget.diagnosticsBuilder,
                     fileOpenSettingsBuilder: widget.fileOpenSettingsBuilder,
                     sshNetworkSettingsBuilder: widget.sshNetworkSettingsBuilder,
@@ -1026,18 +1046,28 @@ class _TouchNavBar extends StatelessWidget {
 }
 
 /// Fixed left rail of the touch shell in landscape (width ≥ 600dp before the
-/// interface scale): SFTP / 传输队列 / 本地文件. A tap shows that content in
-/// the side panel beside the terminal; tapping the entry already in front
-/// collapses the panel, leaving the terminal the whole width. Only the entry
-/// whose panel is open is highlighted; with the panel collapsed none is.
-/// The queue is a panel content of its own here, exactly like the two file
-/// lists — not a page inside the SFTP panel. The rail stands beside the
-/// quick-connect page as well (see [_WorkbenchBody.startPage]): there only
-/// 本地文件 opens a panel, SFTP and the queue leave the page for the
+/// interface scale): SFTP / 传输队列 / 本地文件, and under them 退出 — the
+/// explicit exit the narrow shell has in its bottom bar, with the same
+/// confirm → ordered shutdown → finished activity. A tap shows that content
+/// in the side panel beside the terminal; tapping the entry already in
+/// front collapses the panel, leaving the terminal the whole width. Only
+/// the entry whose panel is open is highlighted; with the panel collapsed
+/// none is. The queue is a panel content of its own here, exactly like the
+/// two file lists — not a page inside the SFTP panel. The rail stands beside
+/// the quick-connect page as well (see [_WorkbenchBody.startPage]): there
+/// only 本地文件 opens a panel, SFTP and the queue leave the page for the
 /// workbench, and nothing is lit while the page is up alone.
 class _TouchPanelRail extends StatelessWidget {
-  const _TouchPanelRail({required this.model, this.onStartPage = false});
+  const _TouchPanelRail({
+    required this.model,
+    required this.exit,
+    this.onStartPage = false,
+  });
   final WorkbenchModel model;
+
+  /// 退出: the app's own exit flow (confirm, close the sessions, finish the
+  /// Android activity) — the narrow shell's bottom-bar entry.
+  final Future<void> Function() exit;
 
   /// The quick-connect page is in front of the terminal area.
   final bool onStartPage;
@@ -1087,9 +1117,13 @@ class _TouchPanelRail extends StatelessWidget {
                 '本地文件',
                 height,
               ),
+              // 退出 under 本地文件: the narrow shell's bottom-bar entry,
+              // the same flow. Never highlighted; it is no panel.
+              Divider(height: 9, color: Theme.of(context).dividerColor),
+              _exitEntry(context, height),
             ],
           );
-          return 6 + 3 * height > box.maxHeight
+          return 6 + 4 * height + 9 > box.maxHeight
               ? SingleChildScrollView(child: column)
               : column;
         },
@@ -1098,6 +1132,34 @@ class _TouchPanelRail extends StatelessWidget {
   }
 
   static const entryHeight = 50.0;
+
+  Widget _exitEntry(BuildContext context, double height) {
+    final scheme = Theme.of(context).colorScheme;
+    final color = scheme.onSurfaceVariant;
+    return Semantics(
+      button: true,
+      child: InkWell(
+        key: const ValueKey('touch-rail-exit'),
+        onTap: () => unawaited(exit()),
+        child: SizedBox(
+          width: width,
+          height: height,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.logout, size: 20, color: color),
+              Text(
+                '退出',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 9, color: color),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   Widget entry(
     BuildContext context,
@@ -1167,6 +1229,7 @@ class _TouchPanelRail extends StatelessWidget {
 class _WorkbenchBody extends StatelessWidget {
   const _WorkbenchBody({
     required this.model,
+    required this.exit,
     this.terminalBuilder,
     this.sidebarBuilder,
     this.localFilesBuilder,
@@ -1176,11 +1239,17 @@ class _WorkbenchBody extends StatelessWidget {
     this.onPanelWidthSettled,
     this.narrow = false,
     this.startPage,
+    this.quickCommandsBuilder,
+    this.quickCommandsAbove,
   });
   final WorkbenchModel model;
   final TerminalSurfaceBuilder? terminalBuilder;
   final WidgetBuilder? sidebarBuilder;
   final WidgetBuilder? localFilesBuilder;
+
+  /// Touch shell landscape: the rail's 退出 — the app's own exit flow (the
+  /// narrow shell's bottom bar has the same entry).
+  final Future<void> Function() exit;
 
   /// Touch shell landscape: the transfer queue as a panel of its own.
   final WidgetBuilder? panelQueueBuilder;
@@ -1205,6 +1274,11 @@ class _WorkbenchBody extends StatelessWidget {
   /// and the queue belong to the workbench, see [_TouchPanelRail]), and no
   /// key strip shows: there is no terminal.
   final WidgetBuilder? startPage;
+
+  /// Desktop: the quick-command area under the terminal (above it while
+  /// [quickCommandsAbove] is true). Null leaves the terminal alone.
+  final WidgetBuilder? quickCommandsBuilder;
+  final ValueListenable<bool>? quickCommandsAbove;
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, b) {
@@ -1213,6 +1287,32 @@ class _WorkbenchBody extends StatelessWidget {
       Widget local() =>
           localFilesBuilder?.call(context) ?? LocalFilesSidebar(model: m);
       Widget files() => m.localFiles ? local() : sftp();
+      // Desktop: the terminal column with the quick-command area on the
+      // side its preference names. The area listens to its own controller;
+      // this wrapper only re-orders the two when the side changes.
+      Widget desktopTerminal() {
+        final quick = quickCommandsBuilder;
+        if (quick == null) {
+          return TerminalWorkspace(model: m, terminalBuilder: terminalBuilder);
+        }
+        return ValueListenableBuilder<bool>(
+          valueListenable: quickCommandsAbove!,
+          builder: (context, above, _) => Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (above) quick(context),
+              Expanded(
+                child: TerminalWorkspace(
+                  model: m,
+                  terminalBuilder: terminalBuilder,
+                ),
+              ),
+              if (!above) quick(context),
+            ],
+          ),
+        );
+      }
+
       // The terminal column: the terminal takes everything that is left,
       // the key strip sits directly under it (right above the IME while
       // typing, since the shell already yielded the keyboard inset).
@@ -1252,7 +1352,11 @@ class _WorkbenchBody extends StatelessWidget {
         return Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _TouchPanelRail(model: m, onStartPage: startPage != null),
+            _TouchPanelRail(
+              model: m,
+              exit: exit,
+              onStartPage: startPage != null,
+            ),
             if (open) ...[
               SizedBox(width: width, child: content),
               ResizeGrip(
@@ -1334,12 +1438,7 @@ class _WorkbenchBody extends StatelessWidget {
                   m.changed();
                 },
               ),
-            Expanded(
-              child: TerminalWorkspace(
-                model: m,
-                terminalBuilder: terminalBuilder,
-              ),
-            ),
+            Expanded(child: desktopTerminal()),
           ],
         ],
       );

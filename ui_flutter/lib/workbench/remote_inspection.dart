@@ -166,15 +166,26 @@ class RemoteResourceSample {
   }
 }
 
+/// Rates of one refresh. A point this refresh cannot recompute (counter
+/// reset, reboot, interval outside 1–30 s, default route change) keeps the
+/// last value ever obtained on this connection from [lastKnown]; only a
+/// point never obtained shows "—". [previous] stays the adjacent sample
+/// that rates are calculated from.
 class RemoteResourceSummary {
-  RemoteResourceSummary(this.sample, RemoteResourceSample? previous) {
+  RemoteResourceSummary(
+    this.sample,
+    RemoteResourceSample? previous, {
+    RemoteResourceSummary? lastKnown,
+  }) {
     if (previous == null || previous.boot != sample.boot) {
       _missing.add(previous == null ? '等待第二个资源样本' : '远端已重启，等待新基准');
+      _carry(lastKnown, cpu: true, network: true);
       return;
     }
     final elapsed = sample.millis - previous.millis;
     if (elapsed < 1000 || elapsed > 30000) {
       _missing.add('采样间隔超出 1–30 秒，等待下一个样本');
+      _carry(lastKnown, cpu: true, network: true);
       return;
     }
     // Linux can recalculate iowait downwards while the CPU remains healthy.
@@ -189,29 +200,68 @@ class RemoteResourceSummary {
       cpu = 100 * (total - idle) / total;
     } else {
       _missing.add('CPU 计数未更新或已重置');
+      _carry(lastKnown, cpu: true);
     }
     if (sample.network.isEmpty) {
       _missing.add('远端没有可读取的默认出口计数器');
+      _carry(lastKnown, network: true);
       return;
     }
     if (sample.network != previous.network) {
       _missing.add('默认出口已变化或恢复，等待下一次流量采样');
+      _carry(lastKnown, network: true);
       return;
     }
     if (sample.rx >= previous.rx) {
       rxPerSecond = (sample.rx - previous.rx) * 1000 / elapsed;
     } else {
       _missing.add('远端接收计数已重置');
+      if (lastKnown?.rxPerSecond case final value?) {
+        rxPerSecond = value;
+        _carried = true;
+      }
     }
     if (sample.tx >= previous.tx) {
       txPerSecond = (sample.tx - previous.tx) * 1000 / elapsed;
     } else {
       _missing.add('远端发送计数已重置');
+      if (lastKnown?.txPerSecond case final value?) {
+        txPerSecond = value;
+        _carried = true;
+      }
     }
   }
+
+  /// Keeps the points this refresh could not recompute; a point with no
+  /// earlier value on this connection stays unknown ("—").
+  void _carry(
+    RemoteResourceSummary? lastKnown, {
+    bool cpu = false,
+    bool network = false,
+  }) {
+    if (lastKnown == null) return;
+    if (lastKnown.cpu case final value? when cpu) {
+      this.cpu = value;
+      _carried = true;
+    }
+    if (lastKnown.rxPerSecond case final value? when network) {
+      rxPerSecond = value;
+      _carried = true;
+    }
+    if (lastKnown.txPerSecond case final value? when network) {
+      txPerSecond = value;
+      _carried = true;
+    }
+  }
+
   final RemoteResourceSample sample;
   final _missing = <String>[];
-  String get availabilityDetails => _missing.join('\n');
+  bool _carried = false;
+
+  /// Whether at least one displayed point is a carried earlier value.
+  bool get carried => _carried;
+  String get availabilityDetails =>
+      [..._missing, if (_carried) '未更新的点位显示上次采样值'].join('\n');
   double? cpu, rxPerSecond, txPerSecond;
   String get label =>
       'CPU ${cpu == null ? '—' : '${cpu!.toStringAsFixed(0)}%'} · '
@@ -388,6 +438,12 @@ class RemoteInspectionController extends ChangeNotifier {
   Timer? _timer;
   Future<void>? _work, _configuration;
   RemoteResourceSummary? summary;
+
+  /// Latest value of every point obtained on this connection generation
+  /// under the current consent; a refresh that cannot recompute one point
+  /// shows its last value instead of "—". Never carried across a session
+  /// change, a new consent round or shutdown.
+  RemoteResourceSummary? _lastKnown;
   bool _sampleDelayed = false;
   bool get sampleDelayed => _sampleDelayed && summary != null;
   RemoteProcessList? processList;
@@ -421,6 +477,7 @@ class RemoteInspectionController extends ChangeNotifier {
     _busyStreak = 0;
     _sampleDelayed = false;
     summary = null;
+    _lastKnown = null;
     processList = null;
     result = null;
     error = '原终端已断开；进程授权已清除。';
@@ -493,6 +550,7 @@ class RemoteInspectionController extends ChangeNotifier {
     processesAllowed = false;
     _sampleDelayed = false;
     summary = null;
+    _lastKnown = null;
     processList = null;
     result = null;
     error = null;
@@ -588,7 +646,14 @@ class RemoteInspectionController extends ChangeNotifier {
     return _run((s, epoch) async {
       final sample = RemoteResourceSample.parse(await gateway.sample(s));
       if (_accept(s, epoch) && currentActivity()) {
-        summary = RemoteResourceSummary(sample, summary?.sample);
+        // Rates use the adjacent sample only; the last value of a point
+        // this refresh cannot compute survives from the previous summary.
+        summary = RemoteResourceSummary(
+          sample,
+          summary?.sample,
+          lastKnown: _lastKnown,
+        );
+        _lastKnown = summary;
         _sampleDelayed = false;
       }
     }, currentActivity: currentActivity);
@@ -633,6 +698,7 @@ class RemoteInspectionController extends ChangeNotifier {
     metrics = false;
     processesAllowed = false;
     summary = null;
+    _lastKnown = null;
     processList = null;
     final configuration = _configuration;
     if (configuration != null) {

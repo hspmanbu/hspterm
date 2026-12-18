@@ -87,6 +87,9 @@ class MainActivity : FlutterActivity() {
                 "allFilesAccess" -> result.success(allFilesAccess())
                 "requestAllFilesAccess" -> result.success(requestAllFilesAccess())
                 "listRoots" -> result.success(LocalDocuments.roots(this).map { it.toMap() })
+                // The removable volumes (USB / OTG drives, SD cards) mounted
+                // now: roots of their own under "所有文件访问权限".
+                "listVolumes" -> result.success(LocalDocuments.volumes(this).map { it.toMap() })
                 "listTree" -> listTree(call, result)
                 "releaseTree" -> releaseTree(call, result)
                 "copyDocumentToCache" -> copyDocumentToCache(call, result)
@@ -101,6 +104,52 @@ class MainActivity : FlutterActivity() {
                     if (LocalDocuments.delete(this, Uri.parse(arguments.argument<String>("uri")!!))) "deleted" else null
                 }
                 else -> result.notImplemented()
+            }
+        }
+        // "信任本机": the master password sealed by an Android Keystore key
+        // (see TrustedUnlock.kt). The Dart side owns the switch; this channel
+        // only stores, reads back and deletes the material under a vault token.
+        val unlock = TrustedUnlockStore(File(filesDir, "hspterm/unlock"), AndroidUnlockKeys(this))
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "hspterm/android_unlock",
+        ).setMethodCallHandler { call, result ->
+            val token = call.argument<String>("token")
+            if (call.method != "secure" && token == null) {
+                result.error("bad_args", "缺少解锁标识", null)
+                return@setMethodCallHandler
+            }
+            try {
+                when (call.method) {
+                    "secure" -> result.success(unlock.deviceSecure())
+                    "available" -> result.success(unlock.available(token!!))
+                    "protect" -> {
+                        val password = call.argument<ByteArray>("password")
+                        if (password == null) {
+                            result.error("bad_args", "缺少主密码", null)
+                            return@setMethodCallHandler
+                        }
+                        try {
+                            unlock.protect(token!!, password)
+                        } finally {
+                            // The copy the codec handed us; the message buffer itself is the engine's.
+                            password.fill(0)
+                        }
+                        result.success(null)
+                    }
+                    "unprotect" -> result.success(unlock.unprotect(token!!))
+                    "remove" -> {
+                        unlock.remove(token!!)
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            } catch (error: UnlockFailure) {
+                result.error(error.code, error.message, null)
+            } catch (error: Exception) {
+                // Keystore outage: a fixed code, the class name as detail, no payload.
+                Log.w(TAG, "unlock cache unavailable: ${error.javaClass.simpleName}")
+                result.error("keystore", "本机解锁存储不可用", error.javaClass.simpleName)
             }
         }
     }
@@ -205,7 +254,7 @@ class MainActivity : FlutterActivity() {
             } catch (error: SecurityException) {
                 Log.w(TAG, "tree grant is not persistable: ${uri.lastPathSegment}", error)
             }
-            val root = LocalDocuments.TreeRoot(uri.toString(), LocalDocuments.treeName(uri), LocalDocuments.treePath(uri))
+            val root = LocalDocuments.TreeRoot(uri.toString(), LocalDocuments.treeName(this, uri), LocalDocuments.treePath(uri))
             reply.success(root.toMap())
             return
         }
@@ -463,6 +512,13 @@ private fun LocalDocuments.TreeRoot.toMap(): Map<String, Any?> = mapOf(
     "uri" to uri,
     "name" to name,
     "path" to path,
+)
+
+private fun LocalDocuments.Volume.toMap(): Map<String, Any?> = mapOf(
+    "path" to path,
+    "name" to name,
+    "state" to state,
+    "removable" to removable,
 )
 
 private fun LocalDocuments.Entry.toMap(): Map<String, Any?> = mapOf(

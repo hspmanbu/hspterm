@@ -17,6 +17,8 @@ String _sample({
   int? ioWait,
   String? boot,
   String network = "eth0:2",
+  int? rx,
+  int? tx,
 }) => jsonEncode({
   'version': 1,
   'boot': boot ?? '01234567-89ab-cdef-0123-456789abcdef',
@@ -29,8 +31,8 @@ String _sample({
   'disk_total': 2048,
   'disk_available': 512,
   'network': network,
-  'rx': total * 1024,
-  'tx': total * 512,
+  'rx': rx ?? total * 1024,
+  'tx': tx ?? total * 512,
 });
 String _processes() => jsonEncode({
   'version': 1,
@@ -336,6 +338,115 @@ void main() {
       throwsFormatException,
     );
   });
+  test('a point a refresh cannot recompute keeps its last value', () {
+    final a = RemoteResourceSample.parse(_sample());
+    final b = RemoteResourceSample.parse(
+      _sample(millis: 6000, total: 200, idle: 40),
+    );
+    final good = RemoteResourceSummary(b, a);
+    expect(good.carried, false);
+    expect(good.availabilityDetails, isEmpty);
+    // Receive counter reset while CPU and the send counter keep counting:
+    // only that one point falls back to the previous value.
+    final c = RemoteResourceSample.parse(
+      _sample(millis: 11000, total: 300, idle: 60, rx: 1024),
+    );
+    final reset = RemoteResourceSummary(c, b, lastKnown: good);
+    expect(reset.cpu, 80);
+    expect(reset.txPerSecond, 10240);
+    expect(reset.rxPerSecond, good.rxPerSecond);
+    expect(reset.carried, true);
+    expect(reset.availabilityDetails, contains('远端接收计数已重置'));
+    expect(reset.availabilityDetails, contains('未更新的点位显示上次采样值'));
+    expect(reset.label, contains('收↓20.0KiB/s 发↑10.0KiB/s'));
+    // A reboot, a stale interval and an empty default route keep every value
+    // obtained before instead of showing "—" for the whole line.
+    for (final next in [
+      RemoteResourceSample.parse(
+        _sample(millis: 16000, boot: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'),
+      ),
+      RemoteResourceSample.parse(_sample(millis: 60000, total: 400, idle: 80)),
+      RemoteResourceSample.parse(
+        _sample(millis: 16000, total: 400, idle: 80, network: ''),
+      ),
+    ]) {
+      final carried = RemoteResourceSummary(next, c, lastKnown: reset);
+      expect(carried.cpu, 80);
+      expect(carried.rxPerSecond, good.rxPerSecond);
+      expect(carried.txPerSecond, 10240);
+      expect(carried.label, isNot(contains('—')));
+    }
+    // Never obtained on this connection: the point stays unknown.
+    final fresh = RemoteResourceSummary(a, null);
+    expect(fresh.cpu, isNull);
+    expect(fresh.rxPerSecond, isNull);
+    expect(fresh.txPerSecond, isNull);
+    expect(fresh.carried, false);
+    expect(fresh.label, contains('收↓— 发↑—'));
+    // A CPU counter reset alone carries only CPU.
+    final cpuReset = RemoteResourceSummary(
+      RemoteResourceSample.parse(
+        _sample(millis: 11000, total: 50, idle: 10, rx: 400_000, tx: 200_000),
+      ),
+      b,
+      lastKnown: good,
+    );
+    expect(cpuReset.cpu, 80);
+    expect(cpuReset.rxPerSecond, (400_000 - 204_800) * 1000 / 5000);
+    expect(cpuReset.availabilityDetails, contains('CPU 计数未更新或已重置'));
+  });
+  testWidgets(
+    'controller carries last values across refreshes and focus, not across consent',
+    (tester) async {
+      final (terminal, c, g) = await _fixture();
+      try {
+        await c.configure(metrics: true, processes: false);
+        await c.refreshMetrics();
+        g.nextSample = _sample(millis: 6000, total: 200, idle: 40);
+        await c.refreshMetrics();
+        expect(c.summary!.cpu, 80);
+        expect(c.summary!.carried, false);
+        // Receive counter reset: CPU and send stay live, receive keeps its
+        // previous rate instead of dropping to "—".
+        g.nextSample = _sample(millis: 11000, total: 300, idle: 60, rx: 1024);
+        await c.refreshMetrics();
+        expect(c.summary!.cpu, 80);
+        expect(c.summary!.txPerSecond, 10240);
+        expect(c.summary!.rxPerSecond, 20480);
+        expect(c.summary!.label, isNot(contains('—')));
+        expect(c.summary!.availabilityDetails, contains('未更新的点位显示上次采样值'));
+        // Returning from the background has no adjacent sample: memory and
+        // disk refresh, the rates show the last values until the next sample.
+        c.setActive(false);
+        c.setActive(true);
+        g.nextSample = _sample(millis: 60000, total: 500, idle: 100, rx: 1024);
+        await c.refreshMetrics();
+        expect(c.summary!.cpu, 80);
+        expect(c.summary!.rxPerSecond, 20480);
+        expect(c.summary!.availabilityDetails, contains('等待第二个资源样本'));
+        // Two adjacent samples again: every point is live (the idle receive
+        // counter is a real 0, not a carried value) and nothing is carried.
+        g.nextSample = _sample(millis: 65000, total: 600, idle: 120, rx: 1024);
+        await c.refreshMetrics();
+        expect(c.summary!.cpu, 80);
+        expect(c.summary!.txPerSecond, 10240);
+        expect(c.summary!.rxPerSecond, 0);
+        expect(c.summary!.carried, false);
+        expect(c.summary!.availabilityDetails, isEmpty);
+        // A new consent round never shows the previous round's numbers.
+        await c.configure(metrics: true, processes: false);
+        expect(c.summary, isNull);
+        g.nextSample = _sample(millis: 70000, total: 700, idle: 140, rx: 1024);
+        await c.refreshMetrics();
+        expect(c.summary!.cpu, isNull);
+        expect(c.summary!.rxPerSecond, isNull);
+        expect(c.summary!.txPerSecond, isNull);
+        expect(c.summary!.carried, false);
+      } finally {
+        await _close(tester, terminal, c);
+      }
+    },
+  );
   testWidgets(
     'no startup request or timer; only enabled focused sampling runs and leaving focus stops it',
     (tester) async {

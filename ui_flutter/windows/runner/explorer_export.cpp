@@ -5,6 +5,7 @@
 #include <flutter/method_result_functions.h>
 #include <flutter/standard_method_codec.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -76,34 +77,53 @@ struct Request {
 };
 }  // namespace
 
-struct ExplorerExportBridge::Impl {
-  std::unique_ptr<Channel> channel;
+// State shared between the bridge and the callbacks of a delivery that may
+// outlive the gesture — and, when the engine goes away inside DoDragDrop's
+// modal loop, the bridge object itself. Every callback holds `link`, never
+// `this`; `alive` is cleared before the channel goes away, on this thread.
+struct ExplorerExportBridge::Link {
   std::atomic<bool> alive{true};
   std::atomic<bool> active{false};
   std::atomic<bool> cancel_requested{false};
+  Channel* channel = nullptr;  // owned by the bridge; null once it starts dying
+  // Gestures that ended while Explorer may still be pulling data; each is
+  // retired by its own finalization (Finished) or by Abort below.
+  std::vector<std::shared_ptr<hspterm::VirtualDelivery>> deliveries;
+};
+
+struct ExplorerExportBridge::Impl {
+  std::shared_ptr<Link> link = std::make_shared<Link>();
+  std::unique_ptr<Channel> channel;
 
   Impl(flutter::BinaryMessenger* messenger, HWND) {
     channel = std::make_unique<Channel>(messenger, kChannel,
                                         &flutter::StandardMethodCodec::GetInstance());
-    channel->SetMethodCallHandler([this](const auto& call, auto result) {
-      Handle(call, std::move(result));
+    link->channel = channel.get();
+    channel->SetMethodCallHandler([link = this->link](const auto& call, auto result) {
+      Handle(link, call, std::move(result));
     });
   }
   ~Impl() {
-    alive = false;
+    // No Dart reply can arrive any more: callbacks see alive=false first.
+    link->alive = false;
+    link->channel = nullptr;
+    auto pending = std::move(link->deliveries);
+    link->deliveries.clear();
+    for (auto& delivery : pending) delivery->Abort();
     if (channel) channel->SetMethodCallHandler(nullptr);
     channel.reset();
   }
 
-  std::shared_ptr<Request> Invoke(const char* method, Map args, DWORD timeout) {
+  static std::shared_ptr<Request> Invoke(const std::shared_ptr<Link>& link, const char* method,
+                                         Map args, DWORD timeout) {
     auto request = std::make_shared<Request>();
-    if (!alive.load() || !channel) {
+    if (!link->alive.load() || !link->channel) {
       request->error = "窗口正在关闭";
       request->done = true;
       return request;
     }
     try {
-      channel->InvokeMethod(
+      link->channel->InvokeMethod(
           method, std::make_unique<Value>(std::move(args)),
           std::make_unique<flutter::MethodResultFunctions<Value>>(
               [request](const Value* value) {
@@ -140,8 +160,9 @@ struct ExplorerExportBridge::Impl {
     return request;
   }
 
-  bool Open(uint32_t index, uint32_t stream, std::wstring& error) {
-    auto request = Invoke("openStream",
+  static bool Open(const std::shared_ptr<Link>& link, uint32_t index, uint32_t stream,
+                   std::wstring& error) {
+    auto request = Invoke(link, "openStream",
                           Map{{Value("index"), Value(static_cast<int32_t>(index))},
                               {Value("stream"), Value(static_cast<int32_t>(stream))}},
                           kOpenTimeoutMs);
@@ -149,9 +170,10 @@ struct ExplorerExportBridge::Impl {
     error = L"SFTP源未能打开数据流";
     return false;
   }
-  bool Read(uint32_t stream, uint32_t index, uint64_t offset, uint32_t length,
-            std::vector<unsigned char>& bytes, std::wstring& error) {
-    auto request = Invoke("readStream",
+  static bool Read(const std::shared_ptr<Link>& link, uint32_t stream, uint32_t index,
+                   uint64_t offset, uint32_t length, std::vector<unsigned char>& bytes,
+                   std::wstring& error) {
+    auto request = Invoke(link, "readStream",
                           Map{{Value("stream"), Value(static_cast<int32_t>(stream))},
                               {Value("index"), Value(static_cast<int32_t>(index))},
                               {Value("offset"), Value(static_cast<int64_t>(offset))},
@@ -165,35 +187,85 @@ struct ExplorerExportBridge::Impl {
     bytes = std::move(request->bytes);
     return true;
   }
-  void Close(uint32_t stream, uint32_t index) {
-    if (!alive.load() || !channel) return;
+  static void Close(const std::shared_ptr<Link>& link, uint32_t stream, uint32_t index) {
+    if (!link->alive.load() || !link->channel) return;
     try {
-      channel->InvokeMethod("closeStream",
-                            std::make_unique<Value>(Map{
-                                {Value("stream"), Value(static_cast<int32_t>(stream))},
-                                {Value("index"), Value(static_cast<int32_t>(index))}}));
+      link->channel->InvokeMethod("closeStream",
+                                  std::make_unique<Value>(Map{
+                                      {Value("stream"), Value(static_cast<int32_t>(stream))},
+                                      {Value("index"), Value(static_cast<int32_t>(index))}}));
     } catch (...) {
       // Release paths cannot report; the delivery end retires every stream.
     }
   }
-  void Finished(const hspterm::VirtualDragReport& report) {
-    if (!alive.load() || !channel) return;
+
+  // Structured diagnostics for the run log: fixed stage words and numbers
+  // only (stage, descriptor/stream ids, HRESULT, ms since drag start, step
+  // latency, bytes). Fire and forget; Dart forwards them to AppRunLog.
+  static void Trace(const std::shared_ptr<Link>& link, const hspterm::VirtualDragTrace& record) {
+    if (!link->alive.load() || !link->channel) return;
+    try {
+      link->channel->InvokeMethod("diagnostic", std::make_unique<Value>(Map{
+          {Value("stage"), Value(record.stage)},
+          {Value("index"), Value(record.index)},
+          {Value("stream"), Value(static_cast<int32_t>(record.stream))},
+          {Value("hr"), Value(static_cast<int32_t>(record.hr))},
+          {Value("ms"), Value(static_cast<int32_t>(record.ms))},
+          {Value("durationMs"), Value(static_cast<int32_t>(record.duration_ms))},
+          {Value("bytes"), Value(static_cast<int64_t>(record.bytes))},
+          {Value("count"), Value(static_cast<int32_t>(record.count))},
+          {Value("effect"), Value(static_cast<int32_t>(record.effect))}}));
+    } catch (...) {
+      // Diagnostics cannot report.
+    }
+  }
+
+  // The delivery is final: the shell signalled EndOperation, or released
+  // the data object and every stream, or a bound ran out (explorer_export_
+  // timing.h). This is the ONLY end signal; the startDrag reply below only
+  // says the gesture (DoDragDrop) ended.
+  static void Finished(const std::shared_ptr<Link>& link, const hspterm::VirtualDragReport& report) {
+    // The handle is spent; erase by flag since `report` may be running
+    // inside that very delivery's finalization.
+    auto& deliveries = link->deliveries;
+    deliveries.erase(std::remove_if(deliveries.begin(), deliveries.end(),
+                                    [](const std::shared_ptr<hspterm::VirtualDelivery>& delivery) {
+                                      return delivery->finished();
+                                    }),
+                     deliveries.end());
+    if (!link->alive.load() || !link->channel) return;
     List delivered;
     for (uint64_t bytes : report.delivered)
       delivered.emplace_back(Value(static_cast<int64_t>(bytes)));
     try {
-      channel->InvokeMethod("finished",
-                            std::make_unique<Value>(Map{
-                                {Value("dropped"), Value(report.dropped)},
-                                {Value("effect"), Value(static_cast<int32_t>(report.effect))},
-                                {Value("errors"), Value(static_cast<int32_t>(report.errors))},
-                                {Value("delivered"), Value(std::move(delivered))}}));
+      link->channel->InvokeMethod("finished",
+                                  std::make_unique<Value>(Map{
+                                      {Value("dropped"), Value(report.dropped)},
+                                      {Value("effect"), Value(static_cast<int32_t>(report.effect))},
+                                      {Value("errors"), Value(static_cast<int32_t>(report.errors))},
+                                      {Value("delivered"), Value(std::move(delivered))},
+                                      {Value("end"), Value(std::string(hspterm::Name(report.end)))},
+                                      {Value("allDelivered"), Value(report.all_delivered)},
+                                      {Value("asyncMode"), Value(report.async_mode)},
+                                      {Value("endHr"), Value(static_cast<int32_t>(report.end_hr))},
+                                      {Value("endEffects"),
+                                       Value(static_cast<int32_t>(report.end_effects))},
+                                      {Value("streams"), Value(static_cast<int32_t>(report.streams))},
+                                      {Value("readCalls"),
+                                       Value(static_cast<int32_t>(report.read_calls))},
+                                      {Value("gestureMs"),
+                                       Value(static_cast<int32_t>(report.gesture_ms))},
+                                      {Value("firstAcceptMs"),
+                                       Value(static_cast<int32_t>(report.first_accept_ms))},
+                                      {Value("firstReadMs"),
+                                       Value(static_cast<int32_t>(report.first_read_ms))},
+                                      {Value("totalMs"), Value(static_cast<int32_t>(report.total_ms))}}));
     } catch (...) {
       // Dart still learns the gesture result from the startDrag reply.
     }
   }
 
-  bool Descriptors(const Map* map, std::vector<hspterm::VirtualFileDescriptor>& files) {
+  static bool Descriptors(const Map* map, std::vector<hspterm::VirtualFileDescriptor>& files) {
     const auto* value = Field(map, "files");
     const auto* list = value ? std::get_if<List>(value) : nullptr;
     if (!list || list->empty() || list->size() > kMaxDescriptors) return false;
@@ -223,11 +295,14 @@ struct ExplorerExportBridge::Impl {
     return true;
   }
 
-  void Handle(const flutter::MethodCall<Value>& call,
-              std::unique_ptr<flutter::MethodResult<Value>> result) {
+  static void Handle(const std::shared_ptr<Link>& link, const flutter::MethodCall<Value>& call,
+                     std::unique_ptr<flutter::MethodResult<Value>> result) {
     const auto& method = call.method_name();
     if (method == "cancelDrag") {
-      cancel_requested = true;
+      link->cancel_requested = true;
+      // A gesture in progress ends through IDropSource; a delivery already
+      // past its gesture is finalized now (a Read being served lands first).
+      for (auto& delivery : link->deliveries) delivery->Abort();
       result->Success();
       return;
     }
@@ -242,39 +317,51 @@ struct ExplorerExportBridge::Impl {
       result->Error("drag_files", "拖出描述符无效；请刷新后重新选择");
       return;
     }
-    if (active.exchange(true)) {
+    if (link->active.exchange(true)) {
       result->Error("drag_busy", "已有一次Explorer拖出正在进行");
       return;
     }
-    cancel_requested = false;
+    link->cancel_requested = false;
     hspterm::VirtualDragReport report;
     hspterm::VirtualDragResult outcome;
+    std::shared_ptr<hspterm::VirtualDelivery> delivery;
     try {
       // Flutter may still hold the mouse capture from the pointer-down; OLE's
       // drag loop needs raw mouse input.
       ReleaseCapture();
+      // Blocks only for the gesture. Explorer pulls the streams afterwards;
+      // the delivery stays alive (deliveries) and reports through Finished.
       outcome = hspterm::RunVirtualFileDrag(
           files,
-          [this](uint32_t index, uint32_t stream, std::wstring& error) {
-            return Open(index, stream, error);
+          [link](uint32_t index, uint32_t stream, std::wstring& error) {
+            return Open(link, index, stream, error);
           },
-          [this](uint32_t stream, uint32_t index, uint64_t offset, uint32_t length,
+          [link](uint32_t stream, uint32_t index, uint64_t offset, uint32_t length,
                  std::vector<unsigned char>& bytes, std::wstring& error) {
-            return Read(stream, index, offset, length, bytes, error);
+            return Read(link, stream, index, offset, length, bytes, error);
           },
-          [this](uint32_t stream, uint32_t index) { Close(stream, index); },
-          [this] { return cancel_requested.load(); },
-          [this](const hspterm::VirtualDragReport& report) { Finished(report); },
-          report);
+          [link](uint32_t stream, uint32_t index) { Close(link, stream, index); },
+          [link] { return link->cancel_requested.load(); },
+          [link](const hspterm::VirtualDragTrace& record) { Trace(link, record); },
+          [link](const hspterm::VirtualDragReport& report) { Finished(link, report); },
+          report, delivery);
     } catch (...) {
       outcome = hspterm::VirtualDragResult::Failed;
     }
-    active = false;
-    if (!alive.load()) return;  // The engine went away during the modal loop.
+    link->active = false;
+    if (!link->alive.load()) {
+      // The engine went away during the modal loop: end the delivery now so
+      // its callbacks never reach a dead channel (nothing can be reported).
+      if (delivery) delivery->Abort();
+      return;
+    }
+    if (delivery) link->deliveries.push_back(std::move(delivery));
     if (outcome == hspterm::VirtualDragResult::Failed) {
       result->Error("drag_failed", "Windows未能开始或完成拖动；请重试或改用下载");
       return;
     }
+    // The gesture result only: `finished` arrives later, when the shell is
+    // done pulling (or never pulled within the bound).
     result->Success(Value(Map{
         {Value("dropped"), Value(report.dropped)},
         {Value("copied"), Value(report.effect == DROPEFFECT_COPY)},

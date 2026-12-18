@@ -49,6 +49,7 @@ class SettingsPage extends StatefulWidget {
     this.terminalPreferencesBuilder,
     this.touchKeybarSettingsBuilder,
     this.uiScaleSettingsBuilder,
+    this.quickCommandsSettingsBuilder,
     this.diagnosticsBuilder,
     this.backupSettingsBuilder,
     this.appearanceSettingsBuilder,
@@ -71,6 +72,9 @@ class SettingsPage extends StatefulWidget {
 
   /// Android touch shell: the interface scale (six steps, device-local).
   final WidgetBuilder? uiScaleSettingsBuilder;
+
+  /// Desktop: the quick-command area (show, position, layout, manager).
+  final WidgetBuilder? quickCommandsSettingsBuilder;
   final WidgetBuilder? diagnosticsBuilder;
   final WidgetBuilder? backupSettingsBuilder;
   final WidgetBuilder? appearanceSettingsBuilder;
@@ -266,6 +270,11 @@ class SettingsPageState extends State<SettingsPage> {
       if (touchShell)
         widget.touchKeybarSettingsBuilder?.call(context) ??
             toggle('软键盘收起时隐藏快捷键条', '默认开启；关闭后快捷键条常驻在终端底部。'),
+      // Desktop only: the quick-command area under the terminal.
+      if (!touchShell && widget.quickCommandsSettingsBuilder != null) ...[
+        widget.quickCommandsSettingsBuilder!(context),
+        const SizedBox(height: 14),
+      ],
       if (widget.terminalPreferencesBuilder != null)
         widget.terminalPreferencesBuilder!(context)
       else ...[
@@ -482,8 +491,8 @@ class SettingsPageState extends State<SettingsPage> {
           ),
         ),
         toggle(
-          '设备便捷解锁',
-          'Windows DPAPI / Android Keystore，不能替代数据加密',
+          '信任本机 · 每次启动自动解锁',
+          '正式版：Windows DPAPI / Android Keystore 密封主密码，不能替代数据加密；原型不写入',
           initial: false,
         ),
         heading('配置同步'),

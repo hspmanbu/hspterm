@@ -48,6 +48,13 @@ class LocalFilesController extends ChangeNotifier {
   final bool prepare;
 
   List<LocalRoot> roots = const [];
+
+  /// The removable volumes mounted now (USB / OTG drives, SD cards), as last
+  /// enumerated — whatever the permission state, so the location menu can
+  /// show them as the way to the authorization before the grant. They are
+  /// roots of their own (browsable by path) once [storageAvailable] holds;
+  /// an unplugged drive leaves this list at the next enumeration.
+  List<LocalRoot> volumes = const [];
   LocalDirectory? directory;
   List<LocalEntry> entries = const [];
   bool loading = false, ready = false;
@@ -104,7 +111,17 @@ class LocalFilesController extends ChangeNotifier {
     await _ensurePrepared();
     try {
       access = await backend.allFilesAccess();
-      roots = List.unmodifiable(await backend.roots());
+      final roots = await backend.roots();
+      // Removable volumes come and go (a drive plugged in or pulled out):
+      // enumerated afresh every time. Under the grant they are browsable
+      // roots of their own; without it the menu offers them as the way to
+      // the authorization (see [locations]).
+      volumes = List.unmodifiable(await backend.volumes());
+      this.roots = List.unmodifiable([
+        ...roots,
+        for (final volume in volumes)
+          if (storageAvailable && !roots.any((r) => r.id == volume.id)) volume,
+      ]);
       _notify();
     } catch (error) {
       _fail('无法读取本地存储位置：${describe(error)}');
@@ -121,12 +138,16 @@ class LocalFilesController extends ChangeNotifier {
 
   /// What the panel's location menu lists: the app's own storage and the
   /// phone's storage, always — the latter as the entry to its authorization
-  /// where it is not granted yet — then every authorized directory. Desktop
-  /// has only the first.
+  /// where it is not granted yet — then every removable volume the device
+  /// has mounted (the same way in before the grant), then every authorized
+  /// directory. Desktop has only the first.
   List<LocalRoot> get locations {
     final result = <LocalRoot>[];
     for (final root in roots) {
-      if (root.kind != LocalRootKind.storage) result.add(root);
+      if (root.kind != LocalRootKind.storage &&
+          root.kind != LocalRootKind.volume) {
+        result.add(root);
+      }
     }
     if (androidSafSupported) {
       final index = result.isEmpty ? 0 : 1;
@@ -140,13 +161,23 @@ class LocalFilesController extends ChangeNotifier {
               path: access.root ?? '/storage/emulated/0',
             ),
       );
+      result.insertAll(index + 1, volumes);
     }
     return result;
   }
 
-  /// Whether "手机内部存储" can be browsed now (Android 11+ with the grant);
-  /// false means the panel sends the user to the authorization first.
+  /// Whether the phone's storage and the removable volumes can be browsed
+  /// now (Android 11+ with the grant); false means the panel sends the user
+  /// to the authorization first.
   bool get storageAvailable => androidSafSupported && access.granted;
+
+  /// Whether [root] is read by path under the grant and the grant is still
+  /// missing: the entry leads to the authorization, not to a listing.
+  bool needsStorageAccess(LocalRoot? root) =>
+      root != null &&
+      (root.kind == LocalRootKind.storage ||
+          root.kind == LocalRootKind.volume) &&
+      !storageAvailable;
 
   /// "去设置": opens the system page for Android 11+ "所有文件访问权限".
   /// The page is another activity, so the grant is picked up by [resumed]
@@ -164,21 +195,62 @@ class LocalFilesController extends ChangeNotifier {
   }
 
   /// The app returned to the foreground: the user may have turned
-  /// "所有文件访问权限" on (or off) in the system settings since. A new
-  /// grant opens the shared-storage root at once; a revoked one leaves
-  /// no trace of it in the roots and returns a panel inside it to the app
-  /// root. Nothing happens where the setting does not exist.
+  /// "所有文件访问权限" on (or off) in the system settings since, and a
+  /// drive may have been plugged in or pulled out. A new grant opens the
+  /// shared-storage root at once; a revoked one leaves no trace of it in the
+  /// roots and returns a panel inside it to the app root. A volume that is
+  /// gone leaves the locations, and a panel standing on it returns to the
+  /// app root. Nothing happens where the setting does not exist, beyond the
+  /// volumes.
   Future<void> resumed() async {
-    if (!ready || !access.supported) return;
+    if (!ready) return;
+    await syncVolumes();
+    if (!access.supported) return;
     final current = await backend.allFilesAccess();
     if (current.granted == access.granted) return;
     await refreshRoots();
     if (current.granted) {
       final storage = storageRoot;
       if (storage != null) await navigate(LocalDirectory(storage, ''));
-    } else if (directory?.root.kind == LocalRootKind.storage) {
+    } else if (needsStorageAccess(directory?.root)) {
       await navigate(LocalDirectory(backend.appRoot, ''), remember: false);
     }
+  }
+
+  /// Re-enumerates the removable volumes: a drive plugged in shows up in
+  /// the locations, one pulled out leaves them — and a panel standing on
+  /// the latter returns to the app root instead of failing on its next
+  /// listing. True when the set of volumes changed.
+  Future<bool> syncVolumes() async {
+    if (!ready || !androidSafSupported) return false;
+    List<LocalRoot> mounted;
+    try {
+      mounted = await backend.volumes();
+    } catch (error) {
+      _fail('无法读取可移动存储：${describe(error)}');
+      return false;
+    }
+    if (_sameRoots(mounted, volumes)) return false;
+    await refreshRoots();
+    final current = directory?.root;
+    if (current != null &&
+        current.kind == LocalRootKind.volume &&
+        !volumes.any((v) => v.id == current.id)) {
+      await navigate(LocalDirectory(backend.appRoot, ''), remember: false);
+    }
+    return true;
+  }
+
+  static bool _sameRoots(List<LocalRoot> a, List<LocalRoot> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].id != b[i].id ||
+          a[i].name != b[i].name ||
+          a[i].path != b[i].path) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /// Filesystem path "下载到本地文件" downloads into (the app root, which
@@ -254,6 +326,18 @@ class LocalFilesController extends ChangeNotifier {
       if (request != _request) return;
       entries = List.unmodifiable(listed);
     } catch (error) {
+      if (request != _request) return;
+      // A removable volume pulled out from under the panel (the drive left
+      // while the app was in front, so no resume saw it go): the listing
+      // fails on a path that is gone. The volumes are re-enumerated; when
+      // the volume really left, the panel is back in the app root and the
+      // missing directory is not reported.
+      if (target.root.kind == LocalRootKind.volume && await syncVolumes()) {
+        if (request == _request &&
+            directory?.root.kind != LocalRootKind.volume) {
+          return;
+        }
+      }
       if (request != _request) return;
       _fail('无法读取目录：${describe(error)}');
       return;
@@ -353,6 +437,12 @@ class LocalFilesController extends ChangeNotifier {
   Future<void> refresh() async {
     final current = directory;
     if (current == null) return;
+    // A removable volume may have been plugged in or pulled out while the
+    // app was in front: the listing below would only fail on a missing
+    // path, and a new drive should be in the menu.
+    if (await syncVolumes() && directory?.root.id != current.root.id) {
+      return;
+    }
     await navigate(current, remember: false);
   }
 

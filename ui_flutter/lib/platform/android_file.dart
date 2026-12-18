@@ -151,6 +151,49 @@ Future<AndroidTreeRoot?> pickAndroidTree() async {
 Future<void> releaseAndroidTree(String uri) =>
     androidFileChannel.invokeMethod<void>('releaseTree', {'tree': uri});
 
+/// A removable storage volume mounted now: a USB / OTG drive or a portable
+/// SD card. [path] is its mount point (`/storage/XXXX-XXXX`), [name] the
+/// description the system shows for it ("U 盘", the drive's label); only
+/// mounted volumes are reported, so an unplugged drive is gone from the
+/// list at once.
+class AndroidVolume {
+  const AndroidVolume({
+    required this.path,
+    required this.name,
+    required this.state,
+    required this.removable,
+  });
+  factory AndroidVolume.fromMap(Map<Object?, Object?> map) {
+    final path = map['path']! as String;
+    final name = (map['name'] as String?)?.trim() ?? '';
+    return AndroidVolume(
+      path: path,
+      // A volume the system gives no description keeps its mount point.
+      name: name.isEmpty ? path : name,
+      state: (map['state'] as String?) ?? '',
+      removable: map['removable'] == true,
+    );
+  }
+  final String path, name, state;
+  final bool removable;
+}
+
+/// Every removable volume mounted now (see [AndroidVolume]). Detection
+/// needs no permission; reading the files by path is the "所有文件访问权限"
+/// of [androidAllFilesAccess]. A report without a mount point is dropped.
+Future<List<AndroidVolume>> listAndroidVolumes() async {
+  final reports =
+      await androidFileChannel.invokeListMethod<Object?>('listVolumes') ??
+      const [];
+  return [
+    for (final report in reports)
+      if (report is Map<Object?, Object?> &&
+          report['path'] is String &&
+          (report['path'] as String).startsWith('/'))
+        AndroidVolume.fromMap(report),
+  ];
+}
+
 /// Android 11+ "所有文件访问权限" (`MANAGE_EXTERNAL_STORAGE`): the setting
 /// the "本地文件" panel sends the user to, which unlocks the shared-storage
 /// root and its first-level folders for direct file access — exactly the

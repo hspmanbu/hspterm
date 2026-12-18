@@ -311,6 +311,75 @@ void main() {
           isEmpty,
         );
 
+        // The gesture ended with effect COPY but Explorer never asked for a
+        // stream (the native side gave up after its bound): Cancelled, and
+        // the message names "never pulled" rather than "unread".
+        final unpulled = (await drag(
+          terminal,
+          '${source.path}/big.bin',
+          'big.bin',
+          folder: false,
+        )).task;
+        rust.beginExplorerDelivery(task: unpulled);
+        await rust.finishExplorerExport(
+          task: unpulled,
+          outcome: 'complete',
+          error: null,
+        );
+        final unpulledRow = await waitTask(
+          unpulled,
+          (t) => t.state != 'Running',
+        );
+        expect(unpulledRow.state, 'Cancelled');
+        expect(unpulledRow.error, contains('未请求数据流'));
+
+        // The gesture (drop effect) having returned does not close anything:
+        // streams open and read afterwards, and only EOF makes it Complete.
+        final late = (await drag(
+          terminal,
+          '${source.path}/big.bin',
+          'big.bin',
+          folder: false,
+        )).task;
+        rust.beginExplorerDelivery(task: late);
+        final lateStream = await rust.openExplorerStream(task: late, node: 0);
+        expect(
+          (await rust.listTransferTasks())
+              .singleWhere((t) => t.id == late)
+              .state,
+          'Running',
+          reason: 'the delivery outlives the gesture until the shell is done',
+        );
+        expect(await drain(lateStream, 200000), bytes);
+        await rust.closeExplorerStream(stream: lateStream);
+        await rust.finishExplorerExport(
+          task: late,
+          outcome: 'complete',
+          error: null,
+        );
+        final lateRow = await waitTask(late, (t) => t.state != 'Running');
+        expect(lateRow.state, 'Complete');
+        expect(lateRow.acknowledged, 200000);
+
+        // A stream opened after the gesture but never read: Cancelled with
+        // the "opened, not read" wording.
+        final idle = (await drag(
+          terminal,
+          '${source.path}/big.bin',
+          'big.bin',
+          folder: false,
+        )).task;
+        rust.beginExplorerDelivery(task: idle);
+        await rust.openExplorerStream(task: idle, node: 0);
+        await rust.finishExplorerExport(
+          task: idle,
+          outcome: 'complete',
+          error: null,
+        );
+        final idleRow = await waitTask(idle, (t) => t.state != 'Running');
+        expect(idleRow.state, 'Cancelled');
+        expect(idleRow.error, contains('打开数据流后未读取'));
+
         // The session going away fails the delivery instead of hanging reads.
         final disconnected = (await drag(
           terminal,

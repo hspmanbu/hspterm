@@ -11,6 +11,7 @@ import 'package:hspterm/src/rust/transfers.dart';
 import 'package:hspterm/terminal/controller.dart';
 import 'package:hspterm/terminal/view.dart';
 import 'package:hspterm/workbench/clipboard_file.dart';
+import 'package:hspterm/workbench/image_upload_task.dart';
 import 'package:hspterm/workbench/model.dart';
 import 'package:hspterm/workbench/queue.dart';
 import 'package:hspterm/workbench/queue_groups.dart';
@@ -938,6 +939,80 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     model.dispose();
   });
+
+  testWidgets(
+    '图片上传完成 → 定位文件 goes through the task session\'s SFTP panel; the local copy is a separate tool',
+    (tester) async {
+      final source = session('Files', 1, 4),
+          other = session('Other', 2, 7, host: 'host-other');
+      final model = PasteQueueModel([source, other])
+        ..selected = source
+        ..allTasks = true;
+      final task = ImageUploadTask('Files', 'Files', hostId: 'host-fixture')
+        ..path = '/tmp/private/clipboard.png'
+        ..localPath = '/nonexistent/hspterm-clipboard-image-x/clipboard.png'
+        ..ended = true;
+      model.imageUploads.add(task);
+      model.imageUploadRevision.value++;
+      await pumpQueue(tester, model);
+      await tester.pumpAndSettle();
+      // "定位文件" is the SFTP locate of the uploaded remote file; the kept
+      // local copy has its own reveal tool.
+      expect(find.byTooltip('定位文件'), findsOneWidget);
+      expect(find.byTooltip('打开本地位置'), findsOneWidget);
+      await tester.tap(find.byTooltip('定位文件'));
+      await tester.pumpAndSettle();
+      expect(model.locates, ['Files:/tmp/private/clipboard.png']);
+      // The original tab is gone: the same saved host's other connected tab
+      // locates it; a tab of another host is never used.
+      model.locates.clear();
+      final twin = session('Twin', 3, 1, host: 'host-fixture');
+      final reconnected = PasteQueueModel([twin, other])
+        ..selected = other
+        ..allTasks = true;
+      reconnected.imageUploads.add(task);
+      reconnected.imageUploadRevision.value++;
+      await pumpQueue(tester, reconnected);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('定位文件'));
+      await tester.pumpAndSettle();
+      expect(reconnected.locates, ['Twin:/tmp/private/clipboard.png']);
+      // No connected tab of that host: nothing is located, nothing connects.
+      reconnected.locates.clear();
+      final offline = PasteQueueModel([other])
+        ..selected = other
+        ..allTasks = true;
+      offline.imageUploads.add(task);
+      offline.imageUploadRevision.value++;
+      await pumpQueue(tester, offline);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('定位文件'));
+      await tester.pumpAndSettle();
+      expect(offline.locates, isEmpty);
+      // The error notice names the reason; nothing was located or connected.
+      expect(find.textContaining('请先手动连接原主机，再定位已上传的图片'), findsOneWidget);
+      // A task still uploading has nothing to locate.
+      final running = ImageUploadTask(
+        source.id,
+        'Files',
+        hostId: 'host-fixture',
+      )..path = '/tmp/private/partial.png';
+      final active = PasteQueueModel([source])
+        ..selected = source
+        ..allTasks = true;
+      active.imageUploads.add(running);
+      active.imageUploadRevision.value++;
+      await pumpQueue(tester, active);
+      // The running tile animates its progress bar; a settle would never end.
+      await tester.pump();
+      expect(find.byTooltip('定位文件'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      model.dispose();
+      reconnected.dispose();
+      offline.dispose();
+      active.dispose();
+    },
+  );
 
   testWidgets(
     '删除已上传文件 works on a selection; a refused destination keeps its record',

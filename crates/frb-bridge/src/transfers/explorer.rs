@@ -97,8 +97,24 @@ pub(super) struct Ending {
     pub cancel_requested: bool,
     pub interrupted: Option<String>,
     pub complete: bool,
+    /// Streams the shell ever asked for (`open_stream` successes). Zero means
+    /// it accepted the drop (or not) but never pulled a single byte.
+    pub opened_streams: u32,
+    /// Bytes the engine itself acknowledged (every node's highest offset).
+    pub acknowledged: u64,
 }
 const OUTCOMES: [&str; 3] = ["complete", "cancelled", "failed"];
+/// Why a not-fully-read delivery stopped, from the engine's own observations:
+/// no stream request at all, streams but no bytes, or bytes then a stop.
+pub(super) fn unread_reason(opened_streams: u32, acknowledged: u64) -> &'static str {
+    if opened_streams == 0 {
+        "资源管理器未请求数据流；目标文件由资源管理器管理"
+    } else if acknowledged == 0 {
+        "资源管理器打开数据流后未读取；目标文件由资源管理器管理"
+    } else {
+        "资源管理器未取完全部数据；目标文件由资源管理器管理"
+    }
+}
 pub(super) fn finalize(ending: &Ending) -> Result<(State, Option<String>)> {
     if !OUTCOMES.contains(&ending.outcome) {
         bail!("未知的Explorer交付结果");
@@ -122,16 +138,29 @@ pub(super) fn finalize(ending: &Ending) -> Result<(State, Option<String>)> {
         ("complete", true) => (State::Complete, None),
         ("complete", false) => (
             State::Cancelled,
-            Some("资源管理器未取完全部数据；目标文件由资源管理器管理".into()),
+            Some(unread_reason(ending.opened_streams, ending.acknowledged).into()),
         ),
         ("failed", _) => (
             State::Failed,
             Some("资源管理器未能读取全部数据；请在资源管理器窗口查看错误".into()),
         ),
-        _ => (
+        // Not dropped at all and nothing pulled: nothing was ever offered.
+        ("cancelled", false) if ending.opened_streams == 0 => (
             State::Cancelled,
             Some("未放置到资源管理器或拖动已取消；未交付内容".into()),
         ),
+        // Dropped-then-cancelled or aborted mid-way: name what was read.
+        ("cancelled", false) => (
+            State::Cancelled,
+            Some(unread_reason(ending.opened_streams, ending.acknowledged).into()),
+        ),
+        // Every byte read although the shell's report said cancelled: the
+        // state follows the report, the message says the data did arrive.
+        ("cancelled", true) => (
+            State::Cancelled,
+            Some("拖动未放置或已取消；已读取数据的目标文件由资源管理器管理".into()),
+        ),
+        _ => bail!("未知的Explorer交付结果"),
     })
 }
 
@@ -155,6 +184,9 @@ struct DragData {
     discovered: u32,
     version: u64,
     started_delivery: bool,
+    /// Streams the shell asked for so far; the end message distinguishes
+    /// "never pulled" from "pulled but stopped".
+    streams_opened: u32,
 }
 struct Stream {
     node: usize,
@@ -294,6 +326,7 @@ pub(crate) fn enqueue(
             discovered: 0,
             version: 1,
             started_delivery: false,
+            streams_opened: 0,
         }),
         inventory: Mutex::new(None),
         descriptors: Mutex::new(None),
@@ -438,7 +471,8 @@ pub(crate) async fn inventory(task: String) -> Result<Vec<ExportDescriptor>> {
 }
 
 /// The native drag is starting. From here Explorer controls pacing; the task
-/// cannot be paused or resumed, only ended.
+/// cannot be paused or resumed, only ended. Streams open lazily on the
+/// shell's first Read, after the drop, so this only marks the phase.
 pub(crate) fn begin_delivery(task: String) -> Result<()> {
     let state = registry().lock();
     let job = find(&state, &task)?;
@@ -450,6 +484,13 @@ pub(crate) fn begin_delivery(task: String) -> Result<()> {
             }
             data.phase = Phase::Delivering;
             data.started_delivery = true;
+            drop(data);
+            crate::run_log::decision(
+                "explorer_export",
+                "delivery_begun",
+                job.connection.terminal_id,
+                job.connection.generation,
+            );
             Ok(())
         }
         Phase::Delivering => bail!("这次拖出已经在交付中"),
@@ -536,6 +577,10 @@ pub(crate) async fn open_stream(task: String, node: u32) -> Result<String> {
             file: Arc::new(tokio::sync::Mutex::new(file)),
         },
     );
+    {
+        let mut data = job.data.lock();
+        data.streams_opened = data.streams_opened.saturating_add(1);
+    }
     Ok(id)
 }
 
@@ -649,21 +694,24 @@ fn remove(job: &Arc<Drag>) {
 }
 
 /// Explorer released the data object (or never took it). The task ends here
-/// unless an explicit cancel already finalized it.
+/// unless an explicit cancel already finalized it. `outcome` comes from the
+/// shell's gesture/delivery report; the state still comes from the engine's
+/// own byte accounting (every file read to EOF), never from the effect.
 pub(crate) async fn finish(task: String, outcome: String, error: Option<String>) -> Result<()> {
     let job = find(&registry().lock(), &task)?;
     if job.data.lock().phase.ended() {
         return Ok(());
     }
     let retirement = retire(&job).await;
-    let ending = {
+    let (state, message, terminal, generation) = {
         let data = job.data.lock();
+        let acknowledged = job.delivered.lock().acknowledged();
         let complete = job
             .inventory
             .lock()
             .as_ref()
             .is_some_and(|plan| job.delivered.lock().files_done(plan).1);
-        Ending {
+        let ending = Ending {
             outcome: OUTCOMES
                 .iter()
                 .copied()
@@ -674,9 +722,29 @@ pub(crate) async fn finish(task: String, outcome: String, error: Option<String>)
             cancel_requested: data.cancel_requested,
             interrupted: data.interrupted.clone(),
             complete,
-        }
+            opened_streams: data.streams_opened,
+            acknowledged,
+        };
+        let (state, message) = finalize(&ending)?;
+        (
+            state,
+            message,
+            job.connection.terminal_id,
+            job.connection.generation,
+        )
     };
-    let (state, message) = finalize(&ending)?;
+    // Fixed words only: outcome and resulting state, no paths or names.
+    crate::run_log::decision(
+        "explorer_export",
+        match (outcome.as_str(), &state) {
+            ("complete", State::Complete) => "finished_complete",
+            ("complete", _) => "finished_unread",
+            ("failed", _) => "finished_failed",
+            _ => "finished_cancelled",
+        },
+        terminal,
+        generation,
+    );
     let discard = {
         let mut data = job.data.lock();
         data.phase = Phase::Ended(state);
@@ -722,6 +790,12 @@ pub(crate) async fn cancel(task: String) -> Result<()> {
     if !started {
         remove(&job);
     }
+    crate::run_log::decision(
+        "explorer_export",
+        "queue_cancelled",
+        job.connection.terminal_id,
+        job.connection.generation,
+    );
     Ok(())
 }
 
@@ -769,6 +843,12 @@ pub(super) async fn stop_terminal(terminal_id: u32) {
         if !started {
             remove(&job);
         }
+        crate::run_log::decision(
+            "explorer_export",
+            "session_interrupted",
+            job.connection.terminal_id,
+            job.connection.generation,
+        );
     }
 }
 
@@ -852,6 +932,8 @@ mod tests {
             cancel_requested: false,
             interrupted: None,
             complete: true,
+            opened_streams: 3,
+            acknowledged: 15,
         };
         assert_eq!(finalize(&complete).unwrap(), (State::Complete, None));
         let mut partial = complete.clone();
@@ -879,5 +961,77 @@ mod tests {
         let mut unknown = complete.clone();
         unknown.outcome = "dropped";
         assert!(finalize(&unknown).is_err());
+    }
+
+    /// The shell's drop effect is not the end of the story: a drop Explorer
+    /// accepted but never pulled from, one it opened streams for without
+    /// reading, and one it abandoned mid-file all end Cancelled with a
+    /// message that names what the engine itself observed. Only every file
+    /// read to EOF (complete) is ever Complete, whatever the effect said.
+    #[test]
+    fn unread_deliveries_name_what_the_shell_actually_did() {
+        let base = Ending {
+            outcome: "complete",
+            error: None,
+            retirement_failure: None,
+            cancel_requested: false,
+            interrupted: None,
+            complete: false,
+            opened_streams: 0,
+            acknowledged: 0,
+        };
+        // Dropped (effect COPY) but no stream was ever requested: the
+        // gesture reply alone would have called this a copy.
+        let (state, message) = finalize(&base).unwrap();
+        assert_eq!(state, State::Cancelled);
+        assert_eq!(
+            message.as_deref(),
+            Some("资源管理器未请求数据流；目标文件由资源管理器管理")
+        );
+        // Streams handed out, nothing read.
+        let mut opened = base.clone();
+        opened.opened_streams = 3;
+        assert_eq!(
+            finalize(&opened).unwrap().1.as_deref(),
+            Some("资源管理器打开数据流后未读取；目标文件由资源管理器管理")
+        );
+        // Partial bytes, then the shell stopped.
+        let mut partial = opened.clone();
+        partial.acknowledged = 4096;
+        assert_eq!(
+            finalize(&partial).unwrap().1.as_deref(),
+            Some("资源管理器未取完全部数据；目标文件由资源管理器管理")
+        );
+        // Not dropped at all keeps the plain "never placed" wording.
+        let mut not_dropped = base.clone();
+        not_dropped.outcome = "cancelled";
+        assert_eq!(
+            finalize(&not_dropped).unwrap().1.as_deref(),
+            Some("未放置到资源管理器或拖动已取消；未交付内容")
+        );
+        // Every byte read although the report says cancelled: the state
+        // follows the report, the message says the data did arrive.
+        let mut read_out = not_dropped;
+        read_out.complete = true;
+        read_out.opened_streams = 1;
+        read_out.acknowledged = 10;
+        assert_eq!(
+            finalize(&read_out).unwrap(),
+            (
+                State::Cancelled,
+                Some("拖动未放置或已取消；已读取数据的目标文件由资源管理器管理".into())
+            )
+        );
+        // Only the engine's "every file to EOF" plus the shell's COPY
+        // ever yields Complete; a partial one is Cancelled whatever else.
+        let mut dropped_complete = read_out;
+        dropped_complete.outcome = "complete";
+        assert_eq!(
+            finalize(&dropped_complete).unwrap(),
+            (State::Complete, None)
+        );
+        let mut read_out_failed = dropped_complete;
+        read_out_failed.outcome = "failed";
+        assert_eq!(finalize(&read_out_failed).unwrap().0, State::Failed);
     }
 }

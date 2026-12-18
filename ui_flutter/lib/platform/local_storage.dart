@@ -11,11 +11,12 @@ import 'android_file.dart';
 
 /// Where the "本地文件" panel may browse on Android: the app's own storage,
 /// the whole shared storage (Android 11+ "所有文件访问权限", read by path),
-/// plus the directories the user authorized through the Storage Access
-/// Framework (`ACTION_OPEN_DOCUMENT_TREE`, persisted grants) — the fallback
-/// when that permission is not granted, and the only way on Android 10 and
-/// below.
-enum LocalRootKind { app, storage, tree }
+/// a removable volume (a USB / OTG drive or an SD card, `/storage/XXXX-XXXX`,
+/// read by path under the same grant), plus the directories the user
+/// authorized through the Storage Access Framework
+/// (`ACTION_OPEN_DOCUMENT_TREE`, persisted grants) — the fallback when that
+/// permission is not granted, and the only way on Android 10 and below.
+enum LocalRootKind { app, storage, tree, volume }
 
 class LocalRoot {
   const LocalRoot({
@@ -31,9 +32,9 @@ class LocalRoot {
   /// The tree grant (`content://…/tree/…`) for [LocalRootKind.tree].
   final String? uri;
 
-  /// Filesystem path: always for the app root and the shared-storage root;
-  /// for a tree only when the provider exposes its volume by path
-  /// (internal/shared storage).
+  /// Filesystem path: always for the app root, the shared-storage root and a
+  /// removable volume; for a tree only when the provider exposes its volume
+  /// by path (internal/shared storage).
   final String? path;
 }
 
@@ -137,6 +138,16 @@ abstract class LocalStorageBackend {
   /// device has none (Android 10 and below).
   Future<bool> requestAllFilesAccess();
   Future<List<LocalRoot>> roots();
+
+  /// The removable storage volumes mounted now — a USB / OTG drive, a
+  /// portable SD card (`/storage/XXXX-XXXX`) — each a root of its own kind
+  /// [LocalRootKind.volume], detected whatever the permission state (best
+  /// effort where the system keeps the details private); empty where none
+  /// is mounted. [roots] includes them once they can be read by path (the
+  /// Android 11+ grant); before that the location menu offers them as the
+  /// way to the authorization.
+  Future<List<LocalRoot>> volumes();
+
   Future<LocalRoot?> pickRoot();
   Future<void> releaseRoot(LocalRoot root);
 
@@ -213,6 +224,10 @@ class MemoryLocalStorage implements LocalStorageBackend {
   }
   final _roots = <LocalRoot>[];
   final _entries = <String, List<LocalEntry>>{};
+
+  /// The removable volumes the prototype reports as mounted; a test plugs a
+  /// drive in by adding one and pulls it out by clearing the list.
+  List<LocalRoot> mountedVolumes = const [];
   @override
   LocalRoot get appRoot => _roots.first;
   @override
@@ -223,6 +238,8 @@ class MemoryLocalStorage implements LocalStorageBackend {
   Future<bool> requestAllFilesAccess() async => false;
   @override
   Future<List<LocalRoot>> roots() async => List.unmodifiable(_roots);
+  @override
+  Future<List<LocalRoot>> volumes() async => List.unmodifiable(mountedVolumes);
   @override
   Future<LocalRoot?> pickRoot() async => null;
   @override
@@ -387,6 +404,10 @@ class PlatformLocalStorage implements LocalStorageBackend {
   static const storageRootId = 'storage';
   static const storageRootName = '手机内部存储';
 
+  /// Root id prefix of a removable volume (`volume:/storage/XXXX-XXXX`): the
+  /// id is its path, which is also what the Kotlin side reports.
+  static const volumeRootIdPrefix = 'volume:';
+
   /// Name of the cache subdirectory uploads of URI-only documents copy
   /// through (`<cache>/local-upload`); cleared at every start.
   static const uploadCacheName = 'local-upload';
@@ -465,7 +486,9 @@ class PlatformLocalStorage implements LocalStorageBackend {
   /// With the permission granted, the shared-storage root covers every
   /// shared-storage tree the user may have authorized before, so the SAF
   /// trees step aside (their grants stay on record and return once the
-  /// permission is turned off). Without it, they are the way in.
+  /// permission is turned off). Without it, they are the way in. The
+  /// removable volumes ([volumes]) are roots of their own and are added by
+  /// the controller when they can be read by path (the grant).
   @override
   Future<List<LocalRoot>> roots() async {
     if (_appRoot == null) await prepare();
@@ -502,6 +525,25 @@ class PlatformLocalStorage implements LocalStorageBackend {
       uri: tree.uri,
       path: tree.path,
     );
+  }
+
+  /// The removable volumes the Kotlin side finds mounted now (`/storage/
+  /// XXXX-XXXX` with the name the system gives it), whatever the grant: the
+  /// controller decides whether they can be browsed by path (see
+  /// [LocalStorageBackend.volumes]). Other platforms have none.
+  @override
+  Future<List<LocalRoot>> volumes() async {
+    if (!androidSafSupported) return const [];
+    final volumes = await listAndroidVolumes();
+    return [
+      for (final volume in volumes)
+        LocalRoot(
+          id: '$volumeRootIdPrefix${volume.path}',
+          name: volume.name,
+          kind: LocalRootKind.volume,
+          path: volume.path,
+        ),
+    ];
   }
 
   @override

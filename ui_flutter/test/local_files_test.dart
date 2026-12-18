@@ -919,6 +919,150 @@ void main() {
       m.dispose();
     }),
   );
+
+  testWidgets(
+    'Android 11+: a mounted U 盘 is a location by its volume name that browses like the phone\'s storage; pulled out, it leaves the menu and the panel returns to the app root; without the grant it leads to the authorization',
+    (tester) => onAndroid(() async {
+      androidSafOverride = true;
+      addTearDown(() => androidSafOverride = null);
+      final backend = _AllFilesMemory();
+      addTearDown(() => backend.storage.deleteSync(recursive: true));
+      // The drive: a real directory the channel would report as mounted.
+      final usb = Directory.systemTemp.createTempSync('hspterm-usb-');
+      addTearDown(() => usb.deleteSync(recursive: true));
+      File('${usb.path}/notes.txt').writeAsStringSync('u');
+      Directory('${usb.path}/DCIM').createSync();
+      final volume = LocalRoot(
+        id: 'volume:${usb.path}',
+        name: 'U 盘 Kingston',
+        kind: LocalRootKind.volume,
+        path: usb.path,
+      );
+      backend.mountedVolumes = [volume];
+      final m = WorkbenchModel()..demo();
+      m.localStore = LocalFilesController(backend: backend);
+      await mount(tester, m);
+      expect(m.localStore.volumes.map((v) => v.name), ['U 盘 Kingston']);
+      // Without the grant the drive is listed like the phone's storage —
+      // with the USB icon and 未授权 — and leads to the authorization.
+      await tester.tap(find.byKey(const ValueKey('local-roots')));
+      await tester.pumpAndSettle();
+      expect(find.text('U 盘 Kingston'), findsOneWidget);
+      expect(find.text('未授权'), findsNWidgets(2));
+      expect(
+        find.descendant(
+          of: find.byKey(ValueKey('local-location-${volume.id}')),
+          matching: find.byIcon(Icons.usb),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('U 盘 Kingston'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('local-storage-access-dialog')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('local-storage-access-cancel')),
+      );
+      await tester.pumpAndSettle();
+      expect(m.localStore.directory?.root.kind, LocalRootKind.app);
+      // The user turned the permission on and came back: the phone's
+      // storage opened; the drive is a browsable location now.
+      backend.access = AllFilesAccess(
+        supported: true,
+        granted: true,
+        root: backend.storage.path,
+      );
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(m.localStore.directory?.root.kind, LocalRootKind.storage);
+      await tester.tap(find.byKey(const ValueKey('local-roots')));
+      await tester.pumpAndSettle();
+      expect(find.text('未授权'), findsNothing);
+      await tester.tap(find.text('U 盘 Kingston'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('local-storage-access-dialog')),
+        findsNothing,
+      );
+      expect(m.localStore.directory?.root.kind, LocalRootKind.volume);
+      expect(m.localStore.directory?.path, usb.path);
+      expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('local-current-root')))
+            .data,
+        'U 盘 Kingston',
+      );
+      expect(
+        tester
+            .widget<Text>(
+              find.byKey(const ValueKey('local-breadcrumb-root-name')),
+            )
+            .data,
+        '/U 盘 Kingston',
+      );
+      expect(row('notes.txt'), findsOneWidget);
+      expect(row('DCIM'), findsOneWidget);
+      // The drive's own folders open like any other.
+      await tester.tapAt(
+        rowPoint(tester, row('DCIM')),
+        kind: PointerDeviceKind.touch,
+      );
+      await tester.pumpAndSettle();
+      expect(m.localStore.directory?.displayPath, '/U 盘 Kingston/DCIM');
+      expect(m.localStore.directory?.path, '${usb.path}/DCIM');
+      // The download-location picker offers the drive too, and returns it.
+      final picked = showLocalDirectoryPicker(
+        tester.element(find.byType(LocalFilesPanel)),
+        model: m,
+      );
+      await tester.pumpAndSettle();
+      Finder inDialog(String key) => find.descendant(
+        of: find.byKey(const ValueKey('local-directory-picker')),
+        matching: find.byKey(ValueKey(key)),
+      );
+      await tester.tap(inDialog('local-roots'));
+      await tester.pumpAndSettle();
+      // The drive is the dialog's start (the panel stood in its DCIM), so
+      // its entry is the current one; the breadcrumb root goes to the
+      // drive's top.
+      await tester.tapAt(const Offset(380, 590), kind: PointerDeviceKind.touch);
+      await tester.pumpAndSettle();
+      await tester.tap(inDialog('local-breadcrumb-root'));
+      await tester.pumpAndSettle();
+      expect(find.text('保存到：${usb.path}'), findsOneWidget);
+      expect(
+        inDialog('local-file-notes.txt'),
+        findsOneWidget,
+        reason: "the dialog's own list at the drive's top",
+      );
+      await tester.tap(find.byKey(const ValueKey('local-picker-confirm')));
+      await tester.pumpAndSettle();
+      final result = await picked;
+      expect(result?.root.kind, LocalRootKind.volume);
+      expect(result?.path, usb.path);
+      // Pulled out while the app was away: back in front, the drive is gone
+      // from the menu and the panel is back in the app root, no error shown.
+      backend.mountedVolumes = [];
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(m.localStore.volumes, isEmpty);
+      expect(m.localStore.directory?.root.kind, LocalRootKind.app);
+      expect(find.byKey(const ValueKey('local-files-error')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('local-roots')));
+      await tester.pumpAndSettle();
+      expect(find.text('U 盘 Kingston'), findsNothing);
+      expect(find.text('手机内部存储'), findsOneWidget);
+      await tester.tapAt(const Offset(380, 590), kind: PointerDeviceKind.touch);
+      await tester.pumpAndSettle();
+      expect(find.text('手机内部存储'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
   testWidgets(
     'Android: column widths resize from the boundary zone or a handle, 列设置 adjusts them, and they are remembered under 本地',
     (tester) => onAndroid(() async {

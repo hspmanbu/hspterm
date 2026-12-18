@@ -225,6 +225,23 @@ pub fn eligible_text(text: &str) -> bool {
         .any(|s| s.contains("://") && s.contains('@'))
 }
 
+/// A command the recorder may write: the privacy filter plus ASCII only.
+/// Any non-ASCII character (Chinese and other scripts) disqualifies — the
+/// user asked that Chinese input never enters history or suggestions.
+/// Unlike [eligible_text] this is deliberately not part of document
+/// validation: entries written before this rule stay loadable for merge,
+/// backup and the management page, they just never record again or
+/// become candidates.
+fn recordable_text(text: &str) -> bool {
+    text.is_ascii() && eligible_text(text)
+}
+
+/// Entry allowed into a suggestion index (the shared pool and the per-host
+/// index alike).
+fn suggestable_text(text: &str) -> bool {
+    text.is_ascii()
+}
+
 impl Document {
     fn decode(raw: &[u8]) -> Result<Self> {
         if raw.len() > MAX_BYTES {
@@ -450,6 +467,9 @@ impl<'a> HistoryRepository<'a> {
     }
     /// Bounded actor batch, one document read/atomic commit. Every item still
     /// requires the same trusted qualification and conservative secret filter.
+    /// A command containing any non-ASCII character (Chinese and other
+    /// scripts) is never written: the ASCII-only Readline mirror cannot
+    /// guarantee what such a line contained.
     pub fn record_qualified_batch(&mut self, host: &str, texts: &[&str]) -> Result<usize> {
         if texts.len() > 32 {
             return Err(HistoryError::Capacity);
@@ -462,7 +482,7 @@ impl<'a> HistoryRepository<'a> {
         let allowed: Vec<_> = texts
             .iter()
             .copied()
-            .filter(|text| eligible_text(text))
+            .filter(|text| recordable_text(text))
             .collect();
         if allowed.is_empty() {
             return Ok(0);
@@ -625,11 +645,19 @@ impl<'a> HistoryRepository<'a> {
     pub fn index(&mut self, host: &str) -> Result<HistoryIndex> {
         self.host(host)?;
         let mut document = self.read()?.1;
+        let entries = document
+            .hosts
+            .remove(host)
+            .unwrap_or_default()
+            .entries
+            .into_iter()
+            .filter(|entry| suggestable_text(&entry.text))
+            .collect();
         Ok(HistoryIndex {
             vault_scope: self.vault.instance_id().to_owned(),
             host_id: Some(host.to_owned()),
             enabled: document.enabled,
-            entries: document.hosts.remove(host).unwrap_or_default().entries,
+            entries,
         })
     }
     /// Shared pool for terminal suggestions: entries from every host, with
@@ -640,6 +668,9 @@ impl<'a> HistoryRepository<'a> {
         let mut merged: Vec<Entry> = Vec::new();
         for host in document.hosts.values() {
             for entry in &host.entries {
+                if !suggestable_text(&entry.text) {
+                    continue;
+                }
                 match merged
                     .iter_mut()
                     .find(|existing| existing.text == entry.text)
@@ -765,13 +796,14 @@ impl HistoryIndex {
         if vault_scope != self.vault_scope || host_id != self.host_id.as_deref() {
             return Err(HistoryError::Changed);
         }
-        if !self.enabled || input.is_empty() || !eligible_text(input) {
+        if !self.enabled || input.is_empty() || !recordable_text(input) {
             return Ok(vec![]);
         }
         let needle = Zeroizing::new(input.to_lowercase());
         let mut hits: Vec<_> = self
             .entries
             .iter()
+            .filter(|e| suggestable_text(&e.text))
             .filter_map(|e| {
                 let lower = Zeroizing::new(e.text.to_lowercase());
                 let index = lower.find(needle.as_str())?;
@@ -1116,6 +1148,72 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+    #[test]
+    fn non_ascii_commands_are_never_recorded_or_suggested_but_legacy_entries_stay_loadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ascii-history.vault");
+        let mut v = Vault::create(&path, b"synthetic-ascii-master").unwrap();
+        let a = host(&mut v);
+        let scope = v.instance_id().to_owned();
+        let mut repo = HistoryRepository::new(&mut v);
+        // Chinese (CJK ideographs), fullwidth punctuation, other scripts and
+        // a stray en dash: none is written, alone or inside a batch.
+        for text in [
+            "echo 中文",
+            "ls /数据/文件",
+            "echo '（完成）'",
+            "echo café",
+            "ls –l",
+            "grep '你好' log",
+        ] {
+            assert!(!repo.record_qualified(&a.id, text).unwrap(), "{text}");
+        }
+        assert_eq!(
+            repo.record_qualified_batch(&a.id, &["git status", "echo 中文", "ls", "echo ok"])
+                .unwrap(),
+            3
+        );
+        // A prefix with non-ASCII text never matches anything either.
+        assert!(repo.candidates(&a.id, "中", 20).unwrap().is_empty());
+        assert!(
+            repo.record_qualified(&a.id, "echo ok").unwrap(),
+            "ASCII commands keep recording"
+        );
+        // Entries written before this rule: the document still validates,
+        // merges and re-encodes; the management search still lists and
+        // deletes them; they never record again nor become candidates on
+        // either index.
+        let mut legacy = Document::decode(&repo.export_payload().unwrap()).unwrap();
+        add(&mut legacy, &a.id, "echo 遗留命令", A);
+        add(&mut legacy, &a.id, "printf '历史'", B);
+        legacy.validate().unwrap();
+        repo.merge_payload(&legacy.encode().unwrap()).unwrap();
+        assert_eq!(repo.search_commands("", Some(&a.id), 100).unwrap().len(), 5);
+        assert!(!repo.record_qualified(&a.id, "echo 遗留命令").unwrap());
+        let hits = repo.candidates(&a.id, "echo", 20).unwrap();
+        assert_eq!(
+            hits.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            ["echo ok"]
+        );
+        let global = repo.index_all().unwrap();
+        let hits = global.candidates(&scope, None, "e", 20).unwrap();
+        assert_eq!(
+            hits.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            ["echo ok"]
+        );
+        assert!(
+            global
+                .candidates(&scope, None, "遗留", 20)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            repo.delete_commands(Some(&a.id), &["echo 遗留命令"])
+                .unwrap(),
+            1
+        );
+        assert_eq!(repo.search_commands("", Some(&a.id), 100).unwrap().len(), 4);
     }
     #[test]
     fn failed_publication_future_format_and_bad_merge_preserve_payload_and_writer() {

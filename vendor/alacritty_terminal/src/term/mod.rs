@@ -325,6 +325,11 @@ pub struct Term<T> {
     notification_wrap: bool,
     #[cfg(feature = "hspterm-history")]
     command_output_start: Option<(u64, usize)>,
+    /// hspterm: the PTY is a tmux client, whose own alternate screen lasts for
+    /// the whole attachment. Private shell-integration packets then stay
+    /// admissible inside the alternate screen (see `shell_integration`).
+    #[cfg(feature = "hspterm-history")]
+    hspterm_integration_in_alt_screen: bool,
 
     /// Currently inactive keyboard mode stack.
     inactive_keyboard_mode_stack: Vec<KeyboardModes>,
@@ -445,6 +450,8 @@ impl<T> Term<T> {
             notification_wrap: false,
             #[cfg(feature = "hspterm-history")]
             command_output_start: None,
+            #[cfg(feature = "hspterm-history")]
+            hspterm_integration_in_alt_screen: false,
             active_charset: Default::default(),
             vi_mode_cursor: Default::default(),
             cursor_style: Default::default(),
@@ -689,6 +696,14 @@ impl<T> Term<T> {
     #[cfg(feature = "hspterm-history")]
     pub fn grids_mut(&mut self) -> (&mut Grid<Cell>, &mut Grid<Cell>) {
         (&mut self.grid, &mut self.inactive_grid)
+    }
+    /// hspterm: a tmux client keeps this terminal in tmux's own alternate
+    /// screen for the whole attachment, so private shell-integration packets
+    /// arriving there are still the pane helper's (carried through tmux's
+    /// passthrough) and must not be dropped as "inside a TUI".
+    #[cfg(feature = "hspterm-history")]
+    pub fn hspterm_set_integration_in_alt_screen(&mut self, allowed: bool) {
+        self.hspterm_integration_in_alt_screen = allowed;
     }
 
 
@@ -2034,7 +2049,14 @@ impl<T: EventListener> Handler for Term<T> {
     }
 
     fn shell_integration(&mut self, parts: &[&[u8]]) {
-        let payload = if self.mode.contains(TermMode::ALT_SCREEN) || parts.len() != 7 ||
+        // A tmux client lives in tmux's own alternate screen; its pane
+        // helper's packets (tmux passthrough) stay admissible there.
+        #[cfg(feature = "hspterm-history")]
+        let alt_screen = self.mode.contains(TermMode::ALT_SCREEN)
+            && !self.hspterm_integration_in_alt_screen;
+        #[cfg(not(feature = "hspterm-history"))]
+        let alt_screen = self.mode.contains(TermMode::ALT_SCREEN);
+        let payload = if alt_screen || parts.len() != 7 ||
             parts.iter().map(|part| part.len()).sum::<usize>() > 8346 {
             None
         } else {

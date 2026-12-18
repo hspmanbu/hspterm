@@ -1606,4 +1606,143 @@ void main() {
       }
     }),
   );
+
+  testWidgets(
+    'Android: a dialog closing over the workbench returns neither focus nor keyboard; the workbench\'s own focus requests stay quiet',
+    (tester) => onAndroid(() async {
+      b = TouchBackend();
+      c = TerminalController(b);
+      await c.start();
+      c.phase = 'Connected';
+      c.generation = 1;
+      c.applyFrame(fixture(line: 'hello-world'));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Column(
+              children: [
+                Row(
+                  children: [
+                    TextButton(
+                      key: const ValueKey('open-field-dialog'),
+                      onPressed: () => showDialog<void>(
+                        context: view.currentContext!,
+                        builder: (dialogContext) => AlertDialog(
+                          content: TextField(
+                            autofocus: true,
+                            controller: TextEditingController(),
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(dialogContext),
+                              child: const Text('close-field'),
+                            ),
+                          ],
+                        ),
+                      ),
+                      child: const Text('field'),
+                    ),
+                    TextButton(
+                      key: const ValueKey('open-plain-dialog'),
+                      onPressed: () => showDialog<void>(
+                        context: view.currentContext!,
+                        builder: (dialogContext) => AlertDialog(
+                          content: const Text('plain'),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(dialogContext),
+                              child: const Text('close-plain'),
+                            ),
+                          ],
+                        ),
+                      ),
+                      child: const Text('plain'),
+                    ),
+                  ],
+                ),
+                Expanded(
+                  child: TerminalView(key: view, controller: c),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      try {
+        int shows() => keyboardShows(tester);
+        final node = tester
+            .widget<Focus>(
+              find
+                  .descendant(
+                    of: find.byType(TerminalView),
+                    matching: find.byType(Focus),
+                  )
+                  .first,
+            )
+            .focusNode!;
+        // The workbench's own request (a tab switch, a new session) is
+        // granted but raises nothing: on the touch shell only a tap does.
+        view.currentState!.focusTerminal();
+        await tester.pumpAndSettle();
+        expect(node.hasFocus, isTrue);
+        expect(shows(), 0);
+        Offset tapCell() {
+          final cell = view.currentState!.cellSize;
+          return tester.getTopLeft(find.byType(TerminalView)) +
+              Offset(2 * cell.width + 2, cell.height / 2);
+        }
+
+        Future<void> tapTerminal() async {
+          await tester.tapAt(tapCell(), kind: _touch);
+          await tester.pumpAndSettle();
+        }
+
+        await tapTerminal();
+        final raised = shows();
+        expect(raised, 1);
+        // A dialog with a text field: the field takes the focus and the
+        // keyboard; closing it hands the focus back to the scope's last
+        // focused node — this terminal — which refuses it.
+        await tester.tap(find.byKey(const ValueKey('open-field-dialog')));
+        await tester.pumpAndSettle();
+        expect(node.hasFocus, isFalse);
+        expect(
+          shows(),
+          greaterThan(raised),
+          reason: 'the field shows the keyboard',
+        );
+        final forField = shows();
+        await tester.tap(find.text('close-field'));
+        await tester.pumpAndSettle();
+        expect(find.text('close-field'), findsNothing);
+        expect(node.hasFocus, isFalse, reason: 'the focus must not come back');
+        expect(shows(), forField, reason: 'the keyboard must not come back');
+        // A dialog without a field: the same on both counts.
+        await tester.tap(find.byKey(const ValueKey('open-plain-dialog')));
+        await tester.pumpAndSettle();
+        expect(node.hasFocus, isFalse);
+        await tester.tap(find.text('close-plain'));
+        await tester.pumpAndSettle();
+        expect(node.hasFocus, isFalse);
+        expect(shows(), forField);
+        // A second dialog after the refused restore lands nowhere as well:
+        // the terminal left the scope's history with the first refusal.
+        await tester.tap(find.byKey(const ValueKey('open-plain-dialog')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('close-plain'));
+        await tester.pumpAndSettle();
+        expect(node.hasFocus, isFalse);
+        expect(shows(), forField);
+        // Only the tap brings the keyboard back.
+        await tapTerminal();
+        expect(shows(), forField + 1);
+        expect(node.hasFocus, isTrue);
+        expect(tester.testTextInput.isVisible, isTrue);
+        expect(b.keys, isEmpty);
+      } finally {
+        await unmount(tester);
+      }
+    }),
+  );
 }

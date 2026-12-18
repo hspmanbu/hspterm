@@ -288,6 +288,10 @@ pub struct Terminal {
     content_revision: u64,
     output_lines: u64,
     size_locked: bool,
+    /// This PTY is a tmux client: the alternate screen and mouse reporting
+    /// on it are tmux's own, not a TUI's. The private Readline proof then
+    /// relies on the helper's packets (through tmux passthrough) alone.
+    tmux_client: bool,
     user_colors: Option<preferences::Colors>,
     right_click_paste: bool,
     copy_on_selection: bool,
@@ -327,6 +331,7 @@ impl Terminal {
             content_revision: 0,
             output_lines: 0,
             size_locked: false,
+            tmux_client: false,
             user_colors: None,
             right_click_paste: false,
             copy_on_selection: false,
@@ -405,6 +410,7 @@ impl Terminal {
         self.events.0.lock().set_directory(None);
         self.events.0.lock().shell.invalidate();
         self.configure_integration(None);
+        self.set_tmux_client(false);
         self.events.0.lock().commands.invalidate();
         self.revision = self.revision.wrapping_add(1);
     }
@@ -416,6 +422,7 @@ impl Terminal {
         self.events.0.lock().set_directory(None);
         self.events.0.lock().shell.invalidate();
         self.configure_integration(None);
+        self.set_tmux_client(false);
         self.events.0.lock().commands.abort();
         self.content_revision = self.content_revision.wrapping_add(1);
         self.revision = self.revision.wrapping_add(1);
@@ -483,6 +490,19 @@ impl Terminal {
         let mut state = self.events.0.lock();
         state.integration = nonce.map(integration::State::new);
         state.submissions.clear();
+    }
+    /// Marks this PTY as a tmux client for the current connection. tmux keeps
+    /// the outer terminal in its own alternate screen with mouse reporting
+    /// on, so those two modes no longer mean "a TUI owns the input": the
+    /// helper's private packets (carried through tmux's passthrough) are the
+    /// only proof, and a TUI started inside a pane still revokes it through
+    /// the helper's execution report before that program runs.
+    pub fn set_tmux_client(&mut self, enabled: bool) {
+        self.tmux_client = enabled;
+        self.term.hspterm_set_integration_in_alt_screen(enabled);
+    }
+    pub fn tmux_client(&self) -> bool {
+        self.tmux_client
     }
     pub fn invalidate_integration(&self) {
         if let Some(state) = &mut self.events.0.lock().integration {
@@ -626,9 +646,14 @@ impl Terminal {
         }
     }
     fn integration_mode_safe(&self) -> bool {
-        !self.term.mode().intersects(
-            TermMode::ALT_SCREEN | TermMode::MOUSE_MODE | TermMode::KITTY_KEYBOARD_PROTOCOL,
-        ) && self.term.modify_other_keys() == 0
+        // Outside a tmux client the alternate screen and mouse reporting are
+        // a TUI's; inside one they are tmux's own for the whole attachment.
+        let unsafe_modes = if self.tmux_client {
+            TermMode::KITTY_KEYBOARD_PROTOCOL
+        } else {
+            TermMode::ALT_SCREEN | TermMode::MOUSE_MODE | TermMode::KITTY_KEYBOARD_PROTOCOL
+        };
+        !self.term.mode().intersects(unsafe_modes) && self.term.modify_other_keys() == 0
     }
 
     pub fn shell_context(&self) -> ShellContext {
@@ -1539,5 +1564,54 @@ mod tests {
         t.feed(b"\r\x1b]8;;https://x.invalid\x1b\\same\x1b]8;;\x1b\\")
             .unwrap();
         assert_ne!(plain.rows, t.frame_fingerprint().rows);
+    }
+
+    #[test]
+    fn tmux_client_keeps_the_private_proof_in_tmux_own_modes_only() {
+        let nonce = "a".repeat(64);
+        let packet = |prompt: u32, kind: &str| {
+            format!("\x1b]777;hspterm;HSP1;{nonce};{prompt};{kind};0;0;\x1b\\")
+        };
+        let tmux_modes = b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+        let mut t = term();
+        t.configure_integration(integration::Nonce::parse(nonce.clone()));
+        // An ordinary shell: the alternate screen and mouse reporting are a
+        // TUI's; the packet is dropped and the proof stays revoked.
+        t.feed(tmux_modes).unwrap();
+        t.feed(packet(1, "R").as_bytes()).unwrap();
+        assert_eq!(t.integration_status(), "TerminalMode");
+        assert!(t.integration_input().is_none());
+        // A tmux client: those modes are tmux's own. The pane helper's
+        // packet (carried through tmux passthrough) arms the proof and typed
+        // input keeps it exact.
+        t.set_tmux_client(true);
+        t.feed(packet(2, "R").as_bytes()).unwrap();
+        assert_eq!(t.integration_status(), "Ready");
+        t.observe_integration_text(b"ls");
+        assert_eq!(
+            t.integration_input().map(|(_, text)| text.to_string()),
+            Some("ls".to_owned())
+        );
+        // A program's keyboard protocol is independent of tmux and revokes.
+        t.feed(b"\x1b[>1u").unwrap();
+        assert_eq!(t.integration_status(), "TerminalMode");
+        t.feed(b"\x1b[<u").unwrap();
+        t.feed(packet(3, "R").as_bytes()).unwrap();
+        assert_eq!(t.integration_status(), "Ready");
+        // The helper's execution report still ends the proof inside tmux
+        // before a pane program runs.
+        t.feed(packet(3, "B").as_bytes()).unwrap();
+        assert_eq!(t.integration_status(), "InputStateUnknown");
+        // Back in a plain shell the modes mean a TUI again.
+        t.feed(b"\x1b[?1049l\x1b[?1002l\x1b[?1000l\x1b[?1006l")
+            .unwrap();
+        t.set_tmux_client(false);
+        t.feed(packet(4, "R").as_bytes()).unwrap();
+        assert_eq!(t.integration_status(), "Ready");
+        t.feed(b"\x1b[?1049h").unwrap();
+        assert_eq!(t.integration_status(), "TerminalMode");
+        // A new connection generation never inherits the tmux marker.
+        t.begin_new_generation();
+        assert!(!t.tmux_client());
     }
 }

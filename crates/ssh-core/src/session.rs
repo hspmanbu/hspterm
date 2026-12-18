@@ -920,6 +920,9 @@ async fn run(
                                 if receipt.tmux.is_some() {
                                     term.set_size_locked(false);
                                 }
+                                // A tmux client's alternate screen and mouse
+                                // modes are tmux's own for the whole attachment.
+                                term.set_tmux_client(receipt.tmux.is_some());
                                 let result = term.resize(size);
                                 term.configure_integration(conn.integration_nonce().and_then(
                                     |nonce| {
@@ -1266,6 +1269,8 @@ async fn run(
                         Ok(true) => {
                             {
                                 let mut term = terminal.lock();
+                                // begin_new_generation also drops the tmux client
+                                // marker: a plain shell's modes mean a TUI again.
                                 term.begin_new_generation();
                                 term.set_size_locked(false);
                                 term.configure_integration(conn.integration_nonce().and_then(

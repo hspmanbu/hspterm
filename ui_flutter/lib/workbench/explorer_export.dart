@@ -257,16 +257,36 @@ class ExplorerExportDelivery implements ExplorerDragSource {
 
   /// The shell let go. Final state is decided by the engine from delivered
   /// bytes; `errors` always record a failure instead of a silent end.
+  ///
+  /// `outcome` only classifies what the shell did: it accepted the drop and
+  /// performed COPY → `complete` (the engine downgrades it to Cancelled
+  /// unless every byte was read, i.e. until EOF). Never dropped or the queue
+  /// cancelled it → `cancelled`. A native bound running out (no pull, idle)
+  /// changes nothing here: the engine's byte accounting names the real state.
   Future<void> end(ExplorerDragReport report) async {
     _ended = true;
     final outcome = report.errors > 0
         ? 'failed'
-        : report.copied
+        : report.dropped &&
+              report.copied &&
+              report.end != ExplorerDragEnd.cancelled
         ? 'complete'
         : 'cancelled';
     final error = report.errors > 0
         ? '资源管理器未能完整读取数据（${report.errors} 次读取失败）；请在资源管理器窗口查看错误'
         : null;
+    ExplorerDragHost.trace(
+      ExplorerDragTrace(
+        stage: 'delivery_end',
+        stream: report.streams,
+        hr: report.endHr,
+        ms: report.firstReadMs,
+        durationMs: report.totalMs,
+        bytes: report.delivered.fold(0, (sum, bytes) => sum + bytes),
+        count: report.readCalls,
+        effect: report.effect,
+      ),
+    );
     Object? failure;
     for (final task in _tasks) {
       try {
@@ -355,40 +375,160 @@ class _ExportGesture {
   final List<DemoFile> files;
   final int? nativeId;
   final int generation;
+
+  /// Inventory and task registration started as soon as the pointer moved
+  /// past the slop inside the client, so the remote scan overlaps the gesture
+  /// instead of delaying DoDragDrop once the pointer crosses the window edge.
+  ExplorerExportDelivery? delivery;
+  Future<void>? preparation;
+
+  /// The button came back up before any handoff: whatever the preparation
+  /// registered is discarded, not reported.
+  bool discarded = false;
+}
+
+/// The primary pointer captured at mouse-down (mirrors the handoff's own
+/// lease) so preparation can start on the first drag-like move.
+class _Pressed {
+  _Pressed(this.pointer, this.origin, this.gesture);
+  final int pointer;
+  final Offset origin;
+  final _ExportGesture gesture;
+  bool preparing = false;
 }
 
 class _ExplorerExportDragState extends State<ExplorerExportDrag> {
-  Future<void> _export(_ExportGesture gesture, Offset at) async {
-    final model = widget.model;
-    final delivery = ExplorerExportDelivery(const LiveExplorerExportBackend());
-    var registered = false;
-    void check() {
-      final source = gesture.source;
-      if (gesture.lease.released ||
-          !mounted ||
-          model.isClosing ||
-          !model.sessions.contains(source) ||
-          !source.controller.connected ||
-          gesture.nativeId == null ||
-          source.controller.id != gesture.nativeId ||
-          source.controller.generation != gesture.generation) {
-        throw ExplorerExportCancelled();
-      }
+  _Pressed? _pressed;
+
+  @override
+  void dispose() {
+    _pressed = null;
+    super.dispose();
+  }
+
+  _ExportGesture? _capture(ExplorerDragLease lease) {
+    if (!(widget.canCapture?.call() ?? false)) return null;
+    final gesture = _ExportGesture(lease, widget.source, _selection());
+    _pressed = _Pressed(lease.pointer, lease.origin, gesture);
+    return gesture;
+  }
+
+  List<DemoFile> _selection() => widget
+      .selection()
+      .map(
+        (f) => DemoFile(
+          f.id,
+          f.name,
+          folder: f.folder,
+          symlink: f.symlink,
+          byteSize: f.byteSize,
+        ),
+      )
+      .toList(growable: false);
+
+  void _move(PointerEvent event) {
+    final pressed = _pressed;
+    if (pressed == null ||
+        pressed.preparing ||
+        pressed.pointer != event.pointer ||
+        (event.position - pressed.origin).distance < kTouchSlop) {
+      return;
+    }
+    pressed.preparing = true;
+    final gesture = pressed.gesture;
+    if (gesture.lease.released || gesture.lease.handedOff) return;
+    final preparation = _prepare(gesture);
+    // Errors surface when the pointer leaves (or are dropped with the
+    // gesture); this keeps the future observed in the meantime.
+    unawaited(preparation.then((_) {}, onError: (Object _) {}));
+  }
+
+  void _end(PointerEvent event) {
+    final pressed = _pressed;
+    if (pressed == null || pressed.pointer != event.pointer) return;
+    _pressed = null;
+    if (!pressed.preparing) return;
+    unawaited(_discard(pressed.gesture));
+  }
+
+  /// Registration and inventory for [gesture], once per gesture, tracked by
+  /// the model so application exit waits for it.
+  Future<void> _prepare(_ExportGesture gesture) {
+    return gesture.preparation ??= widget.model.runTransferSubmission(() async {
+      final delivery = gesture.delivery ??= ExplorerExportDelivery(
+        const LiveExplorerExportBackend(),
+      );
+      final watch = Stopwatch()..start();
       for (final file in gesture.files) {
-        if (!source.files.any(
-          (current) =>
-              current.id == file.id &&
-              current.name == file.name &&
-              current.folder == file.folder &&
-              !current.symlink,
-        )) {
-          throw StateError('拖出来源已改变，请重新选择');
-        }
+        _check(gesture);
+        await delivery.add(
+          id: gesture.nativeId!,
+          generation: gesture.generation,
+          path: file.id,
+          name: file.name,
+          folder: file.folder,
+        );
+      }
+      _check(gesture);
+      await delivery.prepare();
+      // Everything Explorer may ask during the hover is known now: no Dart
+      // round trip happens between DoDragDrop starting and the drop.
+      ExplorerDragHost.trace(
+        ExplorerDragTrace(
+          stage: 'prepared',
+          durationMs: watch.elapsedMilliseconds,
+          bytes: delivery.files.fold(0, (sum, file) => sum + file.bytes),
+          count: gesture.files.length,
+        ),
+      );
+    });
+  }
+
+  /// The button came back up before the pointer left the client: the tasks
+  /// never reached the shell, so they are cancelled (the engine drops a
+  /// task that never started delivering) rather than left "waiting".
+  Future<void> _discard(_ExportGesture gesture) async {
+    gesture.discarded = true;
+    final delivery = gesture.delivery;
+    if (delivery == null) return;
+    try {
+      await gesture.preparation;
+    } catch (_) {}
+    if (gesture.lease.handedOff) return;
+    await delivery.abandon().catchError((Object _) {});
+  }
+
+  void _check(_ExportGesture gesture) {
+    final model = widget.model;
+    final source = gesture.source;
+    if (gesture.lease.released ||
+        !mounted ||
+        model.isClosing ||
+        !model.sessions.contains(source) ||
+        !source.controller.connected ||
+        gesture.nativeId == null ||
+        source.controller.id != gesture.nativeId ||
+        source.controller.generation != gesture.generation) {
+      throw ExplorerExportCancelled();
+    }
+    for (final file in gesture.files) {
+      if (!source.files.any(
+        (current) =>
+            current.id == file.id &&
+            current.name == file.name &&
+            current.folder == file.folder &&
+            !current.symlink,
+      )) {
+        throw StateError('拖出来源已改变，请重新选择');
       }
     }
+  }
 
+  Future<void> _export(_ExportGesture gesture, Offset at) async {
+    final model = widget.model;
+    var registered = false;
     try {
-      check();
+      _check(gesture);
       final files = gesture.files;
       if (files.isEmpty || files.length > 128) {
         throw StateError('请选择1–128个文件或目录');
@@ -404,21 +544,21 @@ class _ExplorerExportDragState extends State<ExplorerExportDrag> {
       if (!ExplorerDragHost.supported) {
         throw StateError('当前平台不支持虚拟文件拖出');
       }
-      await model.runTransferSubmission(() async {
-        for (final file in files) {
-          check();
-          await delivery.add(
-            id: gesture.nativeId!,
-            generation: gesture.generation,
-            path: file.id,
-            name: file.name,
-            folder: file.folder,
-          );
+      // Usually already running since the slop; the inventory (SFTP channel
+      // open + stat, several round trips) must be complete before DoDragDrop
+      // so the hover never waits on Dart.
+      final preparation = _prepare(gesture);
+      try {
+        await preparation;
+      } catch (_) {
+        // Released while still preparing: not an error worth a report.
+        if (gesture.lease.released || gesture.discarded) {
+          throw ExplorerExportCancelled();
         }
-        check();
-        await delivery.prepare();
-      });
-      check();
+        rethrow;
+      }
+      final delivery = gesture.delivery!;
+      _check(gesture);
       if (!mounted) throw ExplorerExportCancelled();
       // Registered before the gesture: exit or "结束所有Explorer交付" can
       // stop the source streams while Explorer is still pulling.
@@ -434,6 +574,8 @@ class _ExplorerExportDragState extends State<ExplorerExportDrag> {
       GestureBinding.instance.cancelPointer(gesture.lease.pointer);
       final session = await delivery.start();
       unawaited(model.refreshTransfers());
+      // The startDrag reply only ends the gesture; Explorer pulls the
+      // streams afterwards. `finished` is the delivery's own end.
       unawaited(
         session.finished.then(
           (report) async {
@@ -453,8 +595,8 @@ class _ExplorerExportDragState extends State<ExplorerExportDrag> {
         ),
       );
     } catch (error) {
-      if (registered) model.unregisterExplorerExport(delivery);
-      await delivery.abandon().catchError((Object _) {});
+      if (registered) model.unregisterExplorerExport(gesture.delivery!);
+      await gesture.delivery?.abandon().catchError((Object _) {});
       if (error is! ExplorerExportCancelled) {
         model.reportOperation(StateError('无法开始Explorer拖出：$error'));
       }
@@ -464,25 +606,16 @@ class _ExplorerExportDragState extends State<ExplorerExportDrag> {
   @override
   Widget build(BuildContext context) => ExplorerDragHandoff<_ExportGesture>(
     enabled: Platform.isWindows,
-    capture: (lease) => (widget.canCapture?.call() ?? false)
-        ? _ExportGesture(
-            lease,
-            widget.source,
-            widget
-                .selection()
-                .map(
-                  (f) => DemoFile(
-                    f.id,
-                    f.name,
-                    folder: f.folder,
-                    symlink: f.symlink,
-                    byteSize: f.byteSize,
-                  ),
-                )
-                .toList(growable: false),
-          )
-        : null,
+    capture: _capture,
     onLeave: _export,
-    child: widget.child,
+    // Innermost listener: sees the same pointer events as the handoff and
+    // starts the remote preparation on the first drag-like move, discards
+    // it when the button comes back up inside the client.
+    child: Listener(
+      onPointerMove: _move,
+      onPointerUp: _end,
+      onPointerCancel: _end,
+      child: widget.child,
+    ),
   );
 }

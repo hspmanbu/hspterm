@@ -7,7 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:hspterm/src/rust/api.dart' as rust;
 import 'package:hspterm/terminal/backend.dart';
-import 'package:hspterm/workbench/windows_unlock.dart';
+import 'package:hspterm/workbench/trusted_unlock.dart';
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
@@ -19,11 +19,12 @@ void main() {
       final path = '${dir.path}/fixture.vault';
       const master = 'synthetic-real-Windows-DPAPI-master';
       const gateway = NativeWindowsUnlockGateway();
-      WindowsUnlockSource? source;
+      String? token0;
       try {
         await tester.pumpWidget(const MaterialApp(home: SizedBox()));
         await rust.createConfigurationVault(path: path, password: master);
-        source = await gateway.source();
+        final source = await gateway.source();
+        token0 = source.token;
         expect(
           await gateway.available(source.token),
           false,
@@ -45,14 +46,20 @@ void main() {
           utf8.decode(encrypted, allowMalformed: true),
           isNot(contains(master)),
         );
-        await openWindowsProtectedVault(path);
-        expect((await gateway.source()).token, source.token);
-        await gateway.remove(source.token);
-        expect(await gateway.available(source.token), false);
-        await expectLater(openWindowsProtectedVault(path), throwsA(anything));
+        final token = source.token;
+        Future<void> open() async => openVaultWithCachedPassword(
+          path,
+          token: token,
+          bytes: await gateway.unprotect(token),
+        );
+        await open();
+        expect((await gateway.source()).token, token);
+        await gateway.remove(token);
+        expect(await gateway.available(token), false);
+        await expectLater(open(), throwsA(anything));
         expect(await File(path).exists(), true);
       } finally {
-        if (source != null) await gateway.remove(source.token);
+        if (token0 != null) await gateway.remove(token0);
         await tester.pumpWidget(const SizedBox());
         // Rust still owns the last opened database on Windows; process exit
         // releases its handle. Do not force-delete an in-use fixture database.

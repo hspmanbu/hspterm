@@ -598,6 +598,21 @@ impl SshConnection {
         // Release completed jump/proxy credentials before an unbounded human choice.
         config.jump = None;
         config.proxy = None;
+        // Inside tmux the helper runs in the session's panes, not on the PTY,
+        // so its capability is probed before the dialog decides anything; an
+        // incapable server keeps plain panes instead of a helper that prints
+        // its unavailable notice into every new window.
+        if config.tmux.is_some()
+            && config.integration.is_some()
+            && !integration::probe_on_exec_channel(&handle, &mut budget).await?
+        {
+            config.integration = None;
+        }
+        let integration_command = config
+            .integration
+            .as_ref()
+            .map(integration::Launch::command);
+        let integration_launch = integration_command.as_ref().map(|s| s.as_str());
         let mut startup = if let Some(policy) = config.tmux.take() {
             tmux::prepare(
                 &mut handle,
@@ -607,6 +622,7 @@ impl SshConnection {
                 (config.columns, config.rows),
                 &verified_host,
                 &config.username,
+                integration_launch,
             )
             .await?
         } else {
@@ -651,6 +667,7 @@ impl SshConnection {
             &mut budget,
             (config.columns, config.rows),
             creation_agent,
+            integration_launch,
         )
         .await?;
         let tmux = startup.command.as_ref().map(|_| tmux::TmuxState {
@@ -663,10 +680,13 @@ impl SshConnection {
         } else {
             None
         };
+        // Plain Shell: the helper runs on this PTY. tmux: the panes run it
+        // (see tmux.rs) and only the nonce reaches the terminal; a read-only
+        // viewer never gets it.
         let mut integration = config
             .integration
             .take()
-            .filter(|_| startup.command.is_none());
+            .filter(|_| startup.command.is_none() || !startup.readonly);
         let stage = if startup.command.is_some() {
             Stage::Tmux
         } else {
@@ -684,7 +704,7 @@ impl SshConnection {
                 expect_success(&mut pty, &mut early_output, stage).await
             })
             .await?;
-        if integration.is_some() {
+        if integration.is_some() && startup.command.is_none() {
             // The probe runs beside the (now running) default shell on its own
             // exec channel; the shell's banner stream stays uninterrupted.
             if !integration::probe_on_exec_channel(&handle, &mut budget).await? {

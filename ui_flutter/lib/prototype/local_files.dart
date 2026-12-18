@@ -748,11 +748,11 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
     }
   }
 
-  /// The location menu: the app's storage, the phone's storage and every
-  /// authorized folder. "手机内部存储" without its grant is the way to the
-  /// authorization, not a listing.
+  /// The location menu: the app's storage, the phone's storage, the
+  /// removable volumes and every authorized folder. "手机内部存储" and a
+  /// U 盘 without the grant are the way to the authorization, not a listing.
   Future<void> _selectLocation(LocalRoot root) async {
-    if (root.kind == LocalRootKind.storage && !store.storageAvailable) {
+    if (store.needsStorageAccess(root)) {
       await _requestStorageAccess();
       return;
     }
@@ -1120,7 +1120,8 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
 
   /// The location menu, visibly a dropdown: the current name on a tinted
   /// pill with a caret. It always offers 应用内部存储 and 手机内部存储
-  /// (Android), then every authorized folder.
+  /// (Android), then the removable volumes (USB / OTG drives, SD cards) the
+  /// device has mounted, then every authorized folder.
   Widget _locationsMenu(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final directory = store.directory;
@@ -1134,12 +1135,14 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
         for (final root in store.locations)
           DeskMenuItem(
             value: root,
+            key: ValueKey('local-location-${root.id}'),
             enabled: root.id != directory?.root.id,
             child: Row(
               children: [
                 Icon(switch (root.kind) {
                   LocalRootKind.app => Icons.phone_android_outlined,
                   LocalRootKind.storage => Icons.sd_storage_outlined,
+                  LocalRootKind.volume => Icons.usb,
                   LocalRootKind.tree => Icons.folder_shared_outlined,
                 }, size: 15),
                 const SizedBox(width: 8),
@@ -1150,10 +1153,10 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
-                if (root.kind == LocalRootKind.storage &&
-                    !store.storageAvailable)
+                if (store.needsStorageAccess(root))
                   Text(
                     '未授权',
+                    key: ValueKey('local-location-unauthorized-${root.id}'),
                     style: TextStyle(
                       fontSize: 10,
                       color: Theme.of(context).hintColor,
@@ -1883,10 +1886,10 @@ class _StorageAccessDialog extends StatelessWidget {
     ),
     content: Text(
       supported
-          ? '浏览"手机内部存储"的根目录和 Download 等一级目录，需要在系统设置中为本应用开启"所有文件访问权限"。\n\n'
+          ? '浏览"手机内部存储"的根目录和 Download 等一级目录，以及插上的 U 盘等可移动存储，需要在系统设置中为本应用开启"所有文件访问权限"。\n\n'
                 '点"去设置"打开本应用的开关页，打开后返回本应用即可浏览。未开启时也可以在"更多"里逐个授权目录。'
           : '此 Android 版本不能一次授权整个手机存储，需要逐个授权要浏览的目录。\n\n'
-                '点"去授权"打开系统的目录选择器，选择一个文件夹（例如 Download）。授权长期有效，可随时在"更多"里取消。',
+                '点"去授权"打开系统的目录选择器，选择一个文件夹（例如 Download，或 U 盘的根目录）。授权长期有效，可随时在"更多"里取消。',
       key: const ValueKey('local-storage-access-text'),
       style: TextStyle(
         fontSize: 13,

@@ -3,21 +3,27 @@ package dev.hspterm.hspterm
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.os.storage.StorageManager
+import android.os.storage.StorageVolume
 import android.provider.DocumentsContract
+import android.system.ErrnoException
+import android.system.Os
 import android.webkit.MimeTypeMap
 import java.io.File
 import java.io.IOException
 
 /**
- * Storage Access Framework helpers for the "本地文件" panel and for opening
- * downloaded files: persisted directory trees (`ACTION_OPEN_DOCUMENT_TREE`),
- * listing, creating/renaming/deleting documents, and the mapping between the
- * shared-storage filesystem paths a download lands at and the document IDs
- * the system file manager (DocumentsUI) opens. On Android 11+ with
- * "所有文件访问权限" the Dart side reads the shared storage root by path
- * instead ([sharedStorageRoot]); the document-ID mapping still serves the
- * system file manager and the SAF fallback.
+ * Storage volume helpers for the "本地文件" panel and for opening downloaded
+ * files: persisted directory trees (`ACTION_OPEN_DOCUMENT_TREE`), listing,
+ * creating/renaming/deleting documents, the removable volumes mounted now
+ * (USB / OTG drives, SD cards), and the mapping between the shared-storage
+ * filesystem paths a download lands at and the document IDs the system file
+ * manager (DocumentsUI) opens. On Android 11+ with "所有文件访问权限" the
+ * Dart side reads the shared storage root and the removable volumes by path
+ * instead ([sharedStorageRoot], [volumes]); the document-ID mapping still
+ * serves the system file manager and the SAF fallback.
  *
  * [UNVERIFIED device]: verified on an x86_64 emulator (API 35) only.
  */
@@ -54,10 +60,97 @@ object LocalDocuments {
     fun roots(context: Context): List<TreeRoot> =
         context.contentResolver.persistedUriPermissions
             .filter { it.isReadPermission && it.uri.pathSegments?.firstOrNull() == "tree" }
-            .map { TreeRoot(it.uri.toString(), treeName(it.uri), treePath(it.uri)) }
+            .map { TreeRoot(it.uri.toString(), treeName(context, it.uri), treePath(it.uri)) }
 
-    /** `手机内部存储/Download/HSPTerm` for `primary:Download/HSPTerm`. */
-    fun treeName(tree: Uri): String {
+    /** A removable storage volume mounted now: a USB / OTG drive or a
+     * portable SD card. [path] is its mount point (`/storage/XXXX-XXXX`),
+     * [name] the description the system shows for it. */
+    data class Volume(val path: String, val name: String, val state: String, val removable: Boolean)
+
+    /** The removable volumes mounted now — what "所有文件访问权限" lets the
+     * Dart side read by path besides the emulated storage. Best effort on
+     * every API level the app reaches, and no permission is needed to find
+     * them:
+     *
+     *  - the system's own [StorageVolume]s that are not the primary one:
+     *    their description is the name, their state tells whether they are
+     *    mounted, and the path is the volume directory (API 30+) or
+     *    `/storage/<uuid>` (API 26+, where the uuid became public);
+     *  - the mount points under /storage the system did not name — before
+     *    API 26, where the uuid stays private, or a volume without one —
+     *    read from /proc/mounts (the directory listing of /storage as the
+     *    fallback), named by their id.
+     *
+     * Only mounted volumes are returned: an unplugged drive is gone from
+     * the list at once, which is how the panel notices it left.
+     */
+    fun volumes(context: Context): List<Volume> {
+        val manager = context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
+        val primary = sharedStorageRoot()
+        val result = LinkedHashMap<String, Volume>()
+        for (volume in manager?.storageVolumes.orEmpty()) {
+            val path = volumePath(volume) ?: continue
+            if (path == primary || path.startsWith("$primary/") || path == "/storage/emulated") continue
+            if (volume.state != Environment.MEDIA_MOUNTED) continue
+            val name = volume.getDescription(context).trim().ifEmpty { volumeName(path) }
+            result[path] = Volume(path, name, volume.state, volume.isRemovable())
+        }
+        for (path in mountPoints()) {
+            if (path == primary || path.startsWith("$primary/") || result.containsKey(path)) continue
+            if (path == "/storage/emulated" || path == "/storage/self") continue
+            result[path] = Volume(path, volumeName(path), Environment.MEDIA_MOUNTED, true)
+        }
+        return result.values.toList()
+    }
+
+    /** `可移动存储 XXXX-XXXX`: a volume only its mount point names. */
+    private fun volumeName(path: String): String = "可移动存储 ${path.substringAfterLast('/')}"
+
+    /** The mount point of a system volume: the directory itself where the
+     * API gives it (30+), else `/storage/<uuid>` (26+); null before that. */
+    private fun volumePath(volume: StorageVolume): String? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            volume.directory?.absolutePath
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            volume.uuid?.let { "/storage/$it" }
+        } else {
+            null
+        }
+
+    /** Mount points under /storage (other than the emulated storage's own),
+     * from /proc/mounts; the directories of /storage that are mount points
+     * stand in when that file cannot be read. */
+    private fun mountPoints(): List<String> {
+        val mounted = try {
+            File("/proc/mounts").useLines { lines ->
+                lines.mapNotNull { it.split(' ').getOrNull(1) }
+                    .filter { it.startsWith("/storage/") && it != "/storage/emulated" && it != "/storage/self" }
+                    .toList()
+            }
+        } catch (error: IOException) {
+            emptyList()
+        } catch (error: SecurityException) {
+            emptyList()
+        }
+        if (mounted.isNotEmpty()) return mounted
+        return File("/storage").listFiles()
+            ?.filter { it.isDirectory && isMountPoint(it.absolutePath) }
+            ?.map { it.absolutePath }
+            .orEmpty()
+            .filter { it != "/storage/emulated" && it != "/storage/self" }
+    }
+
+    /** Whether [path] is a mount point of its own (a different filesystem
+     * than its parent): an unmounted volume's directory is not. */
+    private fun isMountPoint(path: String): Boolean = try {
+        Os.stat(path).st_dev != Os.stat(path.substringBeforeLast('/')).st_dev
+    } catch (error: ErrnoException) {
+        false
+    }
+
+    /** `手机内部存储/Download/HSPTerm` for `primary:Download/HSPTerm`; a
+     * removable volume is named as the system names it where it is mounted. */
+    fun treeName(context: Context, tree: Uri): String {
         val id = try {
             DocumentsContract.getTreeDocumentId(tree)
         } catch (error: IllegalArgumentException) {
@@ -65,7 +158,14 @@ object LocalDocuments {
         }
         val volume = id.substringBefore(':', "")
         val relative = id.substringAfter(':', "")
-        val volumeName = if (volume == "primary") "手机内部存储" else volume.ifEmpty { "存储" }
+        val volumeName = if (volume == "primary") {
+            "手机内部存储"
+        } else {
+            // The external storage provider names a removable volume by its
+            // uuid; mounted, the system knows its description.
+            val mounted = volumes(context).firstOrNull { it.path == "/storage/$volume" }
+            mounted?.name ?: volume.ifEmpty { "存储" }
+        }
         return if (relative.isEmpty()) volumeName else "$volumeName/$relative"
     }
 

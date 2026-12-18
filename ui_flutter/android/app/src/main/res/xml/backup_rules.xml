@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and below auto-backup. The "信任本机" unlock records
+     (files/hspterm/unlock/) are sealed by a Keystore key that never leaves
+     this device; a restored copy could not be opened anywhere and the setting
+     is device-local by definition, so it stays out of every backup. -->
+<full-backup-content>
+    <exclude domain="file" path="hspterm/unlock" />
+</full-backup-content>

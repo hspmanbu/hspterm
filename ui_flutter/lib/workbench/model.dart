@@ -2843,8 +2843,15 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
         // every published listing — cache hits included. directoryEpoch only
         // sequences network requests, so a cache-hit navigation previously left
         // the +1 expectation below unsatisfied and failed the locate.
+        //
+        // The listing is reloaded from the server even when cached: the
+        // terminal shows a path that exists now, while this connection's
+        // earlier listing may predate it (file created after the cache was
+        // filled, or a directory never listed since a mutation elsewhere).
+        // A stale cache would otherwise publish a selection the list cannot
+        // show.
         final publishBefore = s.directoryPublishVersion;
-        await loadDirectory(s, directory);
+        await loadDirectory(s, directory, refresh: true);
         check();
         final published = s.directoryPublishVersion - publishBefore;
         if (s.path == directory && published == 1) {

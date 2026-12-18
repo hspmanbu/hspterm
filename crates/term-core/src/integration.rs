@@ -354,9 +354,11 @@ impl State {
         })
     }
     /// Complete payload excluding OSC selector. Strict seven fields:
-    /// HSP1;nonce;prompt;R/B/S/A/X;request;byte-point;UTF8-hex.
+    /// HSP1;nonce;prompt;R/B/S/A/X/T;request;byte-point;UTF8-hex.
     /// R is a fresh empty primary Readline prompt, S actual accepted input,
-    /// A exact applied line, X rejected request, B execution/unsafe transition.
+    /// A exact applied line, X rejected request, B execution/unsafe transition,
+    /// T the line right after Tab completion (request = caret byte offset,
+    /// byte-point = line length, so the mirror stays exact after completion).
     /// The parser caller must invalidate on truncated/aborted/oversize OSC too.
     pub fn report(&mut self, packet: &str, now: Instant) -> Option<Submission> {
         self.expire(now);
@@ -403,11 +405,32 @@ impl State {
                 self.prompt = prompt;
                 self.ready = true;
             }
+            // A prompt number below the tracked one cannot be a replay of this
+            // Bash: it is a fresh prompt of another pane of the same tmux
+            // session (each pane counts its own prompts). Adopt it as the
+            // tracked prompt; the mirror starts empty exactly as for a new
+            // prompt, and a stale readiness never survives a pane switch.
+            "R" if request == 0 && text.is_empty() && prompt < self.prompt => {
+                self.invalidate();
+                self.prompt = prompt;
+                self.ready = true;
+            }
             // Readline redraws its already-expanded PS1 after bind -x. Such a
             // replay is not a fresh prompt and must neither restore readiness
             // nor erase the pending exact submission/application receipt.
             "R" if request == 0 && text.is_empty() && prompt == self.prompt => {}
             "B" if prompt == self.prompt && request == 0 && text.is_empty() => self.invalidate(),
+            // The helper reported the line and caret right after Tab
+            // completion: adopt both verbatim. Any pending edit/enter is
+            // final (it cannot have matched a line completion changed).
+            "T" if prompt == self.prompt && request <= point => {
+                self.invalidate();
+                if let Some(prefix) = text.get(..request as usize) {
+                    self.caret = prefix.chars().count();
+                    self.text = text;
+                    self.ready = true;
+                }
+            }
             "S" if prompt == self.prompt && request == 0 => {
                 let pending = self.enter.take();
                 self.invalidate();
@@ -677,6 +700,65 @@ mod tests {
                 .is_none()
         );
         assert_eq!(s.outcome(plan.request), Some(false));
+    }
+    #[test]
+    fn tab_completion_report_restores_the_exact_line_and_caret() {
+        let now = Instant::now();
+        let mut s = state();
+        ready(&mut s, 1, now);
+        s.typed("ls fi").unwrap();
+        // The local Tab itself is an unknowable edit: the proof is dropped
+        // until the helper reports what completion made of the line.
+        assert!(s.typed("\t").is_err());
+        assert!(s.prefix().is_none());
+        // T: request = caret byte offset (end of line), point = byte length.
+        s.report(&packet(1, "T", 7, "ls file"), now);
+        assert_eq!(s.prefix(), Some("ls file"));
+        s.typed(" -l").unwrap();
+        assert_eq!(s.prefix(), Some("ls file -l"));
+        // The completed command qualifies for history exactly like a typed one.
+        s.submitted_enter(now);
+        let done = packet(1, "S", 0, "ls file -l");
+        assert!(s.report(&done, now).is_some());
+        // A completion that leaves the caret mid-line mirrors that caret:
+        // appending then fails closed instead of guessing an insertion point.
+        ready(&mut s, 2, now);
+        s.typed("ls o").unwrap();
+        s.report(&packet(2, "T", 7, "ls one two"), now);
+        assert_eq!(s.prefix(), Some("ls one two"));
+        assert!(s.typed("x").is_err());
+        assert!(s.prefix().is_none());
+        // A T for another prompt, or with the caret past the line, is refused.
+        ready(&mut s, 3, now);
+        s.report(&packet(2, "T", 0, "stale"), now);
+        assert!(s.prefix().is_none());
+        ready(&mut s, 4, now);
+        s.report(&format!("HSP1;{};4;T;9;4;6c7320", "a".repeat(64)), now);
+        assert!(s.prefix().is_none());
+        // A caret inside a multibyte character is never adopted.
+        ready(&mut s, 5, now);
+        s.report(&packet(5, "T", 1, "中"), now);
+        assert!(s.prefix().is_none());
+    }
+    #[test]
+    fn a_lower_prompt_number_is_another_pane_and_starts_a_fresh_mirror() {
+        let now = Instant::now();
+        let mut s = state();
+        ready(&mut s, 7, now);
+        s.typed("ls").unwrap();
+        assert_eq!(s.prefix(), Some("ls"));
+        // tmux panes count their own prompts: a lower number is pane B's
+        // fresh prompt, not a stale replay. The pane A line is dropped.
+        s.report(&packet(3, "R", 0, ""), now);
+        assert_eq!(s.prefix(), Some(""));
+        s.typed("pwd").unwrap();
+        assert_eq!(s.prefix(), Some("pwd"));
+        // The same number again is only a redraw of pane B's prompt.
+        s.report(&packet(3, "R", 0, ""), now);
+        assert_eq!(s.prefix(), Some("pwd"));
+        // An unrelated pane's pending submission receipt never crosses over.
+        let proof = s.proof();
+        assert!(proof.is_some());
     }
     #[test]
     fn receipts_are_bounded_and_rejection_never_restores_the_line() {

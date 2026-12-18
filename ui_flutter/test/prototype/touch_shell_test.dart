@@ -270,6 +270,77 @@ void main() {
   );
 
   testWidgets(
+    'landscape: 退出 sits on the rail under 本地文件 and runs the bottom bar\'s exit flow — confirm, shutdown, finish',
+    (tester) => onAndroid(() async {
+      final m = demoWithoutTiles();
+      final calls = <String>[];
+      await mount(
+        tester,
+        m,
+        size: const Size(1100, 800),
+        native: (call) async {
+          calls.add(call.method);
+          return true;
+        },
+      );
+      // The landscape shell has no bottom bar; the rail carries the exit.
+      final exit = find.byKey(const ValueKey('touch-rail-exit'));
+      expect(exit, findsOneWidget);
+      expect(find.byKey(const ValueKey('touch-nav-exit')), findsNothing);
+      expect(
+        find.descendant(of: exit, matching: find.text('退出')),
+        findsOneWidget,
+      );
+      final local = tester.getRect(
+        find.byKey(const ValueKey('touch-rail-local')),
+      );
+      final rect = tester.getRect(exit);
+      expect(rect.top, greaterThan(local.bottom), reason: 'under 本地文件');
+      final rail = tester.getRect(find.byKey(const ValueKey('touch-rail')));
+      expect(rect.left, rail.left);
+      expect(rect.right, rail.right);
+      // Never a panel entry: nothing is selected for it.
+      expect(
+        tester
+            .widget<Semantics>(
+              find.ancestor(of: exit, matching: find.byType(Semantics)).first,
+            )
+            .properties
+            .selected,
+        isNull,
+      );
+      final sessions = m.sessions.length;
+      await tester.tap(exit);
+      await tester.pumpAndSettle();
+      expect(find.text('退出 HSPTerm 原型？'), findsOneWidget);
+      // Cancelled: nothing is closed, finished or reconnected.
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(calls, isEmpty);
+      expect(m.sessions, hasLength(sessions));
+      expect(exit, findsOneWidget);
+      // Confirmed: the ordered shutdown runs, then the activity finishes.
+      await tester.tap(exit);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('退出'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(calls, ['finish']);
+      expect(find.text('退出 HSPTerm 原型？'), findsNothing);
+      // Never the background hook, never a system back/exit through the
+      // back-key policy.
+      expect(calls, isNot(contains('moveTaskToBack')));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
     'landscape rail: the three panels switch, the open one is highlighted, a second tap collapses it',
     (tester) => onAndroid(() async {
       final m = demoWithoutTiles();

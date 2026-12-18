@@ -314,6 +314,8 @@ dependencies {
     // Core library desugaring for flutter_local_notifications (version pinned
     // by the plugin's own README; matches isCoreLibraryDesugaringEnabled above).
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+    // JVM unit tests under src/test (the "信任本机" unlock store; no device needed).
+    testImplementation("junit:junit:4.13.2")
 }
 
 flutter {

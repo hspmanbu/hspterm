@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hspterm/platform/explorer_export.dart';
+import 'package:hspterm/run_log.dart';
 import 'package:hspterm/workbench/explorer_export.dart';
 
 /// Records engine calls; streams are plain in-memory byte ranges.
@@ -300,6 +301,93 @@ void main() {
       expect(backend.finished.map((f) => f.$2), ['cancelled', 'cancelled']);
       expect(backend.cancelled, isEmpty);
     });
+
+    test(
+      'the gesture reply is never the end: only the delivery report classifies',
+      () async {
+        await prepared();
+        // Dropping (effect COPY) without any pull is what the old build
+        // recorded as "cancelled, 0 B" right at mouse-up. The report now says
+        // the shell never pulled; the outcome still lets the engine decide
+        // from bytes (it will say Cancelled / "未请求数据流").
+        final dropped = ExplorerExportDelivery(
+          backend,
+          startDrag: ({required files, required source}) async {
+            offeredSource = source;
+            return ExplorerDragSession(report.future);
+          },
+        );
+        await dropped.add(
+          id: 7,
+          generation: 3,
+          path: '/srv/a.bin',
+          name: 'a.bin',
+          folder: false,
+        );
+        // The fake engine numbers tasks by registration: this is the third.
+        backend.inventories['task-3'] = [entry(0, 'a.bin', bytes: 5)];
+        await dropped.prepare();
+        final session = await dropped.start();
+        // Reads after the gesture returned are served: the delivery is open.
+        await offeredSource.open(0, 21);
+        expect((await offeredSource.read(21, 0, 5)).length, 5);
+        await dropped.end(
+          const ExplorerDragReport(
+            dropped: true,
+            effect: 1,
+            errors: 0,
+            delivered: [5],
+            end: ExplorerDragEnd.noPullTimeout,
+            streams: 1,
+            readCalls: 1,
+          ),
+        );
+        expect(backend.finished.last.$2, 'complete');
+        expect(session.finished, isA<Future<ExplorerDragReport>>());
+        // A queue cancel is cancelled whatever the effect said.
+        await delivery.start();
+        await delivery.end(
+          const ExplorerDragReport(
+            dropped: true,
+            effect: 1,
+            errors: 0,
+            delivered: [0, 0, 0, 0],
+            end: ExplorerDragEnd.cancelled,
+          ),
+        );
+        expect(backend.finished.last.$2, 'cancelled');
+        // Explorer's own abort (EndOperation with a failing HRESULT) is still
+        // classified by the effect; the engine's byte accounting says how
+        // much arrived.
+        final aborted = ExplorerExportDelivery(
+          backend,
+          startDrag: ({required files, required source}) async =>
+              ExplorerDragSession(report.future),
+        );
+        await aborted.add(
+          id: 7,
+          generation: 3,
+          path: '/srv/a.bin',
+          name: 'a.bin',
+          folder: false,
+        );
+        backend.inventories['task-4'] = [entry(0, 'a.bin', bytes: 5)];
+        await aborted.prepare();
+        await aborted.start();
+        await aborted.end(
+          const ExplorerDragReport(
+            dropped: true,
+            effect: 1,
+            errors: 0,
+            delivered: [0],
+            end: ExplorerDragEnd.explorerDone,
+            asyncMode: true,
+            endHr: -2147467260, // E_ABORT
+          ),
+        );
+        expect(backend.finished.last.$2, 'complete');
+      },
+    );
 
     test(
       'cancelling before the drag cancels every task and the native gesture',
@@ -636,6 +724,137 @@ void main() {
         await third;
       },
     );
+
+    test('the drop reply ends only the gesture; Explorer pulls afterwards and'
+        ' `finished` is the only end', () async {
+      source = _Source();
+      final start = ExplorerDragHost.start(
+        files: const [ExplorerVirtualFile(name: 'a', bytes: 3)],
+        source: source,
+      );
+      await Future<void>.delayed(Duration.zero);
+      // Mouse-up: DoDragDrop returned DRAGDROP_S_DROP/COPY.
+      reply.complete({'dropped': true, 'copied': true});
+      final session = await start;
+      var ended = false;
+      unawaited(session.finished.then((_) => ended = true));
+      // Explorer's copy thread asks for the stream only now.
+      expect(
+        await native(const MethodCall('openStream', {'index': 0, 'stream': 7})),
+        null,
+      );
+      expect(
+        await native(
+          const MethodCall('readStream', {
+            'stream': 7,
+            'offset': 0,
+            'length': 2,
+          }),
+        ),
+        [1, 2],
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(ended, false, reason: 'a drop effect alone never finalizes');
+      // ... and the shell's own word ends it with the timings attached.
+      await native(
+        const MethodCall('finished', {
+          'dropped': true,
+          'effect': 1,
+          'errors': 0,
+          'delivered': [3],
+          'end': 'ExplorerDone',
+          'allDelivered': true,
+          'asyncMode': true,
+          'endHr': 0,
+          'endEffects': 1,
+          'streams': 1,
+          'readCalls': 2,
+          'gestureMs': 1200,
+          'firstAcceptMs': 1300,
+          'firstReadMs': 1400,
+          'totalMs': 9000,
+        }),
+      );
+      final report = await session.finished;
+      expect(report.end, ExplorerDragEnd.explorerDone);
+      expect(report.allDelivered, true);
+      expect(report.asyncMode, true);
+      expect(report.streams, 1);
+      expect(report.firstAcceptMs, 1300, reason: 'hover → "copy" delay');
+      expect(report.firstReadMs, 1400, reason: 'drop → first pull');
+      expect(report.totalMs, 9000);
+      expect(report.timedOut, false);
+      expect(ExplorerDragEnd.parse('NoPullTimeout').timedOut, true);
+      expect(ExplorerDragEnd.parse('something-else'), ExplorerDragEnd.notYet);
+    });
+
+    test('native diagnostics reach the trace sink as numbers and the run log as'
+        ' one allowlisted line each', () async {
+      final traces = <ExplorerDragTrace>[];
+      ExplorerDragHost.onTrace = traces.add;
+      addTearDown(
+        () =>
+            ExplorerDragHost.onTrace = (trace) =>
+                ExplorerDragHost.logTraceToRunLog(AppRunLog.instance, trace),
+      );
+      source = _Source();
+      final start = ExplorerDragHost.start(
+        files: const [ExplorerVirtualFile(name: 'a', bytes: 3)],
+        source: source,
+      );
+      await Future<void>.delayed(Duration.zero);
+      await native(
+        const MethodCall('diagnostic', {
+          'stage': 'stream_opened',
+          'index': 0,
+          'stream': 4,
+          'hr': 0,
+          'ms': 1530,
+          'durationMs': 410,
+          'bytes': 0,
+          'count': 0,
+          'effect': 0,
+        }),
+      );
+      await native(
+        const MethodCall('diagnostic', {
+          'stage': 'read_failed',
+          'index': 0,
+          'stream': 4,
+          'hr': -2147467259, // E_FAIL as int32
+          'ms': 2000,
+          'durationMs': 5,
+          'bytes': 65536,
+          'count': 1,
+        }),
+      );
+      expect(traces.map((t) => t.stage), ['stream_opened', 'read_failed']);
+      expect(traces.first.durationMs, 410);
+      expect(traces.first.failed, false);
+      expect(traces.last.failed, true);
+      expect(ExplorerDragTrace.hex(traces.last.hr), '0x80004005');
+      final log = AppRunLog();
+      for (final trace in traces) {
+        ExplorerDragHost.logTraceToRunLog(log, trace);
+      }
+      final text = log.export('');
+      expect(
+        text,
+        contains(
+          'ui.transferEnqueued kind=explorer_export result=stream_opened '
+          'durationMs=410 bytes=0 count=0',
+        ),
+      );
+      expect(
+        text,
+        contains(
+          'ui.transferStateFailed kind=explorer_export result=read_failed '
+          'durationMs=5 bytes=65536 count=0 errorCode=0x80004005',
+        ),
+      );
+      reply.complete({'dropped': false, 'copied': false});
+      await start;
+    });
   });
 }
 

@@ -176,7 +176,7 @@ class _LocalDirectoryPickerDialogState
       directory == null
           ? '正在读取存储位置…'
           : path == null
-          ? '此位置只能通过系统授权访问，无法直接保存；请选择应用内部存储或手机内部存储中的文件夹'
+          ? '此位置只能通过系统授权访问，无法直接保存；请选择应用内部存储、手机内部存储或 U 盘中的文件夹'
           : '保存到：$path',
       key: const ValueKey('local-picker-path'),
       maxLines: 2,

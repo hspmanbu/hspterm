@@ -265,6 +265,61 @@ void main() {
   );
 
   testWidgets(
+    'tmux client modes do not hide candidates; the same modes in a plain shell do',
+    (tester) async {
+      final backend = SuggestionsBackend();
+      final key = GlobalKey<TerminalViewState>();
+      final current = await controller(backend);
+      final popup = find.byKey(const ValueKey('terminal-suggestions-popup'));
+      Future<void> settle() async {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 30));
+        await tester.pump();
+      }
+
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 600,
+                height: 300,
+                child: TerminalView(key: key, controller: current),
+              ),
+            ),
+          ),
+        );
+        key.currentState!.focusTerminal();
+        await settle();
+        expect(popup, findsOneWidget);
+        // A tmux attachment keeps the outer terminal in tmux's own alternate
+        // screen with mouse reporting on; the private proof decides alone.
+        current.tmuxReadonly = false;
+        current.applyFrame(
+          fixture(revision: 2, alternate: true, mouse: true, cursorRow: 0),
+        );
+        await settle();
+        expect(popup, findsOneWidget);
+        // tmux client exited (plain shell again): the same frame flags now
+        // mean a TUI owns the input and the box goes away.
+        current.tmuxReadonly = null;
+        current.applyFrame(
+          fixture(revision: 3, alternate: true, mouse: true, cursorRow: 0),
+        );
+        await settle();
+        expect(popup, findsNothing);
+        // Back to an ordinary prompt the candidates return.
+        current.applyFrame(fixture(revision: 4));
+        await settle();
+        expect(popup, findsOneWidget);
+      } finally {
+        await tester.pumpWidget(const SizedBox());
+        await closeTerminal(tester, current);
+      }
+    },
+  );
+
+  testWidgets(
     'controlled path actions hide stale candidates and queries wait for keys appended during ACK',
     (tester) async {
       final backend = SuggestionsBackend();

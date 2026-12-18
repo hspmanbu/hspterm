@@ -121,7 +121,11 @@ Future<void> pasteClipboardImage(
   if (id == null || !current()) throw StateError('请先聚焦已连接的SSH终端');
   if (!model.beginImagePaste(source.id)) return;
   Directory? directory;
-  final task = ImageUploadTask(source.id, source.host.name);
+  final task = ImageUploadTask(
+    source.id,
+    source.host.name,
+    hostId: source.host.id,
+  );
   Timer? progressTimer;
   Future<void>? progressWork;
   var observing = true, polling = false;

@@ -174,9 +174,11 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
           ],
         ),
       ),
-      // Finished uploads keep their local copy: reveal reuses the runner's
-      // shell selection, delete removes only this app's temp file (the model
-      // refuses anything outside the hspterm-clipboard-image-* directory).
+      // Finished uploads keep their local copy: "定位文件" locates the
+      // uploaded file in the SFTP panel of the task's own session (exactly
+      // like a file-paste task), the folder tool reveals the kept local copy,
+      // delete removes only this app's temp file (the model refuses anything
+      // outside the hspterm-clipboard-image-* directory).
       trailing: kept
           ? Row(
               mainAxisSize: MainAxisSize.min,
@@ -184,6 +186,11 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
                 Tool(
                   Icons.folder_open,
                   '定位文件',
+                  () => run(locateImageUploaded(task)),
+                ),
+                Tool(
+                  Icons.folder_zip_outlined,
+                  '打开本地位置',
                   () => run(_revealFile(File(task.localPath!))),
                 ),
                 Tool(
@@ -739,6 +746,47 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
       _operations.remove(t.id);
       if (mounted) setState(() {});
     }
+  }
+
+  /// The connected session a finished clipboard-image upload belongs to: its
+  /// original tab, else any connected tab of the same saved host (the
+  /// transfer tasks' rule). Never another host, never a new connection.
+  LiveTerminalSession? _imageSession(ImageUploadTask task) {
+    final sessions = m.sessions.cast<LiveTerminalSession>();
+    final original = sessions
+        .where(
+          (s) =>
+              s.id == task.session &&
+              s.controller.id != null &&
+              s.controller.connected,
+        )
+        .firstOrNull;
+    if (original != null) return original;
+    final hostId = task.hostId;
+    return hostId == null
+        ? null
+        : chooseTransferConnection(
+            sessions,
+            focus: m.focus as LiveTerminalSession?,
+            hostId: hostId,
+            preferredId: null,
+            preferredGeneration: null,
+          );
+  }
+
+  /// "定位文件" of a finished clipboard-image upload: the SFTP panel of the
+  /// task's own connected session reloads the uploaded file's directory and
+  /// selects the file, exactly like a file-paste task's locate.
+  Future<void> locateImageUploaded(ImageUploadTask task) async {
+    final path = task.path;
+    if (!task.succeeded || path == null) {
+      throw StateError('只有已完成的图片上传任务可以定位已上传的文件');
+    }
+    final s = _imageSession(task);
+    if (s == null) {
+      throw StateError('请先手动连接原主机，再定位已上传的图片；不会自动连接');
+    }
+    await m.locateTerminalPath(s, path);
   }
 
   /// "删除已上传文件" of finished terminal paste tasks (one or many): after a

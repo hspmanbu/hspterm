@@ -1,11 +1,10 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../prototype/design.dart';
 import '../src/rust/api.dart' as rust;
-import 'windows_unlock.dart' show windowsUnlockChannel;
+import 'trusted_unlock.dart';
 
 /// What "reset the master password" really does. The Vault key is derived
 /// from the master password, so without it nothing can be re-keyed: the
@@ -13,8 +12,9 @@ import 'windows_unlock.dart' show windowsUnlockChannel;
 /// lock screen. Abstracted so widget tests drive the confirmation flow
 /// without a native library.
 abstract interface class VaultResetGateway {
-  /// Removes the OS-protected unlock cache (Windows DPAPI) that belongs to
-  /// the vault at [path]. Best effort: it only prevents an orphaned cache.
+  /// Removes the device-protected unlock cache ("信任本机": Windows DPAPI,
+  /// Android Keystore) that belongs to the vault at [path]. Best effort: it
+  /// only prevents an orphaned cache.
   Future<void> forgetUnlockCache(String path);
 
   /// Closes the open vault (if any) and deletes the vault file. Every host,
@@ -23,15 +23,20 @@ abstract interface class VaultResetGateway {
 }
 
 class NativeVaultResetGateway implements VaultResetGateway {
-  const NativeVaultResetGateway();
+  const NativeVaultResetGateway({this.unlock});
+
+  /// The unlock cache gateway; defaults to the platform's. Tests substitute
+  /// a fake to prove the cache goes before the vault does.
+  final UnlockCacheGateway? unlock;
 
   @override
   Future<void> forgetUnlockCache(String path) async {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.windows) return;
-    // The public hint identifies the vault by its salt; the cache file is
-    // keyed by the same token on the runner side.
+    final gateway = unlock ?? platformUnlockCacheGateway();
+    if (!gateway.supported) return;
+    // The public hint identifies the vault by its salt; the platform cache
+    // is keyed by the same token.
     final token = await rust.vaultUnlockHint(path: path);
-    await windowsUnlockChannel.invokeMethod<void>('remove', {'token': token});
+    await gateway.remove(token);
   }
 
   @override

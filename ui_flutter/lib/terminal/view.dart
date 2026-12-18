@@ -155,10 +155,16 @@ class TerminalViewState extends State<TerminalView>
   bool? _touchHandleStart;
   Point<int>? _touchHandleFixed;
   Offset? _touchHandleOffset;
-  // True while a touch gesture is in progress or the selection menu just
-  // closed: re-focusing the view must not raise the soft keyboard. Only a
-  // plain tap raises it, like every Android text view.
-  bool _touchKeyboardSuppressed = false;
+  // Touch shell: the view itself asked for its focus (a tap, a tab switch of
+  // the workbench, the search closing) and the gain that follows is wanted.
+  // Any other gain — the framework handing the focus back to the last
+  // focused node when a menu, a dialog or the download-location picker
+  // over the workbench closes — is refused in _focusChanged: operating the
+  // SFTP panel or a dialog never returns the focus or the soft keyboard to
+  // the terminal. The keyboard itself is raised by the plain tap only
+  // (_showTouchKeyboard), never by a focus gain. Cleared once the request
+  // was served, or in the microtask after it when nothing came of it.
+  bool _touchFocusWanted = false;
 
   /// Android: the drag crossed a full-screen program the local terminal
   /// cannot scroll; when it ends, the tmux copy-mode route is offered once.
@@ -283,7 +289,25 @@ class TerminalViewState extends State<TerminalView>
           36,
         ),
       );
-  void focusTerminal() => _focus.requestFocus();
+
+  /// The workbench focuses this terminal (a tab switch, a new session):
+  /// on the touch shell the gain is wanted but raises no keyboard; only
+  /// the plain tap does (see [_showTouchKeyboard]).
+  void focusTerminal() => _requestFocus();
+
+  /// Asks for the view's focus. Touch shell: the request marks the next
+  /// gain as wanted (see [_touchFocusWanted]); the mark is dropped in the
+  /// microtask after the request, once the focus manager applied it (the
+  /// node already had the focus and nothing came of the request).
+  void _requestFocus() {
+    if (!_touch) {
+      _focus.requestFocus();
+      return;
+    }
+    _touchFocusWanted = true;
+    _focus.requestFocus();
+    scheduleMicrotask(() => _touchFocusWanted = false);
+  }
 
   Map<String, int> get debugCacheStats => {
     "paints": _cache.paints,
@@ -394,6 +418,10 @@ class TerminalViewState extends State<TerminalView>
 
   void _syncSuggestions() {
     final f = c.metadata;
+    // A tmux client lives in tmux's own alternate screen with mouse
+    // reporting on for the whole attachment; there the private Readline
+    // proof (Rust) alone decides, exactly as it does in a plain shell.
+    final tmux = c.tmuxReadonly != null;
     _suggestions.setWanted(
       _focus.hasFocus &&
           _active &&
@@ -405,8 +433,8 @@ class TerminalViewState extends State<TerminalView>
           !(_editing.composing.isValid && !_editing.composing.isCollapsed) &&
           f != null &&
           f.displayOffset == 0 &&
-          !f.alternateScreen &&
-          !f.mouseReporting,
+          (tmux || !f.alternateScreen) &&
+          (tmux || !f.mouseReporting),
     );
   }
 
@@ -528,6 +556,19 @@ class TerminalViewState extends State<TerminalView>
 
   void _focusChanged() {
     if (_focus.hasFocus) {
+      // Touch shell: the focus came back on its own — the framework returns
+      // it to the last focused node when the route of a menu, a dialog or
+      // the download-location picker closes over the workbench, and a
+      // MenuAnchor requests it for its anchor on close. Neither may bring
+      // the focus or the keyboard back to the terminal: refuse it, and
+      // drop the terminal from the scope's history so the next close lands
+      // nowhere either. A descendant taking the focus (the search field)
+      // leaves this node's connection as it was.
+      if (_touch && !_touchFocusWanted && _focus.hasPrimaryFocus) {
+        _focus.unfocus();
+        return;
+      }
+      _touchFocusWanted = false;
       _ime.reset();
       c.composing = false;
       _preedit.value = '';
@@ -539,10 +580,10 @@ class TerminalViewState extends State<TerminalView>
       _connection!.setEditingState(_editing);
       // Android: the system back key can hide the IME while this connection
       // stays open, and the selection menu re-focuses the view when it
-      // closes. A touch gesture therefore attaches quietly; the plain tap
-      // raises the keyboard explicitly (_showTouchKeyboard). Desktop and a
-      // focus gained by keyboard traversal keep requesting the IME here.
-      if (!_touch || !_touchKeyboardSuppressed) _connection!.show();
+      // closes. A focus gain therefore never raises the keyboard on the
+      // touch shell; only the plain tap does (_showTouchKeyboard). Desktop
+      // requests the IME with the focus, as before.
+      if (!_touch) _connection!.show();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && (_connection?.attached ?? false)) {
           _syncImeGeometry(c.metadata);
@@ -1226,11 +1267,11 @@ class TerminalViewState extends State<TerminalView>
   void _touchDown(PointerDownEvent event) {
     _suppressPassiveMouse = false;
     _suggestions.dismiss();
-    // The keyboard is only requested once the gesture turns out to be a
+    // The keyboard is requested only once the gesture turns out to be a
     // plain tap: a scroll, a pinch or a long-press selection must not raise
-    // it (see _showTouchKeyboard).
-    _touchKeyboardSuppressed = true;
-    _focus.requestFocus();
+    // it (see _showTouchKeyboard). The focus itself is wanted (the terminal
+    // is the one thing a touch on it works on); the gain stays quiet.
+    _requestFocus();
     if (_touchPointer != null) {
       // Second finger: the gesture becomes a pinch (font zoom, the touch
       // form of Ctrl+wheel) and any pending/started selection is dropped.
@@ -1287,9 +1328,11 @@ class TerminalViewState extends State<TerminalView>
   /// Raises the soft keyboard for an already focused terminal. Android lets
   /// the user dismiss the IME (back key, keyboard button) while the text
   /// input connection and the focus stay, so a later tap must ask the IME to
-  /// show again; `requestFocus` alone is a no-op on a focused node.
+  /// show again; `requestFocus` alone is a no-op on a focused node. This is
+  /// the one place the touch shell shows the keyboard: a focus gain never
+  /// does (see _focusChanged), so a menu or dialog closing over the
+  /// workbench leaves it down.
   void _showTouchKeyboard() {
-    _touchKeyboardSuppressed = false;
     if (!(_connection?.attached ?? false)) return;
     _connection!.show();
   }
@@ -1615,7 +1658,6 @@ class TerminalViewState extends State<TerminalView>
   void _touchHandleDown(bool start, PointerDownEvent event) {
     _suppressPassiveMouse = false;
     _suggestions.dismiss();
-    _touchKeyboardSuppressed = true;
     final a = c.selectionStart, b = c.selectionEnd;
     final box = _paintKey.currentContext?.findRenderObject();
     if (a == null ||
@@ -1636,7 +1678,9 @@ class TerminalViewState extends State<TerminalView>
           ),
         ) -
         event.position;
-    _focus.requestFocus();
+    // A handle press is no tap: the focus is wanted, the keyboard stays as
+    // it is (no _showTouchKeyboard here).
+    _requestFocus();
     unawaited(HapticFeedback.selectionClick());
   }
 
@@ -1779,7 +1823,9 @@ class TerminalViewState extends State<TerminalView>
   void _pointerDown(PointerDownEvent event) {
     _suppressPassiveMouse = false;
     _suggestions.dismiss();
-    _focus.requestFocus();
+    // A mouse or stylus press on the touch shell wants the focus like a
+    // tap does (a refused gain would leave a stylus unable to type).
+    _requestFocus();
     _button = event.buttons & kPrimaryMouseButton != 0
         ? 0
         : event.buttons & kMiddleMouseButton != 0
@@ -2007,7 +2053,7 @@ class TerminalViewState extends State<TerminalView>
   void hideSearch() {
     setState(() => _searchOpen = false);
     _run(c.setSearch(''));
-    _focus.requestFocus();
+    _requestFocus();
   }
 
   Future<void> exportHistory() async {
@@ -2182,6 +2228,9 @@ class TerminalViewState extends State<TerminalView>
                     }
                     // A plain click can position the caret without starting a drag.
                     if (plainPress && pressCell == _point(e.localPosition)) {
+                      // Touch shell: a mouse or stylus click is the tap's
+                      // equivalent — it raises the keyboard like one.
+                      if (_touch) _showTouchKeyboard();
                       _clickToCursor(pressCell, mouseForwarded: forwarded);
                     }
                   },
