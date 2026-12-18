@@ -126,6 +126,8 @@ void main() {
   testWidgets(
     '信任本机 on: a cold start opens the workbench without the password field',
     (tester) async {
+      // The fake answers with the codec's read-only view, as the real channel
+      // does; wiping that view used to fail the attempt after a good decrypt.
       final gateway = UnlockTestGateway()..enabled = true;
       await _pumpStart(tester, _app(_existingVault(dir), gateway));
       await tester.pumpAndSettle();
@@ -166,7 +168,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('nav-hosts')), findsNothing);
       expect(find.byKey(const ValueKey('vault-password')), findsOneWidget);
-      expect(find.textContaining('设备锁屏已更改，信任本机已自动关闭'), findsOneWidget);
+      expect(find.textContaining('锁屏凭据已变更，信任本机已自动关闭'), findsOneWidget);
       expect(gateway.removed, ['a' * 64]);
       expect(gateway.enabled, false);
       // The manual path still works after the failed attempt.
@@ -188,6 +190,61 @@ void main() {
       expect(find.byKey(const ValueKey('nav-hosts')), findsOneWidget);
       expect(bridge.unlocked, hasLength(1));
       expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'cancelling the system verification falls back to the manual unlock and keeps the switch on',
+    (tester) async {
+      final gateway = UnlockTestGateway()
+        ..enabled = true
+        ..unprotectError = PlatformException(code: 'cancelled');
+      await _pumpStart(tester, _app(_existingVault(dir), gateway));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('nav-hosts')), findsNothing);
+      expect(find.byKey(const ValueKey('vault-password')), findsOneWidget);
+      expect(find.textContaining('已取消系统验证；请输入主密码解锁。信任本机保持开启。'), findsOneWidget);
+      expect(gateway.removes, 0);
+      expect(gateway.enabled, true);
+      // The manual path works, and the setting survives for the next launch.
+      await tester.enterText(
+        find.byKey(const ValueKey('vault-password')),
+        '合成主密码',
+      );
+      await tester.runAsync(() async {
+        await tester.tap(find.byKey(const ValueKey('unlock-vault')));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      });
+      for (var i = 0; i < 5; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('nav-hosts')), findsOneWidget);
+      expect(gateway.enabled, true);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'a changed lock screen credential turns the switch off and says so',
+    (tester) async {
+      final gateway = UnlockTestGateway()
+        ..enabled = true
+        ..unprotectError = PlatformException(code: 'credential_changed');
+      await _pumpStart(tester, _app(_existingVault(dir), gateway));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('nav-hosts')), findsNothing);
+      expect(
+        find.textContaining('锁屏凭据已变更，信任本机已自动关闭；请输入主密码解锁后重新开启。'),
+        findsOneWidget,
+      );
+      expect(gateway.removed, ['a' * 64]);
+      expect(gateway.enabled, false);
       await tester.pumpWidget(const SizedBox());
     },
   );

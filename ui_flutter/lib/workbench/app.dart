@@ -581,8 +581,11 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
 
   /// Once per launch: the device-sealed master password of the open vault
   /// (if the user turned "信任本机" on) opens it. A missing cache leaves the
-  /// lock screen as it is; a failure deletes the cache — the switch is off —
-  /// and explains itself on the lock screen.
+  /// lock screen as it is. On Android with a lock screen the system
+  /// verification prompt comes up here: a user who cancels it gets the manual
+  /// path with the switch untouched; a failure deletes the cache — the switch
+  /// is off — and explains itself on the lock screen. Every stage is in the
+  /// run log (`kind=trusted_unlock`).
   Future<void> _tryTrustedUnlock() async {
     if (_busy || _lockedClosing || _trustedTried || _unlocked) {
       return Future.value();
@@ -615,6 +618,10 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
           setState(() => _unlocked = true);
           _afterUnlockFrame();
         case TrustedUnlock.failed:
+          setState(() => _error = outcome.message);
+        case TrustedUnlock.fallback:
+          // The system verification was cancelled or not passed: the setting
+          // stays on, the master password opens the vault this time.
           setState(() => _error = outcome.message);
         case TrustedUnlock.unavailable:
           break;

@@ -86,10 +86,16 @@ void main() {
             expect((call.arguments as Map)['token'], source.token);
             return Uint8List.fromList(utf8.encode(master));
           });
+      // On a device the engine hands out a read-only view; the attempt must
+      // not depend on modifying it (wiping it threw and failed every cold
+      // start on Android). The test codec returns a plain view, so wrap it.
+      final bytes = (await const NativeWindowsUnlockGateway().unprotect(
+        source.token,
+      )).asUnmodifiableView();
       await openVaultWithCachedPassword(
         path,
         token: source.token,
-        bytes: await const NativeWindowsUnlockGateway().unprotect(source.token),
+        bytes: bytes,
       );
       final opened = UnlockSource.decode(await rust.secureUnlockSource());
       expect(opened.token, source.token);

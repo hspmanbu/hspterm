@@ -13,6 +13,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.StandardMethodCodec
 import java.io.File
 import java.io.IOException
 
@@ -53,6 +54,9 @@ import java.io.IOException
 class MainActivity : FlutterActivity() {
     private var pendingCreate: MethodChannel.Result? = null
     private var pendingTree: MethodChannel.Result? = null
+
+    /** The system verification prompt of "信任本机", to end it when the activity goes. */
+    private var pendingPrompt: UnlockPrompt? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -109,35 +113,52 @@ class MainActivity : FlutterActivity() {
         // "信任本机": the master password sealed by an Android Keystore key
         // (see TrustedUnlock.kt). The Dart side owns the switch; this channel
         // only stores, reads back and deletes the material under a vault token.
-        val unlock = TrustedUnlockStore(File(filesDir, "hspterm/unlock"), AndroidUnlockKeys(this))
-        MethodChannel(
+        // The system prompt (UnlockPrompt) blocks until the user answers, so
+        // the channel runs on its own worker instead of the platform thread.
+        val unlockPrompt = UnlockPrompt(this)
+        pendingPrompt = unlockPrompt
+        val unlock = TrustedUnlockStore(
+            File(filesDir, "hspterm/unlock"),
+            AndroidUnlockKeys(this),
+        ) { line -> Log.i(UnlockPrompt.TAG, line) }
+        val unlockChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "hspterm/android_unlock",
-        ).setMethodCallHandler { call, result ->
+            StandardMethodCodec.INSTANCE,
+            flutterEngine.dartExecutor.binaryMessenger.makeBackgroundTaskQueue(),
+        )
+        unlockChannel.setMethodCallHandler { call, result ->
             val token = call.argument<String>("token")
-            if (call.method != "secure" && token == null) {
+            if (call.method != "secure" && call.method != "capabilities" && token == null) {
                 result.error("bad_args", "缺少解锁标识", null)
                 return@setMethodCallHandler
             }
             try {
                 when (call.method) {
-                    "secure" -> result.success(unlock.deviceSecure())
+                    "secure" -> result.success(unlock.capabilities().lockScreen)
+                    "capabilities" -> result.success(unlock.capabilities().toMap())
                     "available" -> result.success(unlock.available(token!!))
+                    "mode" -> result.success(unlock.mode(token!!)?.wire)
                     "protect" -> {
                         val password = call.argument<ByteArray>("password")
                         if (password == null) {
                             result.error("bad_args", "缺少主密码", null)
                             return@setMethodCallHandler
                         }
+                        val mode = UnlockMode.fromWire(call.argument<String>("mode"))
+                        if (mode == null) {
+                            result.error("bad_args", "缺少保护模式", null)
+                            return@setMethodCallHandler
+                        }
                         try {
-                            unlock.protect(token!!, password)
+                            unlock.protect(token!!, password, mode, unlockPrompt)
                         } finally {
                             // The copy the codec handed us; the message buffer itself is the engine's.
                             password.fill(0)
                         }
                         result.success(null)
                     }
-                    "unprotect" -> result.success(unlock.unprotect(token!!))
+                    "unprotect" -> result.success(unlock.unprotect(token!!, unlockPrompt))
                     "remove" -> {
                         unlock.remove(token!!)
                         result.success(null)
@@ -145,6 +166,7 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             } catch (error: UnlockFailure) {
+                Log.i(UnlockPrompt.TAG, "channel method=${call.method} reason=${error.code}")
                 result.error(error.code, error.message, null)
             } catch (error: Exception) {
                 // Keystore outage: a fixed code, the class name as detail, no payload.
@@ -497,6 +519,9 @@ class MainActivity : FlutterActivity() {
         // The Dart side of a pending picker is gone; nothing is answered.
         pendingCreate = null
         pendingTree = null
+        // A system verification still open would otherwise outlive its caller.
+        pendingPrompt?.cancel()
+        pendingPrompt = null
         super.onDestroy()
     }
 

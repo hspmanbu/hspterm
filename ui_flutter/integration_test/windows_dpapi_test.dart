@@ -33,7 +33,12 @@ void main() {
         await gateway.verify(source, master);
         final password = Uint8List.fromList(utf8.encode(master));
         try {
-          await gateway.protect(source.token, password);
+          // Windows DPAPI has one mode; the argument is the Android switch.
+          await gateway.protect(
+            source.token,
+            password,
+            mode: UnlockMode.system,
+          );
         } finally {
           password.fillRange(0, password.length, 0);
         }

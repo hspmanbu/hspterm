@@ -4,6 +4,7 @@ import '../app_notice.dart';
 import '../platform/local_storage.dart';
 import '../run_log.dart';
 import 'local_files_model.dart';
+import 'local_location_memory.dart';
 import 'staging_cleanup_port.dart';
 import '../terminal/application_keys.dart';
 import '../src/rust/shortcut_settings.dart' as shortcut;
@@ -574,7 +575,12 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
        typography = typographyController ?? TerminalTypographyController(),
        backendFactory =
            backendFactory ?? (() => const NativeTerminalBackend()) {
-    localStore = LocalFilesController(backend: PlatformLocalStorage());
+    // 本地文件 reopens on this device where it last stood: the place is
+    // kept in a device-local file (see FileLocalLocationMemory).
+    localStore = LocalFilesController(
+      backend: PlatformLocalStorage(),
+      locationMemory: FileLocalLocationMemory(),
+    );
     hosts.clear();
     typography.addListener(_typographyChanged);
     appearance.addListener(_appearanceChanged);

@@ -66,6 +66,11 @@ enum AppLogEvent {
   // Round-12 reconnect retry: a local-edit upload rebased its frozen origin
   // generation onto the live one after a fresh remote stat matched.
   editBaselineRebase,
+  // "信任本机" automatic unlock: stages and fixed platform reason codes
+  // (`kind=trusted_unlock`, `reason=…`, Android `mode=system|plain`); never a
+  // token, password or message.
+  trustedUnlock,
+  trustedUnlockFailed,
 }
 
 /// Current launch only. Accept fixed events/numbers and code locations, never
@@ -89,6 +94,9 @@ class AppRunLog {
     'result',
     'errorCode',
     'kind',
+    // "信任本机": a fixed stage or platform reason word, and the Android mode.
+    'reason',
+    'mode',
     'count',
     'driftMs',
     'buildMs',

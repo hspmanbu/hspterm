@@ -13,6 +13,10 @@
          it keeps the Storage Access Framework trees. Android 10 and below
          never use this permission (scoped storage / SAF as before). -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+    <!-- The system verification of "信任本机" (UnlockPrompt.kt): the platform
+         BiometricPrompt (fingerprint / face / lock-screen credential) is a normal
+         permission; nothing is asked at install or at run time. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC"/>
     <application
         android:label="hspterm"
         android:name="${applicationName}"

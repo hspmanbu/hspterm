@@ -143,13 +143,19 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
 
   /// Touch shell column resizing, the same three paths as the SFTP list
   /// (boundary zones with a guide line, long-press handles, 列设置 under
-  /// 更多); the widths are remembered on this device under 本地.
+  /// 更多); the widths and the sort are remembered on this device under 本地.
   bool get _touch => touchShell;
   bool _touchColumns = false;
   double? _touchGuideX, _touchGuideOrigin, _touchDragBase;
   final _listStackKey = GlobalKey();
   final _headerKey = GlobalKey();
   Timer? _widthSave;
+  VoidCallback? _flushWidths;
+
+  /// The model revision whose remembered layout and sort this panel shows;
+  /// a change (the device record arriving after the panel mounted, a
+  /// layout written elsewhere) re-applies both, like the SFTP panel.
+  Object? _defaultsRevision;
   List<DemoFile>? _visible;
   Object? _visibleKey;
   final _horizontal = ScrollController();
@@ -166,43 +172,89 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
     // Desktop has no settings page to return from; only Android resumes
     // with a permission that may have changed.
     if (androidSafSupported) WidgetsBinding.instance.addObserver(this);
-    _applyRememberedWidths();
+    _applyRemembered();
     _start();
   }
 
-  /// The widths of the last visit, remembered on this device under the
-  /// reserved 本地 key; only ids this build shows survive, anything else
-  /// keeps the default width.
-  void _applyRememberedWidths() {
+  @override
+  void didUpdateWidget(covariant LocalFilesPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _applyRemembered();
+  }
+
+  /// The remembered widths and sort of the last visit (the device record
+  /// under the reserved 本地 key); only ids this build shows survive,
+  /// anything else keeps the default. Re-runs when the model's remembered
+  /// state changes: the record is restored in the background after the
+  /// catalog loads, and a panel that mounted before that reply arrived
+  /// (the landscape start page) would otherwise keep the defaults until
+  /// it was reopened. A width still debouncing is flushed first so the
+  /// user's own drag is never overwritten by the older record.
+  void _applyRemembered() {
+    final revision = (m, m.fileDefaultsRevision);
+    if (_defaultsRevision == revision) return;
+    _widthSave?.cancel();
+    _flushWidths?.call();
+    _defaultsRevision = revision;
+    widths
+      ..clear()
+      ..addAll(fileColumnDefaultWidths);
     final layout = m.rememberedColumns(localFilesColumnKey);
-    if (layout == null) return;
-    for (final entry in layout.widths.entries) {
-      final width = entry.value;
-      if (_localColumnIds.contains(entry.key) &&
-          width.isFinite &&
-          width >= fileColumnMinWidth &&
-          width <= fileColumnMaxWidth) {
-        widths[entry.key] = width;
+    if (layout != null) {
+      for (final entry in layout.widths.entries) {
+        final width = entry.value;
+        if (_localColumnIds.contains(entry.key) &&
+            width.isFinite &&
+            width >= fileColumnMinWidth &&
+            width <= fileColumnMaxWidth) {
+          widths[entry.key] = width;
+        }
       }
     }
+    sortColumn = 0;
+    ascending = true;
+    if (m.rememberedSort(localFilesColumnKey) case final sort?) {
+      if (sort.$1 >= 0 && sort.$1 < _localColumnIds.length) {
+        sortColumn = sort.$1;
+        ascending = sort.$2;
+      }
+    }
+    _visible = null;
   }
 
   /// Remembers the widths under 本地 (drag updates are debounced, a settled
   /// drag or a dialog applies at once).
   void _rememberWidths({bool debounce = false}) {
     _widthSave?.cancel();
-    void save() => m.rememberColumns(
-      localFilesColumnKey,
-      SftpColumnLayout(
-        order: List.of(_localColumnIds),
-        hidden: const {},
-        widths: Map.of(widths),
-      ),
-    );
+    void save() {
+      _flushWidths = null;
+      m.rememberColumns(
+        localFilesColumnKey,
+        SftpColumnLayout(
+          order: List.of(_localColumnIds),
+          hidden: const {},
+          widths: Map.of(widths),
+        ),
+      );
+    }
+
+    _flushWidths = save;
     if (debounce) {
       _widthSave = Timer(const Duration(milliseconds: 800), save);
     } else {
       save();
+    }
+  }
+
+  /// A header tap sorts by [index] (the canonical column index) and, like
+  /// the SFTP list, remembers the sort under 本地 for the next visit.
+  void _sort(int index) {
+    setState(() {
+      ascending = sortColumn == index ? !ascending : true;
+      sortColumn = index;
+    });
+    if (!m.isMock) {
+      m.rememberSort(localFilesColumnKey, index, ascending);
     }
   }
 
@@ -297,12 +349,7 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
                   },
             child: InkWell(
               key: ValueKey('local-column-$id'),
-              onTap: _touchColumns
-                  ? null
-                  : () => setState(() {
-                      ascending = sortColumn == index ? !ascending : true;
-                      sortColumn = index;
-                    }),
+              onTap: _touchColumns ? null : () => _sort(index),
               child: Padding(
                 padding: const EdgeInsets.only(left: 10, right: 10),
                 child: Text(
@@ -366,23 +413,38 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
   }
 
   Future<void> _start() async {
-    if (_picker) {
-      await store.start();
-      return;
-    }
-    final request = m.localFilesRequest;
-    m.localFilesRequest = null;
     try {
+      if (_picker) {
+        await store.start();
+        return;
+      }
+      final request = m.localFilesRequest;
+      m.localFilesRequest = null;
       await store.start(openPath: request);
     } on Object {
       // Reported through the controller's error banner.
     }
+    await _drainNotice();
+  }
+
+  /// The controller fell back from the place it last stood on (a drive
+  /// pulled out, a folder revoked): told once, as a warning.
+  Future<void> _drainNotice() async {
+    final text = store.fallbackNotice;
+    if (text == null) return;
+    store.fallbackNotice = null;
+    if (!mounted) return;
+    await WidgetsBinding.instance.endOfFrame;
+    if (mounted) notice(context, text, level: AppNoticeLevel.warning);
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _widthSave?.cancel();
+    // A width still debouncing (desktop drag that ended as the panel
+    // closed) is written now, like the SFTP panel's.
+    _flushWidths?.call();
     _filter.dispose();
     _horizontal.dispose();
     _vertical.dispose();
@@ -437,10 +499,17 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
     return _visible = list;
   }
 
+  /// Runs a controller action; a failure is reported, and a fallback the
+  /// controller made on the way (a drive pulled out while the app was
+  /// away) is told once.
   void run(Future<void> work) => unawaited(
-    work.catchError((Object error) {
-      if (mounted) notice(context, '操作失败：$error', level: AppNoticeLevel.error);
-    }),
+    work
+        .catchError((Object error) {
+          if (mounted) {
+            notice(context, '操作失败：$error', level: AppNoticeLevel.error);
+          }
+        })
+        .then((_) => _drainNotice()),
   );
 
   // --- touch selection -----------------------------------------------------
@@ -1260,10 +1329,7 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
     final index = fileColumnIds.indexOf(id);
     return InkWell(
       key: ValueKey('local-column-$id'),
-      onTap: () => setState(() {
-        ascending = sortColumn == index ? !ascending : true;
-        sortColumn = index;
-      }),
+      onTap: () => _sort(index),
       child: Padding(
         padding: const EdgeInsets.only(left: 10),
         child: Text(

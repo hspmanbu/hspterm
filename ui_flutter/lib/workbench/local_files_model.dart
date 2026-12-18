@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -5,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../platform/android_file.dart' show androidSafSupported;
 import '../platform/local_storage.dart';
 import '../prototype/model.dart';
+import 'local_location_memory.dart';
 
 /// Identity of a transfer task once it stopped running, for the upload cache
 /// cleanup: [finished] tasks never read their local source again.
@@ -38,8 +40,18 @@ class LocalPasteFailure implements Exception {
 /// Nothing here connects anything or touches a remote; the panel feeds the
 /// resolved local paths to the workbench's transfer queue.
 class LocalFilesController extends ChangeNotifier {
-  LocalFilesController({required this.backend, this.prepare = true});
+  LocalFilesController({
+    required this.backend,
+    this.prepare = true,
+    this.locationMemory,
+  });
   final LocalStorageBackend backend;
+
+  /// Where the last location is kept across runs (null: this controller
+  /// remembers nothing — the download-location picker browses on its
+  /// own). [start] opens the remembered place when it still exists and
+  /// falls back to the app root with [fallbackNotice] when it does not.
+  final LocalLocationMemory? locationMemory;
 
   /// Whether [start] runs the backend's [LocalStorageBackend.prepare]. A
   /// second controller over the same backend (the download-location picker)
@@ -59,6 +71,11 @@ class LocalFilesController extends ChangeNotifier {
   List<LocalEntry> entries = const [];
   bool loading = false, ready = false;
   String? error;
+
+  /// Set when the panel could not return to the place it last stood on
+  /// (a drive pulled out, an authorization revoked, a folder deleted) and
+  /// fell back; the panel shows it once and clears it.
+  String? fallbackNotice;
   final back = <LocalDirectory>[];
   final forward = <LocalDirectory>[];
 
@@ -78,15 +95,90 @@ class LocalFilesController extends ChangeNotifier {
   int _request = 0;
 
   /// Resolves the app root, clears last run's upload cache and loads the
-  /// roots; [openPath] reveals a filesystem path (a download's folder).
+  /// roots; [openPath] reveals a filesystem path (a download's folder) —
+  /// a path no root contains leaves the panel where it would otherwise
+  /// start. Within a run the panel reopens where it stood ([directory] is
+  /// kept); after a restart it returns to the location remembered on this
+  /// device when that place still exists, otherwise to the app root.
   Future<void> start({String? openPath}) async {
     await _ensurePrepared();
     await refreshRoots();
-    if (openPath != null) {
-      await revealPath(openPath);
-    } else if (directory == null) {
+    if (openPath != null && await revealPath(openPath)) return;
+    if (directory != null) return;
+    if (!await _restoreLocation() && directory?.root.id != backend.appRoot.id) {
       await navigate(LocalDirectory(backend.appRoot, ''));
     }
+  }
+
+  /// Opens the location remembered on this device. False when nothing was
+  /// remembered or the place is gone — a drive pulled out, an authorized
+  /// folder revoked, the storage permission turned off, the folder deleted
+  /// — in which case the panel stands on the nearest place that still
+  /// exists (the root, else wherever the caller takes it) and
+  /// [fallbackNotice] names what happened.
+  Future<bool> _restoreLocation() async {
+    final memory = locationMemory;
+    if (memory == null) return false;
+    RememberedLocalLocation? remembered;
+    try {
+      remembered = await memory.load();
+    } on Object {
+      // Convenience only; the app root is the start.
+      return false;
+    }
+    final target = remembered;
+    if (target == null) return false;
+    LocalRoot? root;
+    for (final candidate in roots) {
+      if (candidate.id == target.rootId) root = candidate;
+    }
+    // A volume without the grant is listed by the device but not
+    // browsable; restoring onto it would only hit the authorization.
+    if (root == null || needsStorageAccess(root)) {
+      fallbackNotice = '上次的位置「${target.name}」已不可用，已回到应用内部存储';
+      return false;
+    }
+    // Inside an authorized tree a sub-directory lists through its own
+    // document; one that cannot be walked down to any more would list
+    // the tree's root under the remembered path's name.
+    if (root.uri != null && target.relative.isNotEmpty) {
+      String? document;
+      try {
+        document = await _documentUriOf(LocalDirectory(root, target.relative));
+      } on Object {
+        document = null;
+      }
+      if (document == null) {
+        if (await navigate(LocalDirectory(root, ''))) {
+          fallbackNotice = '上次的目录已不存在，已回到「${root.name}」';
+          return true;
+        }
+        error = null;
+        fallbackNotice = '上次的位置「${target.name}」已不可用，已回到应用内部存储';
+        return false;
+      }
+    }
+    if (await navigate(LocalDirectory(root, target.relative))) return true;
+    // The listing failed: a folder deleted since, a tree whose document
+    // walked away, or a drive that left (navigate already returned the
+    // panel to the app root then). Not an error to banner — the notice says it.
+    error = null;
+    final shown = directory;
+    if (shown != null &&
+        (shown.root.id != target.rootId || shown.relative != target.relative) &&
+        shown.root.id == backend.appRoot.id &&
+        shown.relative.isEmpty) {
+      fallbackNotice = '上次的位置「${target.name}」已不可用，已回到应用内部存储';
+      return false;
+    }
+    if (target.relative.isNotEmpty &&
+        await navigate(LocalDirectory(root, ''))) {
+      fallbackNotice = '上次的目录已不存在，已回到「${root.name}」';
+      return true;
+    }
+    error = null;
+    fallbackNotice = '上次的位置「${target.name}」已不可用，已回到应用内部存储';
+    return false;
   }
 
   Future<void> _ensurePrepared() {
@@ -297,7 +389,11 @@ class LocalFilesController extends ChangeNotifier {
     return true;
   }
 
-  Future<void> navigate(LocalDirectory target, {bool remember = true}) async {
+  /// Shows [target] and lists it; true when the listing arrived. Every
+  /// directory shown this way becomes the location remembered on this
+  /// device (see [locationMemory]); a failed listing leaves the memory
+  /// on the last place that was shown.
+  Future<bool> navigate(LocalDirectory target, {bool remember = true}) async {
     await _ensurePrepared();
     final request = ++_request;
     final origin = directory;
@@ -310,7 +406,7 @@ class LocalFilesController extends ChangeNotifier {
         target.relative,
         parentUri: await _documentUriOf(target),
       );
-      if (request != _request) return;
+      if (request != _request) return false;
     }
     if (origin != null && remember && !_sameDirectory(origin, target)) {
       back.add(origin);
@@ -323,10 +419,10 @@ class LocalFilesController extends ChangeNotifier {
     _notify();
     try {
       final listed = await backend.list(target);
-      if (request != _request) return;
+      if (request != _request) return false;
       entries = List.unmodifiable(listed);
     } catch (error) {
-      if (request != _request) return;
+      if (request != _request) return false;
       // A removable volume pulled out from under the panel (the drive left
       // while the app was in front, so no resume saw it go): the listing
       // fails on a path that is gone. The volumes are re-enumerated; when
@@ -335,18 +431,38 @@ class LocalFilesController extends ChangeNotifier {
       if (target.root.kind == LocalRootKind.volume && await syncVolumes()) {
         if (request == _request &&
             directory?.root.kind != LocalRootKind.volume) {
-          return;
+          return false;
         }
       }
-      if (request != _request) return;
+      if (request != _request) return false;
       _fail('无法读取目录：${describe(error)}');
-      return;
+      return false;
     } finally {
       if (request == _request) {
         loading = false;
         _notify();
       }
     }
+    _rememberLocation(target);
+    return true;
+  }
+
+  /// The location of every directory shown, kept across runs on this
+  /// device only; a write that fails loses the convenience and nothing else.
+  void _rememberLocation(LocalDirectory shown) {
+    final memory = locationMemory;
+    if (memory == null) return;
+    unawaited(
+      memory
+          .save(
+            RememberedLocalLocation(
+              rootId: shown.root.id,
+              name: shown.root.name,
+              relative: shown.relative,
+            ),
+          )
+          .catchError((Object _) {}),
+    );
   }
 
   /// The document URI of a tree directory, remembered from the visit that
