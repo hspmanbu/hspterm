@@ -25,10 +25,6 @@ const touchNarrowBreakpoint = 600.0;
 /// and a single-row key strip. The same width as the narrow breakpoint.
 const touchLandscapeBreakpoint = touchNarrowBreakpoint;
 
-/// Width of the SFTP toolbar row (scaled layout units) below which the row
-/// keeps the two bookmark entries and demotes 新建文件夹 into 更多.
-const touchToolbarCompactWidth = 400.0;
-
 /// Touch shell: the host form (the whole page below the breakpoint) needs
 /// this much height for the fixed title row, the fixed category tabs and a
 /// fixed footer under a usable body — on a phone the footer's two rows of

@@ -262,7 +262,9 @@ abstract final class Desk {
 /// A selection bar passes its 取消 button as [pinned]: when even the 32dp
 /// minimum no longer fits (an interface scale above 1.0× in portrait), the
 /// tools scroll horizontally and that button stays at the right end, so
-/// leaving the selection never depends on scrolling.
+/// leaving the selection never depends on scrolling. A plain row that no
+/// longer fits at 32dp (the same scale on a narrower phone) scrolls its
+/// tools too — its Spacer drops out, there is no free end to push to.
 class TouchToolbarRow extends StatelessWidget {
   const TouchToolbarRow({
     super.key,
@@ -331,11 +333,24 @@ class TouchToolbarRow extends StatelessWidget {
           ),
         );
       }
+      // The tools at their 32dp targets, or scrolling when even those do
+      // not fit; the Spacer goes with the free space it stood for.
+      final fits = slots * width <= box.maxWidth;
       return Theme(
         data: theme,
         child: SizedBox(
           height: height,
-          child: Row(children: children),
+          child: fits
+              ? Row(children: children)
+              : SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (final child in children)
+                        if (child is! Spacer) child,
+                    ],
+                  ),
+                ),
         ),
       );
     },

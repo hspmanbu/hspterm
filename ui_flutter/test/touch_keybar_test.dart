@@ -253,20 +253,79 @@ void main() {
     }
   });
 
-  testWidgets('the strip is compact: 33dp rows', (tester) async {
-    await mount(tester);
-    try {
-      expect(touchKeybarHeight, 33);
-      for (final row in const ['touch-keybar-row-1', 'touch-keybar-row-2']) {
-        expect(
-          tester.getSize(find.byKey(ValueKey(row))).height,
-          touchKeybarHeight,
+  testWidgets(
+    'the strip is compact: 29dp rows with 11dp labels, closer together than at 33dp, every key tappable',
+    (tester) async {
+      await mount(tester);
+      try {
+        // Portrait: two rows of 29dp (down from 33dp) under a 1dp divider:
+        // 59dp instead of 67dp; the labels shrank with the rows.
+        expect(touchKeybarHeight, 29);
+        expect(touchKeybarHeight, lessThan(33));
+        expect(touchKeybarFontSize, 11);
+        expect(touchKeybarFontSize, lessThan(12));
+        for (final row in const ['touch-keybar-row-1', 'touch-keybar-row-2']) {
+          expect(
+            tester.getSize(find.byKey(ValueKey(row))).height,
+            touchKeybarHeight,
+          );
+        }
+        final strip = tester.getSize(
+          find.byKey(const ValueKey('touch-keybar')),
         );
+        expect(strip.height, touchKeybarHeight * 2 + 1);
+        expect(strip.height, lessThan(67), reason: 'was 33 × 2 + 1');
+        // The rows stack without a gap; the labels of the two rows sit
+        // closer than they did at 33dp rows with 12dp labels.
+        final upper = tester.getRect(
+          find.byKey(const ValueKey('touch-key-esc')),
+        );
+        final lower = tester.getRect(
+          find.byKey(const ValueKey('touch-key-left')),
+        );
+        expect(upper.bottom, lower.top);
+        Rect label(String id) => tester.getRect(
+          find.descendant(
+            of: find.byKey(ValueKey('touch-key-$id')),
+            matching: find.byType(Text),
+          ),
+        );
+        expect(
+          label('left').top - label('esc').bottom,
+          lessThan(33 - 12),
+          reason: 'less space between the two rows\' labels',
+        );
+        // Every key keeps a target at least 28dp tall and 32dp wide, on
+        // screen and tappable; its label reads at 11dp.
+        for (final key in [...touchKeyRow1, ...touchKeyRow2]) {
+          final finder = find.byKey(ValueKey('touch-key-${key.id}'));
+          expect(finder.hitTestable(), findsOneWidget, reason: key.id);
+          final size = tester.getSize(finder);
+          expect(size.height, touchKeybarHeight, reason: key.id);
+          expect(size.height, greaterThanOrEqualTo(28), reason: key.id);
+          expect(size.width, greaterThanOrEqualTo(32), reason: key.id);
+          final style = tester
+              .widget<Text>(
+                find.descendant(of: finder, matching: find.byType(Text)),
+              )
+              .style!;
+          expect(style.fontSize, touchKeybarFontSize, reason: key.id);
+        }
+        // A tap on the shrunken keys still reaches the terminal.
+        await tester.tap(find.byKey(const ValueKey('touch-key-esc')));
+        await tester.pump();
+        expect(b.keys.last.key, 'Escape');
+        await tester.tap(find.byKey(const ValueKey('touch-key-del')));
+        await tester.pump();
+        expect(b.keys.last.key, 'Delete');
+        await tester.tap(find.byKey(const ValueKey('touch-key-tilde')));
+        await tester.pump();
+        expect(b.keys.last.text, '~');
+      } finally {
+        await unmount(tester);
       }
-    } finally {
-      await unmount(tester);
-    }
-  });
+    },
+  );
 
   test('symbol key definitions map to single printable characters', () {
     for (final key in [...touchKeyRow1, ...touchKeyRow2]) {
@@ -584,6 +643,20 @@ void main() {
         expect(
           tester.getSize(find.byKey(const ValueKey('touch-keybar'))).height,
           touchKeybarHeight + 1,
+        );
+        // Landscape's single row shrank with the portrait rows: 30dp
+        // with its divider, down from 34dp.
+        expect(
+          tester.getSize(find.byKey(const ValueKey('touch-keybar'))).height,
+          lessThan(34),
+        );
+        expect(
+          tester.getSize(find.byKey(const ValueKey('touch-key-esc'))).height,
+          touchKeybarHeight,
+        );
+        expect(
+          find.byKey(const ValueKey('touch-key-esc')).hitTestable(),
+          findsOneWidget,
         );
         // All 18 keys, terminal order: Esc / Tab / modifiers, arrows, rest.
         expect(touchKeyLandscapeRow.map((k) => k.id).take(9), [

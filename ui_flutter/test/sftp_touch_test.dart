@@ -126,11 +126,11 @@ void main() {
       m.transfers.clear();
       await mount(tester, m);
       final first = row('extra-0.txt'), second = row('extra-1.txt');
-      // Idle row: 书签 / 新建文件夹 / 上传 / 更多 — 粘贴 only once the
-      // clipboard has something.
+      // Idle row: 新建文件 / 新建文件夹 / 上传 / 书签 / 全局书签 / 更多 —
+      // 粘贴 only once the clipboard has something.
       expect(find.byKey(const ValueKey('sftp-toolbar')), findsOneWidget);
       expect(find.byKey(const ValueKey('sftp-selection-bar')), findsNothing);
-      for (final tool in ['bookmarks', 'new-folder', 'upload']) {
+      for (final tool in ['new-file', 'new-folder', 'bookmarks', 'upload']) {
         expect(
           find.byKey(ValueKey('sftp-tool-$tool')),
           findsOneWidget,
@@ -828,25 +828,36 @@ void main() {
     m.dispose();
   });
   testWidgets(
-    'Android: both bookmarks sit at the right end of the toolbar, directly left of 更多; below 400dp 新建文件夹 moves into 更多',
+    'Android: both bookmarks sit at the right end of the toolbar, directly left of 更多; 新建文件 and 新建文件夹 are tools of the bar on every width, 360dp included',
     (tester) => onAndroid(() async {
       final m = WorkbenchModel()..demo();
       m.transfers.clear();
-      await mount(tester, m, width: 400);
-      double right(String key) =>
-          tester.getRect(find.byKey(ValueKey(key))).right;
-      double left(String key) => tester.getRect(find.byKey(ValueKey(key))).left;
-      // A wide row: everything on the bar. The actions on the left, the two
-      // bookmark entries at the right end right before 更多.
-      for (final tool in [
+      const tools = [
+        'sftp-tool-new-file',
         'sftp-tool-new-folder',
         'sftp-tool-upload',
         'sftp-tool-bookmarks',
         'sftp-tool-global-bookmarks',
         'sftp-view-options',
-      ]) {
+      ];
+      await mount(tester, m, width: 400);
+      double right(String key) =>
+          tester.getRect(find.byKey(ValueKey(key))).right;
+      double left(String key) => tester.getRect(find.byKey(ValueKey(key))).left;
+      // A wide row: everything on the bar. The actions on the left — the
+      // two 新建 entries first — the two bookmark entries at the right end
+      // right before 更多.
+      for (final tool in tools) {
         expect(find.byKey(ValueKey(tool)), findsOneWidget, reason: tool);
       }
+      expect(
+        right('sftp-tool-new-file'),
+        lessThanOrEqualTo(left('sftp-tool-new-folder')),
+      );
+      expect(
+        right('sftp-tool-new-folder'),
+        lessThanOrEqualTo(left('sftp-tool-upload')),
+      );
       expect(
         right('sftp-tool-upload'),
         lessThanOrEqualTo(left('sftp-tool-bookmarks')),
@@ -860,7 +871,7 @@ void main() {
         right('sftp-tool-global-bookmarks'),
         lessThanOrEqualTo(left('sftp-view-options')),
       );
-      // Not in the menu any more: the bar carries them.
+      // The menu carries no copy of the 新建 entries: the bar has them.
       await tester.tap(find.byKey(const ValueKey('sftp-view-options')));
       await tester.pumpAndSettle();
       expect(
@@ -868,48 +879,230 @@ void main() {
         findsNothing,
       );
       expect(find.byKey(const ValueKey('sftp-menu-new-folder')), findsNothing);
+      expect(find.text('新建文件夹'), findsNothing);
+      expect(find.text('新建文件'), findsNothing);
       await tester.tapAt(const Offset(760, 560));
       await tester.pumpAndSettle();
 
-      // A 360dp phone: the bookmarks stay, 新建文件夹 gives way.
+      // A 360dp phone: the two 新建 entries stay on the bar like the rest —
+      // nothing gives way. Every tool is shrunk to its target (never under
+      // 32dp), on screen, enabled and tappable; the order is the same.
       await mount(tester, m, width: 360);
-      expect(find.byKey(const ValueKey('sftp-tool-new-folder')), findsNothing);
-      for (final tool in [
-        'sftp-tool-upload',
-        'sftp-tool-bookmarks',
-        'sftp-tool-global-bookmarks',
-        'sftp-view-options',
-      ]) {
-        expect(find.byKey(ValueKey(tool)), findsOneWidget, reason: tool);
-      }
+      expect(find.byKey(const ValueKey('sftp-tool-new-file')), findsOneWidget);
       expect(
-        right('sftp-tool-upload'),
-        lessThanOrEqualTo(left('sftp-tool-bookmarks')),
-      );
-      expect(
-        right('sftp-tool-bookmarks'),
-        lessThanOrEqualTo(left('sftp-tool-global-bookmarks')),
-      );
-      expect(
-        right('sftp-tool-global-bookmarks'),
-        lessThanOrEqualTo(left('sftp-view-options')),
-      );
-      expect(tester.takeException(), isNull, reason: 'the narrow row fits');
-      // 更多 has the folder entry and the column settings.
-      await tester.tap(find.byKey(const ValueKey('sftp-view-options')));
-      await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('sftp-menu-new-folder')),
+        find.byKey(const ValueKey('sftp-tool-new-folder')),
         findsOneWidget,
       );
+      // Everything fits: the toolbar itself does not scroll.
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('sftp-toolbar')),
+          matching: find.byType(SingleChildScrollView),
+        ),
+        findsNothing,
+      );
+      for (final tool in tools) {
+        final finder = find.byKey(ValueKey(tool));
+        expect(finder, findsOneWidget, reason: tool);
+        expect(finder.hitTestable(), findsOneWidget, reason: '$tool taps');
+        final rect = tester.getRect(finder);
+        expect(rect.width, greaterThanOrEqualTo(32), reason: '$tool width');
+        expect(rect.width, lessThanOrEqualTo(40), reason: '$tool width');
+        expect(rect.left, greaterThanOrEqualTo(0), reason: '$tool left');
+        expect(rect.right, lessThanOrEqualTo(360), reason: '$tool right');
+        expect(
+          tester
+              .widget<IconButton>(
+                find.descendant(of: finder, matching: find.byType(IconButton)),
+              )
+              .onPressed,
+          isNotNull,
+          reason: '$tool is enabled',
+        );
+      }
+      for (var i = 1; i < tools.length; i++) {
+        expect(
+          right(tools[i - 1]),
+          lessThanOrEqualTo(left(tools[i])),
+          reason: '${tools[i - 1]} precedes ${tools[i]}',
+        );
+      }
+      expect(tester.takeException(), isNull, reason: 'the narrow row fits');
+      // 更多 on the narrow row: the column settings, and still no 新建
+      // entries — they are on the bar.
+      await tester.tap(find.byKey(const ValueKey('sftp-view-options')));
+      await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('sftp-menu-column-widths')),
         findsOneWidget,
       );
-      await tester.tap(find.byKey(const ValueKey('sftp-menu-new-folder')));
+      expect(find.text('新建文件夹'), findsNothing);
+      expect(find.text('新建文件'), findsNothing);
+      await tester.tapAt(const Offset(760, 560));
+      await tester.pumpAndSettle();
+      // 新建文件夹 on the narrow row opens the same dialog as before.
+      await tester.tap(find.byKey(const ValueKey('sftp-tool-new-folder')));
       await tester.pumpAndSettle();
       expect(find.byType(AlertDialog), findsOneWidget);
       expect(find.textContaining('新建文件夹'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: 新建文件 on the toolbar creates an empty remote file in the directory shown; the list reveals it',
+    (tester) => onAndroid(() async {
+      final m = _RecordingModel()..demo();
+      m.transfers.clear();
+      final source = m.focus!;
+      source.files.addAll(
+        List.generate(40, (i) => DemoFile('f-$i', 'z-file-$i', size: '1 KB')),
+      );
+      await mount(tester, m, width: 360);
+      final before = source.files.length;
+      expect(find.byKey(const ValueKey('file-aaa-created.txt')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('sftp-tool-new-file')));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(find.text('模拟：新建文件'), findsOneWidget);
+      await tester.enterText(
+        find.widgetWithText(TextField, '文件名称'),
+        'aaa-created.txt',
+      );
+      await tester.tap(find.text('创建'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpAndSettle();
+      // The same entry the desktop toolbar's 新建文件 uses: the model's
+      // createRemoteFile (never createRemoteDirectory), in the directory
+      // shown, and the new entry is selected and scrolled into view.
+      expect(m.created, ['file:aaa-created.txt']);
+      expect(source.files.length, before + 1);
+      final created = source.files.firstWhere(
+        (f) => f.name == 'aaa-created.txt',
+      );
+      expect(created.folder, isFalse);
+      expect(created.byteSize, 0);
+      final newRow = find.byKey(const ValueKey('file-aaa-created.txt'));
+      expect(newRow, findsOneWidget);
+      // Scrolled into the list's visible tail (the row is wider than the
+      // phone, so its centre lies under the scrollbar track; the list
+      // viewport is what proves it is on screen).
+      final list = find.ancestor(of: newRow, matching: find.byType(ListView));
+      expect(
+        tester.getRect(newRow).bottom,
+        closeTo(tester.getRect(list).bottom, 1),
+      );
+      expect(tester.widget<Container>(newRow).color, isNotNull);
+      expect(find.byKey(const ValueKey('sftp-selection-bar')), findsNothing);
+      // 新建文件夹 goes through the folder entry, as before.
+      await tester.tap(find.byKey(const ValueKey('sftp-tool-new-folder')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextField, '文件夹名称'),
+        'aaa-folder',
+      );
+      await tester.tap(find.text('创建'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpAndSettle();
+      expect(m.created, ['file:aaa-created.txt', 'folder:aaa-folder']);
+      expect(find.byKey(const ValueKey('file-aaa-folder')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
+
+  testWidgets(
+    'Android: the header draws a divider line on every column boundary; the resize zones through it and the adjust mode handles over it still work',
+    (tester) => onAndroid(() async {
+      final m = _RecordingModel()..demo();
+      m.transfers.clear();
+      await mount(tester, m, width: 400);
+      Rect cell(String id) =>
+          tester.getRect(find.byKey(ValueKey('sftp-column-$id')));
+      Finder divider(String id) =>
+          find.byKey(ValueKey('sftp-column-divider-$id'));
+      final header = tester.getRect(
+        find.byKey(const ValueKey('sftp-column-name')),
+      );
+      // A divider after every column but the last, on the boundary between
+      // it and the next column, 1dp wide and through the header's height.
+      final columns = fileColumnIds;
+      for (final id in columns) {
+        expect(
+          divider(id),
+          id == columns.last ? findsNothing : findsOneWidget,
+          reason: 'divider after $id',
+        );
+      }
+      for (final id in columns.take(columns.length - 1)) {
+        final line = tester.getRect(divider(id));
+        expect(line.width, 1, reason: id);
+        expect(line.right, closeTo(cell(id).right, .01), reason: id);
+        expect(line.left, closeTo(cell(id).left + cell(id).width - 1, .01));
+        expect(line.top, closeTo(header.top, .01), reason: '$id top');
+        expect(line.bottom, closeTo(header.bottom, .01), reason: '$id bottom');
+        expect(
+          divider(id).hitTestable(),
+          findsNothing,
+          reason: '$id paints only',
+        );
+      }
+      // The divider takes no touches: the name column's trailing zone (the
+      // last 12dp, where the line sits) still resizes from a press right
+      // on it.
+      final name = cell('name');
+      expect(name.width, 210);
+      final gesture = await tester.startGesture(
+        Offset(name.right - 1, name.center.dy),
+        kind: PointerDeviceKind.touch,
+      );
+      await gesture.moveBy(const Offset(20, 0));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('touch-column-guide')), findsOneWidget);
+      await gesture.moveBy(const Offset(30, 0));
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(cell('name').width, closeTo(240, 1));
+      expect(find.text('名称  ↓'), findsNothing, reason: 'no sort');
+      // The divider followed the new boundary.
+      expect(
+        tester.getRect(divider('name')).right,
+        closeTo(cell('name').right, .01),
+      );
+      // The adjust mode: the handle sits over the divider, on top of it
+      // and tappable; dragging it resizes too.
+      await longPressAt(tester, cell('name').center);
+      await tester.pumpAndSettle();
+      final handle = find.byKey(const ValueKey('touch-column-handle-name'));
+      expect(handle, findsOneWidget);
+      expect(handle.hitTestable(), findsOneWidget);
+      expect(divider('name'), findsOneWidget, reason: 'the line stays');
+      expect(
+        tester.getRect(handle).center.dx,
+        closeTo(tester.getRect(divider('name')).center.dx, 1),
+      );
+      final drag = await tester.startGesture(
+        tester.getCenter(handle),
+        kind: PointerDeviceKind.touch,
+      );
+      // The touch slop comes first (consumed), then the real 20dp.
+      await drag.moveBy(const Offset(-20, 0));
+      await tester.pump();
+      await drag.moveBy(const Offset(-20, 0));
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(cell('name').width, closeTo(220, 1));
+      expect(
+        tester.getRect(divider('name')).right,
+        closeTo(cell('name').right, .01),
+        reason: 'the line followed the handle drag',
+      );
+      expect(handle, findsOneWidget, reason: 'still adjusting');
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       m.dispose();
@@ -1152,13 +1345,27 @@ class _PathedBackend extends MemoryLocalStorage {
 }
 
 /// A mock that keeps column layouts in memory like the live model's
-/// device-local record, so remembered widths can be checked.
+/// device-local record, so remembered widths can be checked, and notes
+/// which 新建 entry the toolbar sent a name through.
 class _RecordingModel extends WorkbenchModel {
   final columns = <String, SftpColumnLayout>{};
+  final created = <String>[];
   @override
   SftpColumnLayout? rememberedColumns(String hostId) => columns[hostId];
   @override
   void rememberColumns(String hostId, SftpColumnLayout layout) {
     columns[hostId] = layout;
+  }
+
+  @override
+  Future<void> createRemoteFile(TerminalSession session, String name) {
+    created.add('file:$name');
+    return super.createRemoteFile(session, name);
+  }
+
+  @override
+  Future<void> createRemoteDirectory(TerminalSession session, String name) {
+    created.add('folder:$name');
+    return super.createRemoteDirectory(session, name);
   }
 }

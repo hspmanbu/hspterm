@@ -10,8 +10,14 @@ import 'controller.dart';
 const touchShiftModifier = 1, touchAltModifier = 2, touchCtrlModifier = 4;
 
 /// Row height of the strip in logical pixels: compact, so the two rows cost
-/// the terminal as little height as possible above the soft keyboard.
-const touchKeybarHeight = 33.0;
+/// the terminal as little height as possible above the soft keyboard (29dp
+/// each; the strip is 59dp in portrait, 30dp with its divider in landscape).
+const touchKeybarHeight = 29.0;
+
+/// Label size of a key, shrunk with the row (12dp at 33dp rows before) so
+/// the glyph keeps its share of the height and the two rows' labels sit
+/// closer together.
+const touchKeybarFontSize = 11.0;
 
 /// Long-press auto-repeat of the arrow and Delete keys. The press sends one
 /// key at once; after [touchKeyRepeatDelay] the key repeats, and the interval
@@ -400,7 +406,7 @@ class _TouchKeyButtonState extends State<_TouchKeyButton> {
                   definition.label,
                   maxLines: 1,
                   style: TextStyle(
-                    fontSize: 12,
+                    fontSize: touchKeybarFontSize,
                     color: sticky ? scheme.primary : scheme.onSurfaceVariant,
                   ),
                 ),

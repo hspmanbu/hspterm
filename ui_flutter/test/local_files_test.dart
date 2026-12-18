@@ -1016,6 +1016,73 @@ void main() {
       m.dispose();
     }),
   );
+  testWidgets(
+    'Android: the header draws a divider line on every boundary between the columns; the resize zone through it and the handle over it still work',
+    (tester) => onAndroid(() async {
+      final m = _RecordingModel();
+      await mount(tester, m, width: 400);
+      Rect cell(String id) =>
+          tester.getRect(find.byKey(ValueKey('local-column-cell-$id')));
+      Finder divider(String id) =>
+          find.byKey(ValueKey('local-column-divider-$id'));
+      final header = tester.getRect(
+        find.byKey(const ValueKey('local-column-cell-name')),
+      );
+      // A divider after every column but the last, on the boundary between
+      // it and the next column, 1dp wide and through the header's height.
+      const columns = ['name', 'size', 'modified', 'kind'];
+      for (final id in columns) {
+        expect(
+          divider(id),
+          id == columns.last ? findsNothing : findsOneWidget,
+          reason: 'divider after $id',
+        );
+      }
+      for (final id in columns.take(columns.length - 1)) {
+        final line = tester.getRect(divider(id));
+        expect(line.width, 1, reason: id);
+        expect(line.right, closeTo(cell(id).right, .01), reason: id);
+        expect(line.top, closeTo(header.top, .01), reason: '$id top');
+        expect(line.bottom, closeTo(header.bottom, .01), reason: '$id bottom');
+        expect(
+          divider(id).hitTestable(),
+          findsNothing,
+          reason: '$id paints only',
+        );
+      }
+      // The divider takes no touches: a press right on the line (the name
+      // column's trailing zone) resizes as before, and the line follows.
+      final name = cell('name');
+      final gesture = await tester.startGesture(
+        Offset(name.right - 1, name.center.dy),
+        kind: PointerDeviceKind.touch,
+      );
+      await gesture.moveBy(const Offset(20, 0));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('touch-column-guide')), findsOneWidget);
+      await gesture.moveBy(const Offset(20, 0));
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(cell('name').width, 230);
+      expect(
+        tester.getRect(divider('name')).right,
+        closeTo(cell('name').right, .01),
+      );
+      // The adjust mode: its handle sits over the divider, on top, tappable.
+      await longPressAt(tester, cell('size').center);
+      final handle = find.byKey(const ValueKey('local-column-handle-size'));
+      expect(handle, findsOneWidget);
+      expect(handle.hitTestable(), findsOneWidget);
+      expect(divider('size'), findsOneWidget, reason: 'the line stays');
+      expect(
+        tester.getRect(handle).center.dx,
+        closeTo(tester.getRect(divider('size')).center.dx, 1),
+      );
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    }),
+  );
 }
 
 /// A mock that keeps column layouts in memory like the live model's

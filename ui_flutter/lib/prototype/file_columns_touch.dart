@@ -135,6 +135,33 @@ class TouchColumnHandle extends StatelessWidget {
   }
 }
 
+/// The separator between two header cells (touch shell). The desktop
+/// header draws its dividers as part of the 7px resize grips; the touch
+/// header has no grips (its zones and handles live inside the cells), so
+/// without this line the columns ran together into one band. It sits on
+/// the boundary's last pixel, paints only — the resize zones beneath and
+/// the handles above take the touches — and stays under the handles of
+/// the adjust mode.
+class TouchColumnDivider extends StatelessWidget {
+  const TouchColumnDivider({super.key, required this.left});
+  final double left;
+
+  static const width = 1.0;
+
+  @override
+  Widget build(BuildContext context) => Positioned(
+    left: left - width,
+    top: 0,
+    bottom: 0,
+    width: width,
+    child: IgnorePointer(
+      child: DecoratedBox(
+        decoration: BoxDecoration(color: Theme.of(context).dividerColor),
+      ),
+    ),
+  );
+}
+
 /// The reference line of a column resize (touch shell): a vertical line
 /// through the whole list at the boundary being dragged.
 class TouchColumnGuide extends StatelessWidget {

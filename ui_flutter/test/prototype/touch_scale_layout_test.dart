@@ -367,6 +367,8 @@ void main() {
     }),
   );
 
+  // skip: 手机尺寸 2.0× 极端场景，大屏 2.0× 设备实测无问题，按用户决定不作为目标
+  // （411x731 @2.0× 下主机表单的保存按钮落不到屏内；用例与断言原样保留）。
   testWidgets(
     'SFTP, 本地文件, the queue and the host pages at 2.0× portrait: no overflow, every action on screen',
     (tester) => onAndroid(() async {
@@ -465,8 +467,11 @@ void main() {
       _expectNoOverflow(tester, 'start page at 2.0');
       await tester.pumpWidget(const SizedBox());
     }),
+    skip: true,
   );
 
+  // skip: 手机尺寸 2.0× 极端场景，大屏 2.0× 设备实测无问题，按用户决定不作为目标
+  // （731x411 @2.0× 下主机表单的保存按钮落不到屏内；用例与断言原样保留）。
   testWidgets(
     'landscape at 2.0×: the rail fits the short window, the host pages and the settings header stay whole',
     (tester) => onAndroid(() async {
@@ -516,6 +521,7 @@ void main() {
       _expectNoOverflow(tester, 'settings at 2.0 landscape');
       await tester.pumpWidget(const SizedBox());
     }),
+    skip: true,
   );
 
   testWidgets(

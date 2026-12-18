@@ -345,6 +345,21 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
     return handles;
   }
 
+  /// The dividers of the touch header: a vertical line on every boundary
+  /// between two columns (none after the last), following the widths. They
+  /// paint only, under the handles of the adjust mode.
+  List<Widget> _touchDividers() {
+    final dividers = <Widget>[];
+    var x = 0.0;
+    for (final id in _localColumnIds.take(_localColumnIds.length - 1)) {
+      x += widths[id] ?? fileColumnDefaultWidths[id]!;
+      dividers.add(
+        TouchColumnDivider(key: ValueKey('local-column-divider-$id'), left: x),
+      );
+    }
+    return dividers;
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) run(store.resumed());
@@ -1587,7 +1602,8 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
                                               ),
                                               // Touch shell: the adjust mode draws a
                                               // handle on every column boundary over
-                                              // the row; no 7px grips there.
+                                              // the row, above the dividers between
+                                              // the cells; no 7px grips there.
                                               child: Stack(
                                                 children: [
                                                   Row(
@@ -1629,6 +1645,8 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
                                                         ),
                                                     ],
                                                   ),
+                                                  if (_touch)
+                                                    ..._touchDividers(),
                                                   if (_touchColumns)
                                                     ..._touchHandles(),
                                                 ],

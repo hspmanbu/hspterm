@@ -691,8 +691,9 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
   );
 
   /// The column header row. Desktop keeps the 7px resize grips between the
-  /// cells; the touch shell has no grips (its zones and handles live in the
-  /// cells), so every cell spans its whole column.
+  /// cells (their line is the divider); the touch shell has no grips (its
+  /// zones and handles live in the cells), so every cell spans its whole
+  /// column and the dividers between them come from [_touchDividers].
   Widget _headerRow(BuildContext context) => Row(
     children: [
       for (final id in _columns)
@@ -720,6 +721,22 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
         ),
     ],
   );
+
+  /// The dividers of the touch header: a vertical line on every boundary
+  /// between two columns (none after the last), following the widths. They
+  /// paint only, under the handles of the adjust mode.
+  List<Widget> _touchDividers() {
+    final dividers = <Widget>[];
+    var x = 0.0;
+    final columns = _columns.toList();
+    for (final id in columns.take(columns.length - 1)) {
+      x += widths[id] ?? _columnDefaultWidths[id]!;
+      dividers.add(
+        TouchColumnDivider(key: ValueKey('sftp-column-divider-$id'), left: x),
+      );
+    }
+    return dividers;
+  }
 
   /// The handles of the adjust mode: one on every column's right boundary,
   /// resizing that column.
@@ -3000,19 +3017,20 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
   }
 
   /// Android's one toolbar row (the quick bar above the list). Nothing
-  /// selected: 新建文件夹 / 上传 / 粘贴 (whenever the file clipboard has
+  /// selected: 新建文件 / 新建文件夹 / 上传 / 粘贴 (whenever the file clipboard has
   /// something — pasting needs no selection), then — on the right, directly
   /// left of 更多, where they were before — 书签 (this host's) / 全局书签,
-  /// and 更多 (view options, 列设置 and the filter). Below 400dp the row
-  /// keeps both bookmarks and demotes 新建文件夹 into 更多; a wider row or
-  /// landscape shows everything. A long-press selection switches the same
-  /// row, at the same height, to 已选 N 项 + 复制 / 剪切 / 粘贴 / 重命名 /
-  /// 删除 / 下载 / 更多 (the file menu) / 取消, so the list never moves down
-  /// for a separate selection bar. 复制 / 剪切 / 粘贴 go through the same
-  /// dispatch as the context menu: 复制 puts the selection on the remote
-  /// file clipboard, 粘贴 copies or moves it into the directory shown now;
-  /// 下载 picks the save location in the built-in 本地文件 list (发送到本地
-  /// 文件 stays in 更多).
+  /// and 更多 (view options, 列设置 and the filter). The two 新建 entries
+  /// are tools of the bar on every width (never demoted into 更多): on a
+  /// narrow row every tool shrinks — down to 32dp — to keep them all, and
+  /// a row not even that fits scrolls its tools. A long-press selection
+  /// switches the same row, at the same height, to 已选 N 项 + 复制 / 剪切 /
+  /// 粘贴 / 重命名 / 删除 / 下载 / 更多 (the file menu) / 取消, so the list
+  /// never moves down for a separate selection bar. 复制 / 剪切 / 粘贴 go
+  /// through the same dispatch as the context menu: 复制 puts the selection
+  /// on the remote file clipboard, 粘贴 copies or moves it into the
+  /// directory shown now; 下载 picks the save location in the built-in
+  /// 本地文件 list (发送到本地文件 stays in 更多).
   Widget _touchToolbar(BuildContext context) {
     final files = p.files.where((f) => selected.contains(f.id)).toList();
     final single = files.length == 1 ? files.first : null;
@@ -3020,173 +3038,172 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
     final busy = _disconnected || _renameBusy || _deleteBusy;
     final scheme = Theme.of(context).colorScheme;
     final paste = _hasFileClipboard;
-    return LayoutBuilder(
-      builder: (context, box) {
-        // Narrow portrait row: the bookmarks stay, 新建文件夹 moves into
-        // 更多 (the row's own padding is 10 in total).
-        final compact =
-            box.maxWidth + 10 < touchToolbarCompactWidth && !selecting;
-        // Idle tools: the two bookmarks, 上传, 更多, plus 新建文件夹 on a
-        // wide row and 粘贴 with something on the clipboard. The selection
-        // bar's 取消 is pinned at the right end (it never scrolls away).
-        final slots = selecting ? 7 : 4 + (compact ? 0 : 1) + (paste ? 1 : 0);
-        return Container(
-          key: selecting
-              ? const ValueKey('sftp-selection-bar')
-              : const ValueKey('sftp-toolbar'),
-          height: TouchToolbarRow.height,
-          padding: const EdgeInsets.symmetric(horizontal: 5),
-          color: selecting ? scheme.primary.withValues(alpha: .10) : null,
-          child: TouchToolbarRow(
-            slots: slots,
-            pinned: selecting
-                ? Tool(
-                    Icons.close,
-                    '取消选择',
-                    _touchCancelSelection,
-                    key: const ValueKey('sftp-action-cancel'),
-                    size: 16,
-                  )
-                : null,
-            children: [
-              if (selecting) ...[
-                Padding(
-                  padding: const EdgeInsets.only(right: 2),
-                  child: Text(
-                    '已选 ${files.length}',
-                    key: const ValueKey('sftp-selection-count'),
-                    style: TextStyle(fontSize: 10, color: scheme.primary),
-                  ),
-                ),
-                Tool(
-                  Icons.content_copy_outlined,
-                  '复制',
-                  files.isEmpty || busy ? null : () => _touchAction('copy'),
-                  key: const ValueKey('sftp-action-copy'),
-                  size: 17,
-                ),
-                Tool(
-                  Icons.content_cut,
-                  '剪切',
-                  files.isEmpty || busy ? null : () => _touchAction('cut'),
-                  key: const ValueKey('sftp-action-cut'),
-                  size: 17,
-                ),
-                if (_hasFileClipboard)
-                  Tool(
-                    Icons.content_paste,
-                    '粘贴',
-                    busy ? null : () => _touchAction('paste'),
-                    key: const ValueKey('sftp-action-paste'),
-                    size: 17,
-                  ),
-                Tool(
-                  Icons.drive_file_rename_outline,
-                  '重命名',
-                  single == null || busy
-                      ? null
-                      : () {
-                          _touchSelectionDone();
-                          beginRename();
-                        },
-                  key: const ValueKey('sftp-action-rename'),
-                  size: 17,
-                ),
-                Tool(
-                  Icons.delete_outline,
-                  '删除',
-                  files.isEmpty || busy ? null : () => _touchAction('delete'),
-                  key: const ValueKey('sftp-action-delete'),
-                  size: 17,
-                ),
-                Tool(
-                  Icons.download_for_offline_outlined,
-                  '下载',
-                  files.isEmpty || busy ? null : () => _touchAction('download'),
-                  key: const ValueKey('sftp-action-download'),
-                  size: 17,
-                ),
-                Builder(
-                  builder: (context) => Tool(
-                    Icons.more_horiz,
-                    '更多',
-                    files.isEmpty
-                        ? null
-                        : () => _openFileMenuFrom(context, files),
-                    key: const ValueKey('sftp-action-more'),
-                    size: 17,
-                  ),
-                ),
-              ] else ...[
-                if (!compact)
-                  Tool(
-                    Icons.create_new_folder_outlined,
-                    '新建文件夹',
-                    busy ? null : newFolder,
-                    key: const ValueKey('sftp-tool-new-folder'),
-                  ),
-                Tool(
-                  Icons.file_upload_outlined,
-                  m.isMock ? '模拟上传' : '上传',
-                  busy
-                      ? null
-                      : () {
-                          if (m.isMock) {
-                            m.addTransfer('example-upload.zip', upload: true);
-                          } else {
-                            run(upload());
-                          }
-                        },
-                  key: const ValueKey('sftp-tool-upload'),
-                ),
-                if (paste)
-                  Tool(
-                    Icons.content_paste,
-                    '粘贴',
-                    busy
-                        ? null
-                        : () => unawaited(
-                            pasteClipboard().then((_) {
-                              if (mounted) _touchCancelSelection();
-                            }),
-                          ),
-                    key: const ValueKey('sftp-action-paste'),
-                  ),
-                const Spacer(),
-                // The two bookmark entries sit at the right end, directly left
-                // of 更多 (the layout before they were moved into the menu).
-                Builder(
-                  builder: (c) => Tool(
-                    Icons.bookmark_border,
-                    '书签',
-                    () =>
-                        run(showDirectoryBookmarkPopup(c, m, p, global: false)),
-                    key: const ValueKey('sftp-tool-bookmarks'),
-                  ),
-                ),
-                Builder(
-                  builder: (c) => Tool(
-                    Icons.public,
-                    '全局书签',
-                    () =>
-                        run(showDirectoryBookmarkPopup(c, m, p, global: true)),
-                    key: const ValueKey('sftp-tool-global-bookmarks'),
-                  ),
-                ),
-                _viewOptions(compactRow: compact),
-              ],
-            ],
-          ),
-        );
-      },
+    // Idle tools: 新建文件, 新建文件夹, 上传, the two bookmarks, 更多, plus
+    // 粘贴 with something on the clipboard. The selection bar's 取消 is
+    // pinned at the right end (it never scrolls away).
+    final slots = selecting ? 7 : 6 + (paste ? 1 : 0);
+    return Container(
+      key: selecting
+          ? const ValueKey('sftp-selection-bar')
+          : const ValueKey('sftp-toolbar'),
+      height: TouchToolbarRow.height,
+      padding: const EdgeInsets.symmetric(horizontal: 5),
+      color: selecting ? scheme.primary.withValues(alpha: .10) : null,
+      child: TouchToolbarRow(
+        slots: slots,
+        pinned: selecting
+            ? Tool(
+                Icons.close,
+                '取消选择',
+                _touchCancelSelection,
+                key: const ValueKey('sftp-action-cancel'),
+                size: 16,
+              )
+            : null,
+        children: [
+          if (selecting) ...[
+            Padding(
+              padding: const EdgeInsets.only(right: 2),
+              child: Text(
+                '已选 ${files.length}',
+                key: const ValueKey('sftp-selection-count'),
+                style: TextStyle(fontSize: 10, color: scheme.primary),
+              ),
+            ),
+            Tool(
+              Icons.content_copy_outlined,
+              '复制',
+              files.isEmpty || busy ? null : () => _touchAction('copy'),
+              key: const ValueKey('sftp-action-copy'),
+              size: 17,
+            ),
+            Tool(
+              Icons.content_cut,
+              '剪切',
+              files.isEmpty || busy ? null : () => _touchAction('cut'),
+              key: const ValueKey('sftp-action-cut'),
+              size: 17,
+            ),
+            if (_hasFileClipboard)
+              Tool(
+                Icons.content_paste,
+                '粘贴',
+                busy ? null : () => _touchAction('paste'),
+                key: const ValueKey('sftp-action-paste'),
+                size: 17,
+              ),
+            Tool(
+              Icons.drive_file_rename_outline,
+              '重命名',
+              single == null || busy
+                  ? null
+                  : () {
+                      _touchSelectionDone();
+                      beginRename();
+                    },
+              key: const ValueKey('sftp-action-rename'),
+              size: 17,
+            ),
+            Tool(
+              Icons.delete_outline,
+              '删除',
+              files.isEmpty || busy ? null : () => _touchAction('delete'),
+              key: const ValueKey('sftp-action-delete'),
+              size: 17,
+            ),
+            Tool(
+              Icons.download_for_offline_outlined,
+              '下载',
+              files.isEmpty || busy ? null : () => _touchAction('download'),
+              key: const ValueKey('sftp-action-download'),
+              size: 17,
+            ),
+            Builder(
+              builder: (context) => Tool(
+                Icons.more_horiz,
+                '更多',
+                files.isEmpty ? null : () => _openFileMenuFrom(context, files),
+                key: const ValueKey('sftp-action-more'),
+                size: 17,
+              ),
+            ),
+          ] else ...[
+            // The two 新建 entries lead the row like the desktop
+            // toolbar's, whatever the width. 新建文件 creates an empty
+            // remote file through the desktop's own entry
+            // (_newEntry(false) → the model's createRemoteFile, the
+            // SFTP open-with-CREATE|EXCLUDE of an empty file).
+            Tool(
+              Icons.note_add_outlined,
+              '新建文件',
+              busy ? null : newFile,
+              key: const ValueKey('sftp-tool-new-file'),
+            ),
+            Tool(
+              Icons.create_new_folder_outlined,
+              '新建文件夹',
+              busy ? null : newFolder,
+              key: const ValueKey('sftp-tool-new-folder'),
+            ),
+            Tool(
+              Icons.file_upload_outlined,
+              m.isMock ? '模拟上传' : '上传',
+              busy
+                  ? null
+                  : () {
+                      if (m.isMock) {
+                        m.addTransfer('example-upload.zip', upload: true);
+                      } else {
+                        run(upload());
+                      }
+                    },
+              key: const ValueKey('sftp-tool-upload'),
+            ),
+            if (paste)
+              Tool(
+                Icons.content_paste,
+                '粘贴',
+                busy
+                    ? null
+                    : () => unawaited(
+                        pasteClipboard().then((_) {
+                          if (mounted) _touchCancelSelection();
+                        }),
+                      ),
+                key: const ValueKey('sftp-action-paste'),
+              ),
+            const Spacer(),
+            // The two bookmark entries sit at the right end, directly left
+            // of 更多 (the layout before they were moved into the menu).
+            Builder(
+              builder: (c) => Tool(
+                Icons.bookmark_border,
+                '书签',
+                () => run(showDirectoryBookmarkPopup(c, m, p, global: false)),
+                key: const ValueKey('sftp-tool-bookmarks'),
+              ),
+            ),
+            Builder(
+              builder: (c) => Tool(
+                Icons.public,
+                '全局书签',
+                () => run(showDirectoryBookmarkPopup(c, m, p, global: true)),
+                key: const ValueKey('sftp-tool-global-bookmarks'),
+              ),
+            ),
+            _viewOptions(),
+          ],
+        ],
+      ),
     );
   }
 
-  /// 更多 of the toolbar row: the view options. On a narrow portrait row
-  /// 新建文件夹 lives here (the bookmarks keep their places); 列设置 is the
-  /// car-friendly fallback for the column widths. The row's own Builder
-  /// gives the bookmark popup its anchor.
-  Widget _viewOptions({bool compactRow = false}) => Builder(
+  /// 更多 of the toolbar row: the view options. 新建文件 and 新建文件夹
+  /// are tools of the bar itself on every width (see [_touchToolbar]), so
+  /// the menu has no copy of them; 列设置 is the car-friendly fallback for
+  /// the column widths. The row's own Builder gives the bookmark popup its
+  /// anchor.
+  Widget _viewOptions() => Builder(
     builder: (context) => PopupMenuButton<String>(
       key: const ValueKey('sftp-view-options'),
       tooltip: '文件视图选项',
@@ -3198,10 +3215,6 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
         }
         if (s == 'column-widths') {
           unawaited(touchColumnSettings());
-          return;
-        }
-        if (s == 'new-folder') {
-          if (!(_disconnected || _renameBusy || _deleteBusy)) newFolder();
           return;
         }
         if (s == 'search-files') {
@@ -3221,12 +3234,6 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
         });
       },
       itemBuilder: (_) => [
-        if (compactRow)
-          DeskMenuItem(
-            value: 'new-folder',
-            key: const ValueKey('sftp-menu-new-folder'),
-            child: const Text('新建文件夹'),
-          ),
         if (_touch)
           const DeskMenuItem(
             value: 'column-widths',
@@ -3900,6 +3907,12 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
                                                                 _headerRow(
                                                                   context,
                                                                 ),
+                                                                // The dividers
+                                                                // between the
+                                                                // cells, under the
+                                                                // handles.
+                                                                if (_touch)
+                                                                  ..._touchDividers(),
                                                                 if (_touchColumns)
                                                                   ..._touchHandles(),
                                                               ],
