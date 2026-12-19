@@ -92,10 +92,30 @@ Future<void> _pumpBar(
 Finder _chip(String id) => find.byKey(ValueKey('quick-command-$id'));
 Finder _key(String id) => find.byKey(ValueKey(id));
 
+/// The arrow of the group field of the management dialog's form.
+Finder _groupArrow() => find.descendant(
+  of: _key('quick-command-field-group'),
+  matching: find.byType(IconButton),
+);
+
+/// What the group field currently holds.
+String _groupText(WidgetTester tester) => _groupField(tester).controller!.text;
+
+/// Whether the group field has the keyboard focus.
+bool _groupFocused(WidgetTester tester) =>
+    _groupField(tester).focusNode!.hasFocus;
+
+TextField _groupField(WidgetTester tester) => tester.widget<TextField>(
+  find.descendant(
+    of: _key('quick-command-field-group'),
+    matching: find.byType(TextField),
+  ),
+);
+
 void main() {
   group('store', () {
     test(
-      'a fresh device starts with the presets; defaults show one row',
+      'a fresh device starts with the presets; defaults wrap by group',
       () async {
         final c = QuickCommandsController(gateway: MemoryGateway());
         addTearDown(c.dispose);
@@ -120,7 +140,7 @@ void main() {
         expect(c.commands.any((e) => e.command == 'clear'), isTrue);
         expect(c.prefs.value.enabled, isTrue);
         expect(c.prefs.value.position, QuickCommandsPosition.below);
-        expect(c.prefs.value.mode, QuickCommandsBarMode.single);
+        expect(c.prefs.value.mode, QuickCommandsBarMode.multi);
         // Entries that need an argument do not send Enter.
         final tail = c.commands.firstWhere((e) => e.id == 'preset-tail');
         expect(tail.sendEnter, isFalse);
@@ -310,11 +330,12 @@ void main() {
     tearDown(() => c.dispose());
 
     testWidgets(
-      'one row shows the preset buttons with their groups; collapsing hides them',
+      'by default the presets show by group; collapsing the area hides them',
       (tester) async {
         await _pumpBar(tester, controller: c);
         expect(_key('quick-commands-bar'), findsOneWidget);
-        expect(_key('quick-commands-single'), findsOneWidget);
+        expect(_key('quick-commands-multi'), findsOneWidget);
+        expect(_key('quick-commands-single'), findsNothing);
         expect(_chip('preset-ls'), findsOneWidget);
         expect(_key('quick-command-group-查看'), findsOneWidget);
         expect(_key('quick-command-group-服务'), findsOneWidget);
@@ -324,19 +345,25 @@ void main() {
         await tester.pumpAndSettle();
         expect(c.prefs.value.mode, QuickCommandsBarMode.collapsed);
         expect(_chip('preset-ls'), findsNothing);
-        expect(_key('quick-commands-single'), findsNothing);
+        expect(_key('quick-commands-multi'), findsNothing);
         expect(_key('quick-commands-bar'), findsOneWidget);
         await tester.tap(_key('quick-commands-toggle'));
         await tester.pumpAndSettle();
         expect(_chip('preset-ls'), findsOneWidget);
-        // The layout menu offers the three shapes and remembers the choice.
+        // The layout menu offers the two shapes (no one-row layout any
+        // more) and remembers the choice.
+        await tester.tap(_key('quick-commands-layout'));
+        await tester.pumpAndSettle();
+        expect(_key('quick-commands-layout-single'), findsNothing);
+        await tester.tap(_key('quick-commands-layout-collapsed'));
+        await tester.pumpAndSettle();
+        expect(c.prefs.value.mode, QuickCommandsBarMode.collapsed);
         await tester.tap(_key('quick-commands-layout'));
         await tester.pumpAndSettle();
         await tester.tap(_key('quick-commands-layout-multi'));
         await tester.pumpAndSettle();
         expect(c.prefs.value.mode, QuickCommandsBarMode.multi);
         expect(_key('quick-commands-multi'), findsOneWidget);
-        expect(_key('quick-commands-single'), findsNothing);
         expect(_chip('preset-ls'), findsOneWidget);
       },
     );
@@ -505,6 +532,115 @@ void main() {
         expect(gateway.stored!.commands.last.id, added.id);
       },
     );
+
+    testWidgets('group: the arrow lists the saved groups once each, in order; '
+        'a pick fills the field and saves', (tester) async {
+      // One duplicate of a preset group and one that sorts first.
+      await c.add(q('dup', 'uptime', group: '服务'));
+      await c.add(q('alias', 'alias ll', group: 'Alias'));
+      await mount(tester);
+      await tester.tap(_key('quick-command-add-new'));
+      await tester.pumpAndSettle();
+      await tester.enterText(_key('quick-command-field-command'), 'git status');
+      // Nothing typed into the field: the arrow alone opens the list.
+      await tester.tap(_groupArrow());
+      await tester.pumpAndSettle();
+      // The arrow opens the list and leaves the field ready for typing.
+      expect(_groupText(tester), isEmpty);
+      expect(_groupFocused(tester), isTrue);
+      const listed = ['Alias', '导航', '服务', '查看'];
+      for (final name in listed) {
+        expect(find.widgetWithText(MenuItemButton, name), findsOneWidget);
+      }
+      expect(find.byType(MenuItemButton), findsNWidgets(listed.length));
+      final tops = [
+        for (final name in listed)
+          tester.getTopLeft(find.widgetWithText(MenuItemButton, name)).dy,
+      ];
+      expect(tops, orderedEquals(tops.toList()..sort()));
+      // The arrow toggles the list; so does a tap into the field.
+      await tester.tap(_groupArrow());
+      await tester.pumpAndSettle();
+      expect(find.byType(MenuItemButton), findsNothing);
+      await tester.tap(_key('quick-command-field-group'));
+      await tester.pumpAndSettle();
+      expect(find.byType(MenuItemButton), findsNWidgets(listed.length));
+      await tester.tap(_key('quick-command-field-group'));
+      await tester.pumpAndSettle();
+      expect(find.byType(MenuItemButton), findsNothing);
+      await tester.tap(_groupArrow());
+      await tester.pumpAndSettle();
+      expect(find.byType(MenuItemButton), findsNWidgets(listed.length));
+      await tester.tap(find.widgetWithText(MenuItemButton, '服务'));
+      await tester.pumpAndSettle();
+      expect(find.byType(MenuItemButton), findsNothing);
+      expect(_groupText(tester), '服务');
+      await tester.tap(_key('quick-command-save'));
+      await tester.pumpAndSettle();
+      expect(c.commands.last.group, '服务');
+      expect(gateway.stored!.commands.last.group, '服务');
+    });
+
+    testWidgets('group: a typed name the list does not know saves as typed; '
+        'Enter with no match keeps it', (tester) async {
+      await mount(tester);
+      await tester.tap(_key('quick-command-add-new'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        _key('quick-command-field-command'),
+        'tail -f app.log',
+      );
+      await tester.enterText(_key('quick-command-field-group'), '日志');
+      await tester.pumpAndSettle();
+      // Typing opened the list too; nothing is highlighted for an unknown
+      // name, and Enter closes it without replacing the text.
+      expect(find.widgetWithText(MenuItemButton, '查看'), findsOneWidget);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(find.byType(MenuItemButton), findsNothing);
+      expect(_groupText(tester), '日志');
+      await tester.tap(_key('quick-command-save'));
+      await tester.pumpAndSettle();
+      expect(c.commands.last.group, '日志');
+      // The new group is in the list next time the arrow opens it.
+      await tester.tap(_key('quick-command-add-new'));
+      await tester.pumpAndSettle();
+      await tester.tap(_groupArrow());
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(MenuItemButton, '日志'), findsOneWidget);
+    });
+
+    testWidgets('group: typing highlights the first match and Enter fills it', (
+      tester,
+    ) async {
+      await mount(tester);
+      await tester.tap(_key('quick-command-add-new'));
+      await tester.pumpAndSettle();
+      await tester.enterText(_key('quick-command-field-group'), '查');
+      await tester.pumpAndSettle();
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(_groupText(tester), '查看');
+      expect(find.byType(MenuItemButton), findsNothing);
+    });
+
+    testWidgets('group: with no saved groups the list says so', (tester) async {
+      for (final command in c.commands) {
+        await c.remove(command.id);
+      }
+      await mount(tester);
+      await tester.tap(_key('quick-command-add-new'));
+      await tester.pumpAndSettle();
+      await tester.tap(_groupArrow());
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(MenuItemButton, '暂无分组'), findsOneWidget);
+      expect(find.byType(MenuItemButton), findsOneWidget);
+      // The field still takes a new name.
+      await tester.tap(_key('quick-command-field-group'));
+      await tester.pumpAndSettle();
+      await tester.enterText(_key('quick-command-field-group'), '首个');
+      expect(_groupText(tester), '首个');
+    });
 
     testWidgets('edit and delete apply at once; an empty command is refused', (
       tester,
@@ -722,7 +858,13 @@ void main() {
       expect(c.prefs.value.position, QuickCommandsPosition.above);
       await tester.tap(_key('quick-commands-mode'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('多行 · 自动换行').last);
+      await tester.tap(find.text('折叠 · 仅标题栏').last);
+      await tester.pumpAndSettle();
+      expect(c.prefs.value.mode, QuickCommandsBarMode.collapsed);
+      expect(gateway.stored!.prefs.mode, QuickCommandsBarMode.collapsed);
+      await tester.tap(_key('quick-commands-mode'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('多行 · 按分类分段 · 自动换行').last);
       await tester.pumpAndSettle();
       expect(c.prefs.value.mode, QuickCommandsBarMode.multi);
       expect(_key('quick-commands-multi'), findsOneWidget);

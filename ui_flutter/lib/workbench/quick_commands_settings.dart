@@ -73,7 +73,8 @@ class _QuickCommandsSettingsPanelState
         const SizedBox(height: 4),
         const Text(
           '终端区域下方的常用命令按钮（仅桌面）。点击即把命令文本发送到当前终端；'
-          '不新增本地 Shell，不同步、不包含凭据。按钮区标题栏可随时折叠。',
+          '不新增本地 Shell，不同步、不包含凭据。按钮按分类分段、自动换行，'
+          '点击分类名可折叠该分类（本机记忆）；按钮区标题栏可随时整体折叠。',
           style: TextStyle(fontSize: 10),
         ),
         CompactSettingsToggle(
@@ -119,8 +120,10 @@ class _QuickCommandsSettingsPanelState
             decoration: const InputDecoration(labelText: '默认展开方式'),
             items: const [
               DropdownMenuItem(value: 'collapsed', child: Text('折叠 · 仅标题栏')),
-              DropdownMenuItem(value: 'single', child: Text('一行 · 横向滚动')),
-              DropdownMenuItem(value: 'multi', child: Text('多行 · 自动换行')),
+              DropdownMenuItem(
+                value: 'multi',
+                child: Text('多行 · 按分类分段 · 自动换行'),
+              ),
             ],
             onChanged: (value) {
               if (value != null) {

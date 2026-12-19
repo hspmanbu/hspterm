@@ -57,6 +57,7 @@ class _QuickCommandsDialogState extends State<QuickCommandsDialog> {
   final _label = TextEditingController(),
       _command = TextEditingController(),
       _group = TextEditingController();
+  final _groupFocus = FocusNode();
   final _listScroll = ScrollController();
 
   QuickCommandsController get c => widget.controller;
@@ -96,6 +97,7 @@ class _QuickCommandsDialogState extends State<QuickCommandsDialog> {
     _label.dispose();
     _command.dispose();
     _group.dispose();
+    _groupFocus.dispose();
     _listScroll.dispose();
     super.dispose();
   }
@@ -577,6 +579,62 @@ class _QuickCommandsDialogState extends State<QuickCommandsDialog> {
     );
   }
 
+  /// The groups the saved commands already use (every scope), each once,
+  /// in a fixed order.
+  List<String> get _groups => {
+    for (final q in c.commands)
+      if (q.group.trim().isNotEmpty) q.group.trim(),
+  }.toList()..sort();
+
+  /// The group field: free text, but the arrow (or a tap into the field)
+  /// lists the groups in use; picking one fills it in. Enter with nothing
+  /// highlighted reports null, which must not wipe what was typed.
+  Widget _groupField() {
+    final groups = _groups;
+    return DropdownMenu<String>(
+      key: const ValueKey('quick-command-field-group'),
+      controller: _group,
+      // An explicit node keeps the field editable on every platform (the
+      // mobile default is a read-only select) and lets the arrow hand the
+      // focus back to it for typing.
+      focusNode: _groupFocus,
+      // Typing highlights the first match instead of hiding the rest, so a
+      // name that matches nothing does not leave an empty list.
+      enableFilter: false,
+      enableSearch: true,
+      expandedInsets: EdgeInsets.zero,
+      decorationBuilder: (_, controller) => InputDecoration(
+        labelText: '分组',
+        isDense: true,
+        // The stock arrow claims a 40px slot under the app theme, which made
+        // this field taller than the plain one and than its neighbour.
+        suffixIcon: IconButton(
+          tooltip: '选择已有分组',
+          isSelected: controller.isOpen,
+          icon: const Icon(Icons.arrow_drop_down),
+          selectedIcon: const Icon(Icons.arrow_drop_up),
+          onPressed: () {
+            controller.isOpen ? controller.close() : controller.open();
+            _groupFocus.requestFocus();
+          },
+        ),
+        suffixIconConstraints: const BoxConstraints(
+          minWidth: 34,
+          minHeight: 34,
+        ),
+      ),
+      dropdownMenuEntries: [
+        if (groups.isEmpty)
+          const DropdownMenuEntry(value: '', label: '暂无分组', enabled: false),
+        for (final group in groups)
+          DropdownMenuEntry(value: group, label: group),
+      ],
+      onSelected: (value) {
+        if (value != null) _group.text = value;
+      },
+    );
+  }
+
   Widget _form(ThemeData theme) {
     final knownHost =
         _hostId != null && widget.hosts.any((h) => h.$1 == _hostId);
@@ -619,14 +677,7 @@ class _QuickCommandsDialogState extends State<QuickCommandsDialog> {
             Expanded(
               child: Padding(
                 padding: const EdgeInsets.only(top: 10),
-                child: TextField(
-                  key: const ValueKey('quick-command-field-group'),
-                  controller: _group,
-                  decoration: const InputDecoration(
-                    labelText: '分组',
-                    isDense: true,
-                  ),
-                ),
+                child: _groupField(),
               ),
             ),
             const SizedBox(width: 10),

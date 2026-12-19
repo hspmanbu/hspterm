@@ -117,11 +117,13 @@ enum QuickCommandsBarMode {
   /// Only the title row; the buttons stay hidden until expanded.
   collapsed,
 
-  /// One scrollable row of buttons (the documented default).
+  /// Earlier builds: one scrollable row of buttons. No longer offered;
+  /// a stored document that names it reads as [multi] (see
+  /// [QuickCommandsPrefs.normalized]).
   single,
 
-  /// All buttons, wrapped over as many rows as needed (bounded; scrolls
-  /// beyond three rows).
+  /// The buttons by group, each group a segment that wraps over as many
+  /// rows as needed (bounded; scrolls beyond the cap). The default.
   multi,
 }
 
@@ -130,27 +132,54 @@ class QuickCommandsPrefs {
   const QuickCommandsPrefs({
     this.enabled = true,
     this.position = QuickCommandsPosition.below,
-    this.mode = QuickCommandsBarMode.single,
+    this.mode = QuickCommandsBarMode.multi,
+    this.collapsedGroups = const {},
   });
 
   final bool enabled;
   final QuickCommandsPosition position;
   final QuickCommandsBarMode mode;
 
+  /// The groups folded down to their name row in the command area, by
+  /// stored group name (the commands without a group: the empty string).
+  final Set<String> collapsedGroups;
+
+  /// The preferences as this build shows them: a device that still has
+  /// the one-row layout gets the wrapped one.
+  QuickCommandsPrefs get normalized => mode == QuickCommandsBarMode.single
+      ? copyWith(mode: QuickCommandsBarMode.multi)
+      : this;
+
   QuickCommandsPrefs copyWith({
     bool? enabled,
     QuickCommandsPosition? position,
     QuickCommandsBarMode? mode,
+    Set<String>? collapsedGroups,
   }) => QuickCommandsPrefs(
     enabled: enabled ?? this.enabled,
     position: position ?? this.position,
     mode: mode ?? this.mode,
+    collapsedGroups: collapsedGroups ?? this.collapsedGroups,
   );
+
+  @override
+  bool operator ==(Object other) =>
+      other is QuickCommandsPrefs &&
+      other.enabled == enabled &&
+      other.position == position &&
+      other.mode == mode &&
+      other.collapsedGroups.length == collapsedGroups.length &&
+      other.collapsedGroups.containsAll(collapsedGroups);
+
+  @override
+  int get hashCode =>
+      Object.hash(enabled, position, mode, collapsedGroups.length);
 
   Map<String, Object?> toJson() => {
     'enabled': enabled,
     'position': position.name,
     'mode': mode.name,
+    'collapsedGroups': (collapsedGroups.toList()..sort()),
   };
 
   static QuickCommandsPrefs? fromJson(Object? value) {
@@ -163,11 +192,20 @@ class QuickCommandsPrefs {
     );
     final mode = _enumByName(QuickCommandsBarMode.values, value['mode']);
     if (position == null || mode == null) return null;
+    // Entries that are not strings are skipped (a stale group name is
+    // harmless: nothing matches it, nothing shows folded).
+    final stored = value['collapsedGroups'];
+    final collapsedGroups = <String>{
+      if (stored is List)
+        for (final name in stored)
+          if (name is String) name,
+    };
     return QuickCommandsPrefs(
       enabled: enabled ?? true,
       position: position,
       mode: mode,
-    );
+      collapsedGroups: collapsedGroups,
+    ).normalized;
   }
 
   static T? _enumByName<T extends Enum>(List<T> values, Object? name) {
@@ -393,7 +431,7 @@ class QuickCommandsController extends ChangeNotifier {
       if (_disposed) return;
       if (stored != null) {
         _commands = List.unmodifiable(stored.commands);
-        _prefs.value = stored.prefs;
+        _prefs.value = stored.prefs.normalized;
       }
       _loaded = true;
       _error = null;
@@ -508,6 +546,25 @@ class QuickCommandsController extends ChangeNotifier {
       _setPrefs(_prefs.value.copyWith(position: value));
   Future<void> setMode(QuickCommandsBarMode value) =>
       _setPrefs(_prefs.value.copyWith(mode: value));
+
+  /// Whether the command area shows [group] folded down to its name.
+  bool isGroupCollapsed(String group) =>
+      _prefs.value.collapsedGroups.contains(group);
+
+  /// Folds or unfolds [group] in the command area; remembered per
+  /// device with the other preferences, so it survives a restart.
+  Future<void> setGroupCollapsed(String group, bool collapsed) {
+    final next = {..._prefs.value.collapsedGroups};
+    if (collapsed) {
+      next.add(group);
+    } else {
+      next.remove(group);
+    }
+    return _setPrefs(_prefs.value.copyWith(collapsedGroups: next));
+  }
+
+  Future<void> toggleGroupCollapsed(String group) =>
+      setGroupCollapsed(group, !isGroupCollapsed(group));
 
   Future<void> _setPrefs(QuickCommandsPrefs next) async {
     if (_disposed || next == _prefs.value) return;
