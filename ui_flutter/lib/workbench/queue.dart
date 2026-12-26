@@ -15,7 +15,7 @@ import 'package:flutter/services.dart';
 import '../platform/android_file.dart';
 import '../platform/touch_shell.dart';
 import '../prototype/design.dart';
-import '../prototype/model.dart' show DemoFile;
+import '../prototype/model.dart' show DemoFile, RemoteDeleteResult;
 
 import '../run_log.dart';
 import '../src/rust/api.dart' as rust;
@@ -815,34 +815,70 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
       '此操作不可撤销，不会移入回收站；删除后移除对应的任务记录。',
       accept: '删除并移除记录',
       danger: true,
+      autofocusAccept: true,
     );
     if (!confirmed || !mounted) return;
     final removed = <jobs.TransferTaskView>[];
     final refused = <String>[];
     for (final entry in bySession.entries) {
-      final result = await m.deleteRemotePaths(
-        entry.key,
-        entry.value.map((t) => t.remote).toList(),
+      final RemoteDeleteResult result;
+      try {
+        result = await m.deleteRemotePaths(
+          entry.key,
+          entry.value.map((t) => t.remote).toList(),
+        );
+      } catch (error, stack) {
+        // One session's refusal (its connection changed before the batch)
+        // must not abandon the other sessions' files; its records stay and
+        // its paths count as not deleted.
+        AppRunLog.instance.event(
+          AppLogEvent.fileDeleteFailed,
+          terminal: entry.key.controller.id,
+          generation: entry.key.controller.generation,
+          count: entry.value.length,
+          error: error,
+          stack: stack,
+          fields: {'kind': 'uploaded', 'result': 'refused'},
+        );
+        refused.addAll(entry.value.map((t) => t.remote));
+        continue;
+      }
+      AppRunLog.instance.event(
+        AppLogEvent.fileDelete,
+        terminal: entry.key.controller.id,
+        generation: entry.key.controller.generation,
+        count: entry.value.length,
+        fields: {
+          'kind': 'uploaded',
+          'succeeded': result.succeeded.length,
+          'failed': result.failed.length,
+          'result': result.fullySucceeded ? 'ok' : 'partial',
+        },
       );
       final gone = result.succeeded.toSet();
       removed.addAll(entry.value.where((t) => gone.contains(t.remote)));
       refused.addAll(result.failed.map((failure) => failure.path));
     }
     if (removed.isNotEmpty) await m.removeTransferTasks(removed);
-    if (!mounted) return;
-    if (refused.isEmpty) {
-      notice(
-        context,
-        '已删除 ${removed.length} 个已上传文件并移除记录',
-        level: AppNoticeLevel.success,
+    final message = refused.isEmpty
+        ? '已删除 ${removed.length} 个已上传文件并移除记录'
+        : '删除了 ${removed.length} 个已上传文件，${refused.length} 项未能删除（记录已保留）：${refused.take(3).join('、')}${refused.length > 3 ? '…' : ''}';
+    final level = refused.isEmpty
+        ? AppNoticeLevel.success
+        : AppNoticeLevel.warning;
+    if (!mounted) {
+      // The queue view moved on while the batch ran; the outcome must still
+      // reach the user through the process-wide quiet channel, never a
+      // silent "nothing happened" after a confirmed destructive operation.
+      quietNoticeNotifier.value = QuietNotice(
+        message,
+        level,
+        DateTime.now(),
+        null,
       );
-    } else {
-      notice(
-        context,
-        '删除了 ${removed.length} 个已上传文件，${refused.length} 项未能删除（记录已保留）：${refused.take(3).join('、')}${refused.length > 3 ? '…' : ''}',
-        level: AppNoticeLevel.warning,
-      );
+      return;
     }
+    notice(context, message, level: level, popup: refused.isEmpty);
   }
 
   Future<void> batch(String command) async {

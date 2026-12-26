@@ -616,7 +616,13 @@ class RemoteInspectionController extends ChangeNotifier {
           // Busy is a definite refusal before execution, never an unknown ACK:
           // back off exponentially instead of a fixed-period silent retry, and
           // degrade to an explicit reconnect hint once the channel stays owned.
-          if (appMessage(e) == '远端检查正在处理或等待旧通道结束；未开始新请求') {
+          // A sample that overran its deadline (unconfirmed) or met the parked
+          // inspector (not released) is the same family: the native side keeps
+          // watching the channel and clears itself once the peer retires it,
+          // and only a further sample can prove that. Stopping here would
+          // leave the resource bar dead until a reconnect, so these back off
+          // like Busy instead of halting for good.
+          if (_channelPending(appMessage(e))) {
             _busyStreak += 1;
             if (currentActivity != null) _sampleDelayed = true;
             if (_busyStreak >= _busyStreakLimit) {
@@ -636,6 +642,13 @@ class RemoteInspectionController extends ChangeNotifier {
     }());
     return done.future;
   }
+
+  /// The native channel is still owned or not yet retired by the peer; the
+  /// request was refused or unconfirmed and a later one may succeed.
+  static bool _channelPending(String message) =>
+      message == '远端检查正在处理或等待旧通道结束；未开始新请求' ||
+      message == '远端检查已取消或超时；原 SSH 不会自动重连，结束进程结果可能未确认' ||
+      message == '远端检查通道未释放；已暂停检查，建议重连会话后重试';
 
   bool _accept(InspectionSource s, int epoch) =>
       !_closing && epoch == _epoch && _current(s);

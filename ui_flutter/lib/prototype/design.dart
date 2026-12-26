@@ -447,7 +447,8 @@ void notice(
   BuildContext context,
   String message, {
   AppNoticeLevel level = AppNoticeLevel.info,
-}) => showAppNotice(context, message, level: level);
+  bool popup = false,
+}) => showAppNotice(context, message, level: level, popup: popup);
 
 Future<bool> confirm(
   BuildContext context,
@@ -455,7 +456,11 @@ Future<bool> confirm(
   String body, {
   String accept = '确认',
   bool danger = false,
+  bool autofocusAccept = false,
 }) async {
+  // Enter activates the focused action. The safe default keeps 取消 focused
+  // (Enter declines, Escape still dismisses); a caller that documents Enter as
+  // its confirm key opts the accept button in explicitly.
   return await showBoundedDialog<bool>(
         context,
         (c) => AlertDialog(
@@ -464,11 +469,12 @@ Future<bool> confirm(
           content: SizedBox(width: 380, child: Text(body)),
           actions: [
             TextButton(
-              autofocus: true,
+              autofocus: !autofocusAccept,
               onPressed: () => Navigator.pop(c, false),
               child: const Text('取消'),
             ),
             FilledButton(
+              autofocus: autofocusAccept,
               style: danger
                   ? FilledButton.styleFrom(
                       backgroundColor: Theme.of(c).colorScheme.error,

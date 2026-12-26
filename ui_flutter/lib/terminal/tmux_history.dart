@@ -130,7 +130,7 @@ class TmuxHistoryTracker extends ChangeNotifier {
     final pending = _pending;
     _pending = null;
     _busy = true;
-    var busyRetry = false;
+    var backoff = false;
     try {
       final raw = await (c.backend as TerminalTmuxHistoryBackend).tmuxHistory(
         id,
@@ -157,8 +157,16 @@ class TmuxHistoryTracker extends ChangeNotifier {
         notifyListeners();
       }
     } catch (error) {
-      busyRetry = appMessage(error) == '远端检查正在处理或等待旧通道结束；未开始新请求';
-      if (busyRetry) {
+      final message = appMessage(error);
+      final busyRetry = message == '远端检查正在处理或等待旧通道结束；未开始新请求';
+      // The parked inspector refuses every non-sample probe until the peer
+      // retires its channel; that is the same "channel still owned" family as
+      // Busy. Re-polling at the base second forever only produced an error
+      // line per second in the log and hid the reconnect hint, so back off
+      // the same way and keep the last proven snapshot meanwhile.
+      final parked = message == '远端检查通道未释放；已暂停检查，建议重连会话后重试';
+      backoff = busyRetry || parked;
+      if (backoff) {
         // Preserve the proven snapshot while the channel is owned elsewhere.
         // Retry a pending seek via the backed-off poll, never a busy loop.
         _busyStreak += 1;
@@ -175,7 +183,7 @@ class TmuxHistoryTracker extends ChangeNotifier {
       } else {
         _resetBusyState();
       }
-      if (!busyRetry &&
+      if (!backoff &&
           !_disposed &&
           identical(source, c) &&
           c.id == id &&
@@ -188,7 +196,7 @@ class TmuxHistoryTracker extends ChangeNotifier {
       }
     } finally {
       _busy = false;
-      if (!busyRetry && !_disposed && _pending != null && _eligible) {
+      if (!backoff && !_disposed && _pending != null && _eligible) {
         unawaited(request());
       } else if (_eligible && _timer == null && !_disposed) {
         _arm();

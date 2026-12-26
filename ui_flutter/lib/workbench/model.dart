@@ -3066,29 +3066,50 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
   ) async {
     final s = _connected(session);
     final frozen = List<String>.unmodifiable(paths);
+    // An empty batch must never come back as "deleted 0 items" success: the
+    // caller lost its selection somewhere and has to hear that.
+    if (frozen.isEmpty) throw StateError('没有可删除的路径');
     final affected = frozen.map((path) {
       final index = path.lastIndexOf('/');
       return index <= 0 ? '/' : path.substring(0, index);
     }).toSet();
+    // The deleted entries themselves: their own cached listings (and those
+    // of every descendant browsed earlier) are now listings of paths that no
+    // longer exist. Dropping them is what keeps a later navigation to such a
+    // path from showing the deleted content as still present.
+    final retired = frozen
+        .map((path) => path.replaceAll(RegExp(r'/+$'), ''))
+        .where((path) => path.isNotEmpty)
+        .toSet();
+    final done = _beginSftpActivity(s, '正在删除 ${frozen.length} 项…');
     RemoteDeleteResult? outcome;
-    await _mutateAndRefresh(s, (id, generation) async {
-      final batch = await rust.sftpRemoveBatch(
-        id: id,
-        paths: frozen,
-        expectedGeneration: generation,
+    try {
+      await _mutateAndRefresh(
+        s,
+        (id, generation) async {
+          final batch = await rust.sftpRemoveBatch(
+            id: id,
+            paths: frozen,
+            expectedGeneration: generation,
+          );
+          outcome = RemoteDeleteResult(
+            succeeded: List<String>.unmodifiable(batch.succeeded),
+            failed: List<RemoteDeleteFailure>.unmodifiable([
+              for (final failure in batch.failed)
+                RemoteDeleteFailure(
+                  failure.path,
+                  failure.reasonCode,
+                  failure.reasonText,
+                ),
+            ]),
+          );
+        },
+        affectedDirectories: affected,
+        retiredRoots: retired,
       );
-      outcome = RemoteDeleteResult(
-        succeeded: List<String>.unmodifiable(batch.succeeded),
-        failed: List<RemoteDeleteFailure>.unmodifiable([
-          for (final failure in batch.failed)
-            RemoteDeleteFailure(
-              failure.path,
-              failure.reasonCode,
-              failure.reasonText,
-            ),
-        ]),
-      );
-    }, affectedDirectories: affected);
+    } finally {
+      done();
+    }
     // _mutateAndRefresh only completes without throwing when the mutation
     // above ran, which always assigns the outcome.
     return outcome!;
@@ -3108,12 +3129,14 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
     LiveTerminalSession session,
     Future<void> Function(int id, int generation) mutation, {
     required Set<String> affectedDirectories,
+    Set<String> retiredRoots = const {},
   }) {
     final id = session.controller.id!,
         generation = session.controller.generation;
     final originalPath = session.path, epoch = session.directoryEpoch;
     _checkSftpMutation(session, id, generation);
     final affected = Set<String>.unmodifiable(affectedDirectories);
+    final retired = Set<String>.unmodifiable(retiredRoots);
     final operation = () async {
       Object? failure;
       StackTrace? trace;
@@ -3130,6 +3153,20 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
           session.controller.generation == generation) {
         for (final path in affected) {
           session.directoryCache.remove(path);
+        }
+        // A deleted directory and everything below it: every cached listing
+        // under a retired root describes content that no longer exists.
+        if (retired.isNotEmpty) {
+          for (final key
+              in session.directoryCache.files.keys
+                  .where(
+                    (key) => retired.any(
+                      (root) => key == root || key.startsWith('$root/'),
+                    ),
+                  )
+                  .toList()) {
+            session.directoryCache.remove(key);
+          }
         }
         if (!isClosing &&
             session.controller.connected &&

@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hspterm/src/rust/api.dart' as rust;
 import 'package:hspterm/terminal/backend.dart';
 import 'package:hspterm/terminal/controller.dart';
+import 'package:hspterm/workbench/model.dart';
 
 import 'native_bridge_test.dart' show waitFor;
 import 'support/local_sshd.dart';
@@ -133,6 +134,100 @@ void main() {
       } finally {
         await c.shutdown();
         c.dispose();
+        await server.close();
+      }
+    },
+    timeout: const Timeout(Duration(minutes: 2)),
+    skip: !Platform.isLinux,
+  );
+
+  // Live model: the listings a deleted directory leaves behind. Browsing
+  // /a/b and /a caches both; deleting /a from its parent must retire the
+  // directory's own listing and every cached descendant with it, or a later
+  // navigation back to /a or /a/b shows the deleted content as still present.
+  test(
+    'deleting a browsed directory retires its cached listing and every cached descendant',
+    () async {
+      await initializeRust();
+      final server = await LocalSshd.start();
+      final m = LiveWorkbenchModel();
+      try {
+        await rust.unlockVault(
+          path: '${server.directory.path}/retire-cache.vault',
+          password: 'test-only-retire-cache-master',
+        );
+        await rust.saveProfile(
+          profile: rust.Profile(
+            id: '',
+            name: 'retire cache fixture',
+            address: '127.0.0.1',
+            port: server.port,
+            username: server.username,
+            privateKey: true,
+          ),
+          secret: server.privateKey,
+          passphrase: 'test-only-passphrase',
+        );
+        await m.load();
+        m.confirmHostKey = (_, _) async => true;
+        m.openHost(m.hosts.single);
+        final a = m.sessions[0] as LiveTerminalSession;
+        await waitFor(() => a.controller.connected, 'retire cache SSH');
+        final root = server.directory.path;
+        await Directory('$root/a/b').create(recursive: true);
+        await File('$root/a/b/leaf.txt').writeAsString('leaf');
+        await File('$root/a/sibling.txt').writeAsString('sibling');
+
+        // Into a/b, back to a, up to the parent: three listings cached.
+        await m.loadDirectory(a, '$root/a/b');
+        await m.loadDirectory(a, '$root/a');
+        await m.loadDirectory(a, root);
+        expect(
+          a.directoryCache.files.keys,
+          containsAll(['$root/a/b', '$root/a', root]),
+        );
+        expect(a.files.map((f) => f.name), contains('a'));
+        final before = a.directoryPublishVersion;
+
+        final outcome = await m.deleteRemotePaths(a, ['$root/a']);
+
+        expect(outcome.failed, isEmpty);
+        expect(outcome.succeeded, contains('$root/a'));
+        expect(await Directory('$root/a').exists(), false);
+        expect(a.path, root);
+        final cached = a.directoryCache.files.keys.toList();
+        expect(
+          cached,
+          isNot(contains('$root/a')),
+          reason: "the deleted directory's own listing must leave the cache",
+        );
+        expect(
+          cached.where((key) => key.startsWith('$root/a/')),
+          isEmpty,
+          reason: 'every cached descendant of it goes with it',
+        );
+        expect(cached, contains(root), reason: 'the parent listing stays');
+        expect(
+          a.directoryPublishVersion,
+          greaterThan(before),
+          reason: 'the parent is reloaded from the server, not the cache',
+        );
+        expect(
+          a.files.map((f) => f.name),
+          isNot(contains('a')),
+          reason: 'the refreshed parent no longer lists the deleted entry',
+        );
+        // Back to the deleted path: nothing cached to show, so the server is
+        // asked and refuses instead of the stale listing being served.
+        await expectLater(
+          m.loadDirectory(a, '$root/a'),
+          throwsA(anything),
+          reason: 'a deleted directory cannot be listed',
+        );
+        expect(a.directoryCache.files.keys, isNot(contains('$root/a')));
+      } finally {
+        await m.shutdown();
+        m.dispose();
         await server.close();
       }
     },

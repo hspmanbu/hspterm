@@ -5568,6 +5568,9 @@ pub async fn sftp_remove_batch(
 ) -> Result<SftpRemoveBatchOutcome> {
     /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
     let outcome: Result<_> = crate::public_errors::guard(async move {
+        if paths.is_empty() {
+            bail!("删除清单为空；未执行删除");
+        }
         if paths.len() > crate::remove_tree::REMOVE_MAX_ROOTS {
             bail!("删除清单超过安全容量");
         }
@@ -7670,7 +7673,15 @@ pub async fn terminal_tmux_click_cursor(
                 // without a popup or an unsafe replay into the active pane.
                 return Ok("ignored".to_owned());
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                return Err(inspection_refused(
+                    id,
+                    generation,
+                    "tmuxClick",
+                    &inspector,
+                    error,
+                ));
+            }
         };
         ensure!(
             target.session.status().generation == generation
@@ -7701,7 +7712,10 @@ pub async fn terminal_tmux_history(
         let inspector = target.session.inspector_for(generation).await?;
         let value = inspector
             .tmux_history(pane, offset, tokio_util::sync::CancellationToken::new())
-            .await?;
+            .await
+            .map_err(|error| {
+                inspection_refused(id, generation, "tmuxHistory", &inspector, error)
+            })?;
         ensure!(
             target.session.status().generation == generation
                 && target.session.status().phase == SessionPhase::Connected,
@@ -7711,6 +7725,27 @@ pub async fn terminal_tmux_history(
     })
     .await;
     crate::public_errors::finish(outcome)
+}
+
+/// Records the bounded, address-free state of a remote inspection that was
+/// not confirmed (fixed action and stage words, waited and parked
+/// milliseconds, hashed channel number) and hands the error on unchanged.
+/// Busy needs no detail: it is a definite refusal before any channel.
+fn inspection_refused(
+    id: u32,
+    generation: u64,
+    action: &'static str,
+    inspector: &hspterm_ssh_core::inspection::Inspector,
+    error: hspterm_ssh_core::SshError,
+) -> anyhow::Error {
+    use hspterm_ssh_core::{SshError, inspection::InspectionError};
+    if matches!(
+        error,
+        SshError::Inspection(InspectionError::Unconfirmed | InspectionError::Degraded)
+    ) {
+        crate::run_log::inspection(action, inspector.trace(), id, generation);
+    }
+    error.into()
 }
 
 pub async fn sample_remote_resources(id: u32, generation: u64) -> Result<String> {
@@ -7724,7 +7759,10 @@ pub async fn sample_remote_resources(id: u32, generation: u64) -> Result<String>
             "原终端会话已改变"
         );
         target.inspection.current(&lease)?;
-        let value = inspector.sample(lease.cancel.clone()).await?;
+        let value = inspector
+            .sample(lease.cancel.clone())
+            .await
+            .map_err(|error| inspection_refused(id, generation, "sample", &inspector, error))?;
         let status = target.session.status();
         ensure!(
             status.generation == generation && status.phase == SessionPhase::Connected,
@@ -7748,7 +7786,10 @@ pub async fn list_remote_processes(id: u32, generation: u64) -> Result<String> {
             "原终端会话已改变"
         );
         target.inspection.current(&lease)?;
-        let value = inspector.processes(lease.cancel.clone()).await?;
+        let value = inspector
+            .processes(lease.cancel.clone())
+            .await
+            .map_err(|error| inspection_refused(id, generation, "processes", &inspector, error))?;
         let status = target.session.status();
         ensure!(
             status.generation == generation && status.phase == SessionPhase::Connected,
@@ -7787,7 +7828,7 @@ pub async fn terminate_remote_process(
         inspector
             .terminate(&process, &boot, lease.cancel)
             .await
-            .map_err(|error| anyhow::anyhow!(error))
+            .map_err(|error| inspection_refused(id, generation, "terminate", &inspector, error))
     })
     .await;
     crate::public_errors::finish(outcome)

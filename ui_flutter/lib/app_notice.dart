@@ -64,10 +64,27 @@ void showAppNotice(
   AppNoticeLevel level = AppNoticeLevel.info,
   SnackBarAction? action,
   SnackBarAction? secondaryAction,
+  bool popup = false,
 }) {
   final text = appMessage(message);
   if (level != AppNoticeLevel.warning && level != AppNoticeLevel.error) {
     _publishQuiet(text, level, action);
+    if (!popup) return;
+    // A completion the user must see (a finished destructive operation) also
+    // floats: the quiet line alone is easy to miss while looking at the list.
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(text),
+          duration: const Duration(seconds: 4),
+          showCloseIcon: true,
+          behavior: SnackBarBehavior.floating,
+          action: action,
+        ),
+      );
     return;
   }
   final now = DateTime.now();

@@ -7,6 +7,7 @@ import '../app_notice.dart';
 import '../platform/android_file.dart';
 import '../platform/local_storage.dart';
 import '../platform/touch_shell.dart';
+import '../run_log.dart';
 import '../workbench/file_preview.dart' show openAsMimes;
 import '../workbench/local_files_model.dart';
 import '../workbench/model.dart' show LiveTerminalSession;
@@ -578,6 +579,24 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
     unawaited(() async {
       try {
         await dispatch(action, _selectedEntries, _menuFile);
+      } catch (error, stack) {
+        // A refused local operation (a file held by another program, a
+        // permission problem, a partially failed delete) must reach the
+        // user and the log. It used to escape this closure as an unhandled
+        // async error: nothing shown, nothing recorded.
+        AppRunLog.instance.event(
+          AppLogEvent.operationFailed,
+          error: error,
+          stack: stack,
+          fields: {'kind': 'local', 'reason': action},
+        );
+        if (mounted) {
+          notice(
+            context,
+            '操作未完成：${LocalFilesController.describe(error)}',
+            level: AppNoticeLevel.error,
+          );
+        }
       } finally {
         if (action != 'rename' && mounted) _cancelSelection();
       }
@@ -747,12 +766,27 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
           '${recursive ? '包含文件夹及内部内容。' : ''}此操作不可撤销，不会移入回收站。',
           accept: '删除',
           danger: true,
+          autofocusAccept: true,
         ) ||
         !mounted) {
       return;
     }
+    final count = entries.length;
     await store.delete(entries);
+    if (!mounted) return;
     _refreshSelection();
+    // The outcome is visible: a partial failure already threw (and is
+    // reported by the dispatch), so reaching here means every entry went.
+    if (_touch) {
+      showTouchNotice(context, '已删除 $count 项');
+    } else {
+      notice(
+        context,
+        '已删除 $count 项',
+        level: AppNoticeLevel.success,
+        popup: true,
+      );
+    }
   }
 
   /// 复制 / 剪切: the selection goes to the panel's clipboard, the selection

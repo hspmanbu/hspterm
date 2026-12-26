@@ -61,6 +61,8 @@ class _Gateway implements RemoteInspectionGateway {
   String? nextSample;
   bool failSignal = false;
   bool sampleBusy = false, sampleInvalid = false;
+  // A parked or overrun native channel: the exact fixed refusal words.
+  String? sampleFailure;
   @override
   Future<void> configure(
     InspectionSource s,
@@ -74,6 +76,7 @@ class _Gateway implements RemoteInspectionGateway {
   Future<String> sample(InspectionSource s) async {
     samples++;
     if (sampleBusy) throw Exception('远端检查正在处理或等待旧通道结束；未开始新请求');
+    if (sampleFailure case final failure?) throw Exception(failure);
     if (sampleInvalid) return '{}';
     return waiting?.future ?? nextSample ?? _sample();
   }
@@ -154,6 +157,78 @@ void main() {
         final requests = gateway.samples;
         await tester.pump(const Duration(seconds: 20));
         expect(gateway.samples, requests);
+      } finally {
+        await _close(tester, terminal, c);
+      }
+    },
+  );
+  testWidgets(
+    'an unconfirmed or parked sample backs off like Busy, keeps the last values, recovers on success and ends with the reconnect hint',
+    (tester) async {
+      const unconfirmed = '远端检查已取消或超时；原 SSH 不会自动重连，结束进程结果可能未确认';
+      const parked = '远端检查通道未释放；已暂停检查，建议重连会话后重试';
+      final (terminal, c, g) = await _fixture();
+      try {
+        await c.configure(metrics: true, processes: false);
+        c.setActive(true);
+        await tester.pump(const Duration(milliseconds: 1));
+        await tester.pump();
+        expect(g.samples, 1);
+        g.nextSample = _sample(millis: 6000, total: 200, idle: 40);
+        await tester.pump(const Duration(seconds: 5));
+        expect(g.samples, 2);
+        expect(c.summary!.cpu, 80);
+        final last = c.summary;
+        // The inspector is parked (its channel not yet retired by the peer):
+        // the sample is refused, but the native side keeps watching and only
+        // a later sample can prove recovery, so polling must continue.
+        g.sampleFailure = parked;
+        await tester.pump(const Duration(seconds: 5));
+        expect(g.samples, 3);
+        expect(c.error, isNull, reason: 'not a dead resource bar');
+        expect(c.sampleDelayed, true);
+        expect(c.summary, same(last), reason: 'the proven values stay');
+        // Doubled interval: 5s << 1.
+        await tester.pump(const Duration(seconds: 9));
+        expect(g.samples, 3);
+        await tester.pump(const Duration(seconds: 1));
+        expect(g.samples, 4);
+        // A late acknowledgement retires the channel: the next sample lands
+        // and the cadence starts over at the base interval.
+        g.sampleFailure = null;
+        g.nextSample = _sample(millis: 16000, total: 400, idle: 80);
+        await tester.pump(const Duration(seconds: 20));
+        expect(g.samples, 5);
+        expect(c.error, isNull);
+        expect(c.sampleDelayed, false);
+        expect(c.summary!.cpu, 80);
+        await tester.pump(const Duration(seconds: 5));
+        expect(g.samples, 6);
+        // An overrun probe (unconfirmed) is the same family: back off, never
+        // the "sampling failed, paused" halt.
+        final proven = c.summary;
+        g.sampleFailure = unconfirmed;
+        await tester.pump(const Duration(seconds: 5));
+        expect(g.samples, 7);
+        expect(c.error, isNull);
+        expect(c.summary, same(proven));
+        expect(c.sampleDelayed, true);
+        await tester.pump(const Duration(seconds: 10));
+        expect(g.samples, 8);
+        await tester.pump(const Duration(seconds: 20));
+        expect(g.samples, 9);
+        await tester.pump(const Duration(seconds: 40));
+        expect(g.samples, 10);
+        expect(c.error, isNull);
+        // Fifth consecutive refusal (80s doubled, capped at 60s): the explicit
+        // reconnect hint replaces polling.
+        await tester.pump(const Duration(seconds: 60));
+        expect(g.samples, 11);
+        expect(c.error, '远端检查通道未释放，建议重连会话');
+        expect(c.summary, same(proven), reason: 'last values stay on screen');
+        await tester.pump(const Duration(seconds: 120));
+        expect(g.samples, 11, reason: 'no polling against a parked channel');
+        expect(tester.takeException(), isNull);
       } finally {
         await _close(tester, terminal, c);
       }

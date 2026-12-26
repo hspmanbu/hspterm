@@ -71,6 +71,12 @@ enum AppLogEvent {
   // token, password or message.
   trustedUnlock,
   trustedUnlockFailed,
+  // File deletion outcomes: scope (`kind=remote|local|uploaded`), requested
+  // count, succeeded/failed counts and fixed failure classes; never a path,
+  // file name or server text. `fileDeleteFailed` = the request itself was
+  // refused before any outcome (error class only).
+  fileDelete,
+  fileDeleteFailed,
 }
 
 /// Current launch only. Accept fixed events/numbers and code locations, never
@@ -133,6 +139,10 @@ class AppRunLog {
     'terminals',
     'edits',
     'transfers',
+    // File deletion outcomes (counts and fixed words only).
+    'succeeded',
+    'failed',
+    'recursive',
   });
 
   static const processMemoryKeys = {

@@ -23,6 +23,42 @@ const DEADLINE: Duration = Duration::from_secs(8);
 /// is abandoned and the permit released. Strictly inside the caller's
 /// `deadline + 2s` receive bound for short actions.
 const OPEN_DEADLINE: Duration = Duration::from_secs(9);
+/// How long a channel whose CLOSE was not acknowledged in time keeps being
+/// watched for the peer's retirement. OpenSSH acknowledges CHANNEL_CLOSE for
+/// a session channel only after its command has exited (verified against a
+/// real sshd), so a probe that overran `DEADLINE` always lands here; the
+/// acknowledgement normally follows within seconds of the remote command's
+/// own exit. No admission is held while waiting.
+const RETIRE_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Bounded, address-free record of how the last action on this Root ended
+/// and how long the inspector has been parked. Numbers and fixed words only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InspectionTrace {
+    /// `"ok"`: the channel was retired in time. Otherwise why the caller's
+    /// result was not confirmed: `"deadline"` (the command overran), or
+    /// `"cancelled"` (a local cancellation abandoned it).
+    pub stage: &'static str,
+    /// Milliseconds the caller waited for the answer.
+    pub waited_ms: u64,
+    /// SipHash of the local channel number: lets one log correlate the
+    /// probe and its late retirement without exposing an address or id.
+    pub channel: u64,
+    /// Whether the peer's CLOSE is still outstanding.
+    pub degraded: bool,
+    /// For how long, in milliseconds, when `degraded` is set.
+    pub degraded_for_ms: Option<u64>,
+    /// Milliseconds after the close was sent until the late acknowledgement
+    /// retired the channel, when that happened.
+    pub late_ack_ms: Option<u64>,
+}
+
+fn channel_hash(id: russh::ChannelId) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write_u64(u64::from(id.number()));
+    hasher.finish()
+}
 #[derive(Debug, thiserror::Error)]
 pub enum InspectionError {
     #[error("远端检查正在处理或等待旧通道结束；未开始新请求")]
@@ -241,6 +277,10 @@ pub struct Inspector {
     /// only a recovery probe fully retiring its channel (or a rebuilt Root)
     /// clears it. Shared by every clone of this Root's inspector.
     degraded: Arc<AtomicBool>,
+    /// When the current degraded state began (per Root, reset on recovery).
+    parked_at: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
+    /// How the last action on this Root ended; diagnostics only.
+    trace: Arc<parking_lot::Mutex<InspectionTrace>>,
     tmux: Arc<parking_lot::Mutex<Option<crate::tmux::Identity>>>,
     readonly: bool,
 }
@@ -258,9 +298,51 @@ impl Inspector {
             long_slot: Arc::new(Semaphore::new(1)),
             sample_waiter: Arc::new(Semaphore::new(1)),
             degraded: Arc::new(AtomicBool::new(false)),
+            parked_at: Arc::new(parking_lot::Mutex::new(None)),
+            trace: Arc::new(parking_lot::Mutex::new(InspectionTrace::default())),
             tmux: Arc::new(parking_lot::Mutex::new(tmux)),
             readonly,
         }
+    }
+    /// Whether a channel this Root opened is still awaiting the peer's CLOSE.
+    /// While parked, only a sample is admitted (as the explicit recovery
+    /// probe); other actions report `Degraded`.
+    pub fn degraded(&self) -> bool {
+        self.degraded.load(Ordering::Acquire)
+    }
+    /// Bounded diagnostics of the last action (numbers and fixed words).
+    pub fn trace(&self) -> InspectionTrace {
+        let mut trace = *self.trace.lock();
+        trace.degraded = self.degraded.load(Ordering::Acquire);
+        trace.degraded_for_ms = match (*self.parked_at.lock(), trace.degraded) {
+            (Some(since), true) => {
+                Some(since.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+            }
+            _ => None,
+        };
+        trace
+    }
+    fn record(&self, stage: &'static str, channel: u64, waited: Duration) {
+        *self.trace.lock() = InspectionTrace {
+            stage,
+            waited_ms: waited.as_millis().min(u128::from(u64::MAX)) as u64,
+            channel,
+            ..InspectionTrace::default()
+        };
+    }
+    fn park(&self) {
+        *self.parked_at.lock() = Some(std::time::Instant::now());
+        self.degraded.store(true, Ordering::Release);
+    }
+    fn unpark(&self, late_ack_ms: Option<u64>) {
+        *self.parked_at.lock() = None;
+        let mut trace = self.trace.lock();
+        trace.late_ack_ms = late_ack_ms;
+        if late_ack_ms.is_some() {
+            // The late acknowledgement retired the channel that overran.
+            trace.stage = "retired";
+        }
+        self.degraded.store(false, Ordering::Release);
     }
     pub(crate) fn clear_tmux(&self) {
         self.tmux.lock().take();
@@ -292,6 +374,7 @@ impl Inspector {
             DEADLINE
         };
         let command = command(&action)?;
+        let started = std::time::Instant::now();
         if self.transport.is_cancelled() || self.handle.is_closed() {
             return Err(SshError::Disconnected);
         }
@@ -323,7 +406,7 @@ impl Inspector {
         let worker_cancel = local.clone();
         let root = self.transport.clone();
         let handle = self.handle.clone();
-        let degraded = self.degraded.clone();
+        let this = self.clone();
         let (send, receive) = oneshot::channel();
         tokio::spawn(async move {
             let _permit = permit;
@@ -352,30 +435,67 @@ impl Inspector {
                     _ = worker_cancel.cancelled() => Err(InspectionError::Unconfirmed.into()),
                     result = tokio::time::timeout(deadline, collect(&mut channel, &command, &mut peer_closed)) => result.unwrap_or_else(|_| Err(InspectionError::Unconfirmed.into())),
                 };
-                if !root.is_cancelled() {
-                    // Sending CLOSE only queues it. Require peer retirement as
-                    // well before admitting another exec on this original Root.
-                    let closed = tokio::select! {
-                        _ = root.cancelled() => false,
-                        value = tokio::time::timeout(Duration::from_secs(2), close_channel(&mut channel, peer_closed)) => matches!(value, Ok(Ok(()))),
-                    };
-                    if !closed {
-                        drop(channel.into_stream());
-                        // The peer never acknowledged CLOSE. Release admission
-                        // immediately and park this Inspector degraded: later
-                        // actions get a definite Degraded error (never Busy)
-                        // until a recovery probe retires its channel cleanly
-                        // or the Root is rebuilt. Never hold the permit waiting
-                        // for root.cancelled() here.
-                        degraded.store(true, Ordering::Release);
-                        return Err(InspectionError::Unconfirmed.into());
-                    }
-                    // A fully retired channel proves the inspection path works
-                    // again; this also clears a previous degraded state when
-                    // the admitted action was the recovery probe.
-                    degraded.store(false, Ordering::Release);
+                if root.is_cancelled() {
+                    return result;
                 }
-                result
+                // `deadline` fired with the remote command still running.
+                let overran = !worker_cancel.is_cancelled()
+                    && matches!(result, Err(SshError::Inspection(InspectionError::Unconfirmed)));
+                this.record(
+                    if overran {
+                        "deadline"
+                    } else if worker_cancel.is_cancelled() {
+                        "cancelled"
+                    } else {
+                        "ok"
+                    },
+                    channel_hash(channel.id()),
+                    started.elapsed(),
+                );
+                // Sending CLOSE only queues it. Require peer retirement as
+                // well before admitting another exec on this original Root.
+                let closed_at = std::time::Instant::now();
+                let closed = tokio::select! {
+                    _ = root.cancelled() => false,
+                    value = tokio::time::timeout(Duration::from_secs(2), close_channel(&mut channel, peer_closed)) => matches!(value, Ok(Ok(()))),
+                };
+                if root.is_cancelled() {
+                    return result;
+                }
+                if closed {
+                    // A fully retired channel proves the inspection path works
+                    // again; this also clears a previous parked state when the
+                    // admitted action was the recovery probe.
+                    this.unpark(None);
+                    return result;
+                }
+                // The peer has not acknowledged CLOSE. Release admission now
+                // and park: later actions get the definite Degraded error
+                // (never Busy) instead of piling exec channels on a server
+                // that is not retiring them. OpenSSH acknowledges the close of
+                // a session channel only once its command has exited (a real
+                // sshd never ACKs a running `sleep`), which is exactly the
+                // state a deadline hit leaves behind — so keep listening on
+                // this channel (no admission held) and unpark as soon as the
+                // late acknowledgement arrives, instead of dropping the only
+                // receiver that could ever observe it.
+                this.park();
+                let watcher = this.clone();
+                tokio::spawn(async move {
+                    let acked = tokio::select! {
+                        _ = root.cancelled() => None,
+                        value = tokio::time::timeout(RETIRE_DEADLINE, close_channel(&mut channel, peer_closed)) => {
+                            matches!(value, Ok(Ok(()))).then(|| closed_at.elapsed())
+                        }
+                    };
+                    if let Some(took) = acked {
+                        watcher.unpark(Some(took.as_millis().min(u128::from(u64::MAX)) as u64));
+                    }
+                    // Otherwise the channel is dropped still unacknowledged:
+                    // the Root stays parked until a recovery probe retires its
+                    // own channel or the Root is rebuilt.
+                });
+                Err(InspectionError::Unconfirmed.into())
             }.await;
             // The reply certifies local channel retirement. Release admission
             // before waking a caller that can immediately submit another action.

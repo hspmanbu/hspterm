@@ -1881,11 +1881,22 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
   }
 
   Future<void> delete() async {
-    if (_deleteBusy) return;
+    if (_deleteBusy) {
+      // Never a silent no-op on a destructive entry: the previous batch is
+      // still running and this one was not started.
+      notice(context, '上一批删除仍在进行，请稍候', level: AppNoticeLevel.warning);
+      return;
+    }
     final files = p.files.where((f) => selected.contains(f.id)).toList();
-    if (files.isEmpty) return;
+    if (files.isEmpty) {
+      notice(context, '没有可删除的选中项', level: AppNoticeLevel.warning);
+      return;
+    }
     final recursive = files.any((f) => f.folder);
-    if (await confirm(
+    // Enter confirms: the accept button owns the focus. Escape and 取消 still
+    // decline, so nothing is deleted by a key the user did not mean.
+    final confirmed =
+        await confirm(
           context,
           recursive || files.length > 1
               ? '确认永久删除 ${files.length} 个项目？'
@@ -1895,16 +1906,19 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
               : '远端目录：${p.path}\n${files.map((f) => f.name).join('、')}\n${recursive ? '将递归删除所选目录内的内容，不跟随符号链接。' : ''}此操作不可撤销，不会移入回收站。部分文件可能因权限或名称无法删除，完成后会列出明细。',
           accept: '删除',
           danger: true,
+          autofocusAccept: true,
         ) &&
-        mounted) {
-      setState(() => _deleteBusy = true);
-      try {
-        await _deleteCycle(files.map((f) => f.id).toList());
-      } catch (error) {
-        _reportDeleteFailure(error);
-      } finally {
-        if (mounted) setState(() => _deleteBusy = false);
-      }
+        mounted;
+    if (!confirmed) return;
+    setState(() => _deleteBusy = true);
+    try {
+      await _deleteCycle(files.map((f) => f.id).toList());
+    } catch (error) {
+      _reportDeleteFailure(error);
+    } finally {
+      // Always released: a refused, failed, superseded or finished batch must
+      // never leave the delete entry points disabled for the next selection.
+      if (mounted) setState(() => _deleteBusy = false);
     }
   }
 
@@ -1919,39 +1933,102 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
     final directory = source.path;
     if (!_sameSource(model, source, generation, native) ||
         source.path != directory) {
-      _reportDeleteNotice('会话已变化，未删除任何文件', AppNoticeLevel.info);
+      // Confirmed but nothing ran: that must be visible, not a quiet line.
+      _reportDeleteNotice('会话已变化，未删除任何文件', AppNoticeLevel.warning);
       return;
     }
     RemoteDeleteResult result;
     try {
       result = await model.deleteRemotePaths(source, paths);
-    } catch (error) {
+    } catch (error, stack) {
+      AppRunLog.instance.event(
+        AppLogEvent.fileDeleteFailed,
+        terminal: native,
+        generation: generation,
+        count: paths.length,
+        error: error,
+        stack: stack,
+        fields: {'kind': 'remote', 'result': 'refused'},
+      );
       _reportDeleteFailure(error);
       return;
     }
+    // Count the user's selection, not the flattened entries: a folder that
+    // went with everything below it is one item, exactly as the dialog
+    // offered it. Its root RMDIR only succeeds once the tree is gone, so a
+    // root missing from `succeeded` is an item that did not go.
+    final deleted = paths.where(result.succeeded.contains).toList();
+    final failedItems = paths.length - deleted.length;
+    AppRunLog.instance.event(
+      AppLogEvent.fileDelete,
+      terminal: native,
+      generation: generation,
+      count: paths.length,
+      fields: {
+        'kind': 'remote',
+        'succeeded': deleted.length,
+        'failed': paths.length - deleted.length,
+        'result': failedItems == 0 ? 'ok' : 'partial',
+        'reason': result.failed.isEmpty ? '' : _failureClasses(result.failed),
+      },
+    );
     if (!_sameSource(model, source, generation, native) ||
         source.path != directory) {
-      // The batch ran but this view moved on; the new view owns the outcome.
+      // The batch ran but this view moved on, so its listing is not the one
+      // that changed; the outcome must still reach the user, on the channel
+      // the new view shows as well. Never a silent "nothing happened".
+      if (failedItems == 0) {
+        _reportDeleteNotice(
+          '已删除 ${deleted.length} 项',
+          AppNoticeLevel.success,
+          popup: true,
+        );
+      } else {
+        _reportDeleteNotice(
+          '删除了 ${deleted.length} 项，$failedItems 项失败',
+          AppNoticeLevel.warning,
+        );
+      }
       return;
     }
     if (mounted) {
       setState(() => selected.removeAll(result.succeeded.toSet()));
     }
-    if (result.fullySucceeded) {
+    if (failedItems == 0) {
       _reportDeleteNotice(
-        '已删除 ${result.succeeded.length} 项',
+        '已删除 ${deleted.length} 项',
         AppNoticeLevel.success,
+        popup: true,
       );
       return;
     }
-    _reportPartialDelete(result.succeeded.length, result.failed);
+    _reportPartialDelete(deleted.length, failedItems, result.failed);
+  }
+
+  /// Fixed failure classes and their counts (never paths or server text).
+  static String _failureClasses(List<RemoteDeleteFailure> failures) {
+    final counts = <String, int>{};
+    for (final failure in failures) {
+      // The native reason codes are fixed words; anything else collapses
+      // to one class rather than reaching the log.
+      final code = RegExp(r'^[A-Za-z]{1,32}$').hasMatch(failure.reasonCode)
+          ? failure.reasonCode
+          : 'Other';
+      counts.update(code, (n) => n + 1, ifAbsent: () => 1);
+    }
+    final classes = counts.keys.toList()..sort();
+    return classes.map((code) => '$code:${counts[code]}').join(',');
   }
 
   /// Outcome feedback must survive the panel being unmounted mid-delete; the
   /// process-wide quiet channel is the only sink that needs no context.
-  void _reportDeleteNotice(String message, AppNoticeLevel level) {
+  void _reportDeleteNotice(
+    String message,
+    AppNoticeLevel level, {
+    bool popup = false,
+  }) {
     if (mounted) {
-      notice(context, message, level: level);
+      notice(context, message, level: level, popup: popup);
     } else {
       quietNoticeNotifier.value = QuietNotice(
         message,
@@ -1975,10 +2052,15 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
   }
 
   /// Partial completion: one warning notice plus a 查看明细 action opening the
-  /// per-path failure dialog with its retry button.
-  void _reportPartialDelete(int succeeded, List<RemoteDeleteFailure> failures) {
+  /// per-path failure dialog with its retry button. Counts are the selected
+  /// items; the dialog lists every refused path below them.
+  void _reportPartialDelete(
+    int deleted,
+    int failedItems,
+    List<RemoteDeleteFailure> failures,
+  ) {
     _deleteFailures = List.unmodifiable(failures);
-    final message = '删除了 $succeeded 项，${failures.length} 项失败';
+    final message = '删除了 $deleted 项，$failedItems 项失败';
     if (mounted) {
       showAppNotice(
         context,
@@ -2064,7 +2146,7 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
           ),
           Tool(
             Icons.delete_outline,
-            '删除',
+            _deleteBusy ? '正在删除…' : '删除',
             _deleteBusy ? null : () => _dispatchFileAction('delete'),
           ),
         ],
@@ -4478,29 +4560,40 @@ class RemoteDeleteFailuresDialog extends StatelessWidget {
   Widget build(BuildContext context) => AlertDialog(
     scrollable: true,
     title: const Text('删除失败明细'),
+    // AlertDialog measures its content with intrinsic dimensions, which a
+    // lazy ListView cannot provide (RenderShrinkWrappingViewport throws, so
+    // the dialog never laid out). The list is one bounded batch: an eager
+    // column in a height-capped scroll view keeps the same look — compact for
+    // a few failures, scrolling past 340 — and supports the measurement.
     content: SizedBox(
       width: 460,
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxHeight: 340),
-        child: ListView.separated(
-          shrinkWrap: true,
-          itemCount: failures.length,
-          separatorBuilder: (_, _) => const Divider(height: 8),
-          itemBuilder: (context, index) {
-            final failure = failures[index];
-            return ListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              title: Text(failure.path, style: const TextStyle(fontSize: 12)),
-              subtitle: Text(
-                failure.phrase,
-                style: TextStyle(
-                  fontSize: 11,
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final (index, failure) in failures.indexed) ...[
+                if (index > 0) const Divider(height: 8),
+                ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    failure.path,
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  subtitle: Text(
+                    failure.phrase,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
                 ),
-              ),
-            );
-          },
+              ],
+            ],
+          ),
         ),
       ),
     ),

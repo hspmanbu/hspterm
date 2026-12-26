@@ -147,6 +147,30 @@ pub(crate) fn failure(
         &format!("{source}:{} kind={kind} {safe_message}", caller.line()),
     );
 }
+/// Structured, address-free diagnostics of a remote inspection that was not
+/// confirmed: fixed action/stage words, waited and parked milliseconds and a
+/// hashed local channel number. Never a command, path, address or peer text.
+pub(crate) fn inspection(
+    action: &'static str,
+    trace: hspterm_ssh_core::inspection::InspectionTrace,
+    id: u32,
+    generation: u64,
+) {
+    let optional = |value: Option<u64>| value.map_or("-".to_owned(), |v| v.to_string());
+    log().lock().push(
+        "WARN",
+        "inspection",
+        &format!(
+            "action={action} stage={} waitedMs={} channel={:016x} degraded={} degradedForMs={} lateAckMs={} terminal={id} generation={generation}",
+            trace.stage,
+            trace.waited_ms,
+            trace.channel,
+            trace.degraded,
+            optional(trace.degraded_for_ms),
+            optional(trace.late_ack_ms)
+        ),
+    );
+}
 pub(crate) fn panic_location(location: Option<&std::panic::Location<'_>>) {
     // Panic hook must never wait for a lock already held by the failing thread.
     if let Some(mut sink) = log().try_lock() {

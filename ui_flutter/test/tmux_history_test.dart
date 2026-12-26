@@ -13,6 +13,8 @@ import 'support/terminal_cleanup.dart';
 class HistoryBackend extends FakeBackend implements TerminalTmuxHistoryBackend {
   final requests = <(int, int, String?, int?)>[];
   Completer<String>? hold;
+  // A parked (degraded) inspector: the exact fixed refusal words.
+  Object? failure;
   @override
   Future<String> tmuxHistory(
     int id,
@@ -21,6 +23,7 @@ class HistoryBackend extends FakeBackend implements TerminalTmuxHistoryBackend {
     int? offset,
   ) async {
     requests.add((id, generation, pane, offset));
+    if (failure case final refused?) throw refused;
     return hold?.future ??
         Future.value(
           jsonEncode({
@@ -223,6 +226,101 @@ void main() {
         expect(unproven.dragBy(5), isNull);
         unproven.dispose();
         await closeTerminal(tester, viewer);
+      } finally {
+        tracker.dispose();
+        await closeTerminal(tester, c);
+      }
+    },
+  );
+  testWidgets(
+    'a parked inspector doubles the poll delay, keeps the proven snapshot and the pending seek, shows the reconnect hint past the limit and recovers',
+    (tester) async {
+      const parked = '远端检查通道未释放；已暂停检查，建议重连会话后重试';
+      final backend = HistoryBackend();
+      final c = TerminalController(backend);
+      await c.start();
+      c.phase = 'Connected';
+      c.generation = 3;
+      c.tmuxReadonly = false;
+      final tracker = TmuxHistoryTracker(c);
+      try {
+        tracker.sync();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 1));
+        await tester.pump();
+        expect(backend.requests, hasLength(1));
+        final proven = tracker.snapshot!;
+        expect(proven.offset, 0);
+
+        // The base 1s poll meets the parked inspector: refused, not an error.
+        backend.failure = Exception(parked);
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
+        expect(backend.requests, hasLength(2));
+        expect(tracker.snapshot, same(proven));
+        expect(tracker.error, isNull);
+        expect(tracker.degradedNotice, isNull);
+        // Doubled: nothing before 2s, then 4s, 8s and 16s.
+        await tester.pump(const Duration(milliseconds: 1499));
+        expect(backend.requests, hasLength(2), reason: 'no busy loop');
+        await tester.pump(const Duration(milliseconds: 501));
+        expect(backend.requests, hasLength(3));
+        await tester.pump(const Duration(seconds: 4));
+        expect(backend.requests, hasLength(4));
+        await tester.pump(const Duration(seconds: 8));
+        expect(backend.requests, hasLength(5));
+        await tester.pump(const Duration(seconds: 16));
+        await tester.pump();
+        expect(backend.requests, hasLength(6));
+        // Fifth consecutive refusal: the explicit hint joins the kept snapshot.
+        expect(tracker.degradedNotice, '远端检查通道未释放，建议重连会话');
+        expect(
+          tracker.snapshot,
+          same(proven),
+          reason: 'the last proven snapshot stays visible',
+        );
+        expect(tracker.error, isNull);
+
+        // A seek asked meanwhile is refused too, and its position waits for
+        // the backed-off poll instead of being dropped or retried hot.
+        tracker.seek('%2', 50);
+        await tester.pump();
+        await tester.pump();
+        expect(backend.requests, hasLength(7));
+        expect(backend.requests.last, (1, 3, '%2', 50));
+        // The already armed 32s poll stands; then the delay caps at 60s.
+        await tester.pump(const Duration(seconds: 32));
+        await tester.pump();
+        expect(backend.requests, hasLength(8));
+        expect(backend.requests.last, (
+          1,
+          3,
+          '%2',
+          50,
+        ), reason: 'the pending seek rides the backed-off poll');
+        await tester.pump(const Duration(seconds: 59));
+        expect(backend.requests, hasLength(8));
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
+        expect(backend.requests, hasLength(9));
+        expect(tracker.degradedNotice, '远端检查通道未释放，建议重连会话');
+        expect(tracker.snapshot, same(proven));
+
+        // The late acknowledgement retires the channel: the next poll lands
+        // with the kept position, the hint clears, the base cadence returns.
+        backend.failure = null;
+        await tester.pump(const Duration(seconds: 60));
+        await tester.pump();
+        expect(backend.requests, hasLength(10));
+        expect(backend.requests.last, (1, 3, '%2', 50));
+        expect(tracker.snapshot?.offset, 50);
+        expect(tracker.degradedNotice, isNull);
+        expect(tracker.error, isNull);
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
+        expect(backend.requests, hasLength(11));
+        expect(backend.requests.last, (1, 3, null, null));
+        expect(tester.takeException(), isNull);
       } finally {
         tracker.dispose();
         await closeTerminal(tester, c);

@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../platform/android_file.dart' show androidSafSupported;
 import '../platform/local_storage.dart';
 import '../prototype/model.dart';
+import '../run_log.dart';
 import 'local_location_memory.dart';
 
 /// Identity of a transfer task once it stopped running, for the upload cache
@@ -704,16 +705,37 @@ class LocalFilesController extends ChangeNotifier {
   }
 
   /// Deletes every entry; the first failure is reported after the rest ran.
+  /// Every outcome (full, partial, refused) reaches the run log with counts
+  /// only, so a silent-looking delete can be read back from the next log.
   Future<void> delete(Iterable<LocalEntry> items) async {
     Object? first;
+    StackTrace? firstTrace;
+    var requested = 0, failed = 0;
     for (final entry in items) {
+      requested++;
       try {
         await backend.delete(entry);
-      } catch (error) {
-        first ??= error;
+      } catch (error, stack) {
+        failed++;
+        if (first == null) {
+          first = error;
+          firstTrace = stack;
+        }
       }
     }
     await refresh();
+    AppRunLog.instance.event(
+      failed == 0 ? AppLogEvent.fileDelete : AppLogEvent.fileDeleteFailed,
+      count: requested,
+      error: first,
+      stack: firstTrace,
+      fields: {
+        'kind': 'local',
+        'succeeded': requested - failed,
+        'failed': failed,
+        'result': failed == 0 ? 'ok' : 'partial',
+      },
+    );
     if (first != null) throw StateError('部分项目未能删除：${describe(first)}');
   }
 
