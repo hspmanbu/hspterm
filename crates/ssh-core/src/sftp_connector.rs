@@ -23,12 +23,40 @@ pub(crate) struct SftpConnector {
     handle: Arc<client::Handle<Client>>,
     root: CancellationToken,
     slots: Arc<Semaphore>,
+    /// SipHash of the local channel number of every channel this transport
+    /// has open or is still opening; lets the run log count and correlate
+    /// concurrent SFTP channels without exposing a channel id or address.
+    live: Arc<parking_lot::Mutex<Vec<u64>>>,
 }
 // The permit follows the actual duplex stream through SFTP's two IO workers,
 // not the API request, Session wrapper or a detached handshake future.
 struct OwnedStream {
     stream: CancelStream<ChannelStream<client::Msg>>,
     _permit: OwnedSemaphorePermit,
+    _live: LiveChannel,
+}
+/// Removes the channel's hash from the connector's live set when the stream
+/// (or a failed negotiation's channel) actually goes away.
+struct LiveChannel {
+    hash: u64,
+    set: Arc<parking_lot::Mutex<Vec<u64>>>,
+}
+impl LiveChannel {
+    fn new(hash: u64, set: Arc<parking_lot::Mutex<Vec<u64>>>) -> Self {
+        set.lock().push(hash);
+        Self { hash, set }
+    }
+}
+impl Drop for LiveChannel {
+    fn drop(&mut self) {
+        self.set.lock().retain(|hash| *hash != self.hash);
+    }
+}
+fn channel_hash(id: russh::ChannelId) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write_u64(u64::from(id.number()));
+    hasher.finish()
 }
 impl AsyncRead for OwnedStream {
     fn poll_read(
@@ -60,7 +88,13 @@ impl SftpConnector {
             handle,
             root,
             slots: Arc::new(Semaphore::new(CHANNELS as usize)),
+            live: Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
+    }
+    /// Hashes of the SFTP channels this transport has open or opening, in
+    /// open order. Diagnostics only: no channel id, path or address.
+    pub fn live(&self) -> Vec<u64> {
+        self.live.lock().clone()
     }
     pub async fn wait_closed(&self) {
         // Only called after original Root cancellation. Closing is about actual
@@ -83,6 +117,7 @@ impl SftpConnector {
         let worker_cancel = local.clone();
         let root = self.root.clone();
         let handle = self.handle.clone();
+        let live_set = self.live.clone();
         let (reply, receive) = oneshot::channel();
         tokio::spawn(async move {
             let mut reply = Some(reply);
@@ -92,6 +127,10 @@ impl SftpConnector {
                     _ = root.cancelled() => return Err(SshError::Disconnected),
                     result = handle.channel_open_session_flow_controlled() => result?,
                 };
+                // Known from the confirmed open until the channel's actual
+                // local retirement (stream drop or a failed negotiation's
+                // retire), never merely until the API request returns.
+                let live = LiveChannel::new(channel_hash(channel.id()), live_set);
                 let negotiation = tokio::select! {
                     biased;
                     _ = root.cancelled() => Err(SshError::Disconnected),
@@ -109,10 +148,11 @@ impl SftpConnector {
                         let _ = reply.send(Err(error));
                     }
                     retire(channel, &root).await;
+                    drop(live);
                     drop(permit);
                     return Err(SshError::Cancelled);
                 }
-                let stream = OwnedStream { stream: CancelStream::new(channel.into_stream(), root.clone()), _permit: permit };
+                let stream = OwnedStream { stream: CancelStream::new(channel.into_stream(), root.clone()), _permit: permit, _live: live };
                 // If this future is cancelled, RawSftpSession Drop requests
                 // shutdown. The permit still follows its actual IO workers.
                 tokio::select! {

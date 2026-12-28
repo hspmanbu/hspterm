@@ -122,29 +122,138 @@ pub(crate) fn failure(
 ) {
     // The public boundary has already audited safe_message. Include typed OS /
     // SSH categories and source coordinates, never Debug or source-chain text.
-    let kind = if let Some(io) = error.downcast_ref::<std::io::Error>() {
-        format!("io.{:?} os-code={:?}", io.kind(), io.raw_os_error())
-    } else if let Some(ssh) = error.downcast_ref::<hspterm_ssh_core::SshError>() {
-        use hspterm_ssh_core::SshError;
-        match ssh {
-            SshError::Io(io) => format!("ssh.io.{:?} os-code={:?}", io.kind(), io.raw_os_error()),
-            SshError::Timeout(stage) => format!("ssh.timeout.{stage:?}"),
-            SshError::RequestDenied(stage) => format!("ssh.denied.{stage:?}"),
-            SshError::Authentication => "ssh.authentication".into(),
-            SshError::Protocol(_) => "ssh.protocol".into(),
-            SshError::Sftp(_) => "ssh.sftp".into(),
-            _ => "ssh.operation".into(),
-        }
-    } else if error.is::<serde_json::Error>() {
-        "data.format".into()
-    } else {
-        "operation".into()
-    };
+    let (level, kind, detail) =
+        if let Some(withdrawn) = error.downcast_ref::<crate::directories::DirectoryCancelled>() {
+            // A listing request withdrawn by a newer one or by its own close is
+            // the designed path, not a failure: INFO, and a distinct class so a
+            // real "目录读取失败" is never confused with it.
+            (
+                "INFO",
+                match withdrawn {
+                    crate::directories::DirectoryCancelled::Superseded => "cancelled.superseded",
+                    crate::directories::DirectoryCancelled::Closed => "cancelled.closed",
+                }
+                .to_owned(),
+                String::new(),
+            )
+        } else if let Some(directory) =
+            error.downcast_ref::<hspterm_ssh_core::directory::DirectoryError>()
+        {
+            use hspterm_ssh_core::directory::DirectoryError;
+            let (class, status) = match directory {
+                DirectoryError::Realpath(remote)
+                | DirectoryError::Opendir(remote)
+                | DirectoryError::Remote(remote) => hspterm_ssh_core::sftp_class(remote),
+                _ => ("", None),
+            };
+            let mut detail = format!(" stage={}", directory.stage());
+            if !class.is_empty() {
+                detail.push_str(&format!(" variant={class}"));
+                if let Some(code) = status {
+                    detail.push_str(&format!(" status={code}"));
+                }
+            }
+            ("ERROR", "directory".to_owned(), detail)
+        } else if let Some(ssh) = error.downcast_ref::<hspterm_ssh_core::SshError>() {
+            use hspterm_ssh_core::SshError;
+            match ssh {
+                SshError::Io(io) => (
+                    "ERROR",
+                    format!("ssh.io.{:?} os-code={:?}", io.kind(), io.raw_os_error()),
+                    String::new(),
+                ),
+                SshError::Timeout(stage) => (
+                    "ERROR",
+                    format!("ssh.timeout.{}", stage.word()),
+                    String::new(),
+                ),
+                SshError::RequestDenied(stage) => (
+                    "ERROR",
+                    format!("ssh.denied.{}", stage.word()),
+                    String::new(),
+                ),
+                // The protocol class is what separates a server refusing a channel
+                // (ChannelOpenFailure + its reason code, e.g. past MaxSessions) from
+                // a stalled or dying transport; bounded names and numbers only.
+                SshError::Protocol(russh) => {
+                    let (class, reason) = hspterm_ssh_core::protocol_class(russh);
+                    (
+                        "ERROR",
+                        "ssh.protocol".to_owned(),
+                        match reason {
+                            Some(code) => format!(" variant={class} reason={code}"),
+                            None => format!(" variant={class}"),
+                        },
+                    )
+                }
+                SshError::Sftp(remote) => {
+                    let (class, status) = hspterm_ssh_core::sftp_class(remote);
+                    (
+                        "ERROR",
+                        "ssh.sftp".to_owned(),
+                        match status {
+                            Some(code) => format!(" variant={class} status={code}"),
+                            None => format!(" variant={class}"),
+                        },
+                    )
+                }
+                _ => ("ERROR", "ssh.operation".to_owned(), String::new()),
+            }
+        } else if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            (
+                "ERROR",
+                format!("io.{:?} os-code={:?}", io.kind(), io.raw_os_error()),
+                String::new(),
+            )
+        } else if error.is::<serde_json::Error>() {
+            ("ERROR", "data.format".into(), String::new())
+        } else {
+            ("ERROR", "operation".into(), String::new())
+        };
     let source = caller.file().rsplit(['/', '\\']).next().unwrap_or("native");
     log().lock().push(
-        "ERROR",
+        level,
         "native",
-        &format!("{source}:{} kind={kind} {safe_message}", caller.line()),
+        &format!(
+            "{source}:{} kind={kind}{detail} {safe_message}",
+            caller.line()
+        ),
+    );
+}
+/// Structured, address-free diagnostics of a directory listing that failed
+/// for a real reason (a withdrawn request never reaches this): fixed step,
+/// stage and class words, the directory request count on the terminal and
+/// the hashed local channel numbers of every SFTP channel its transport had
+/// open. Never a path, an address, server text or a channel id.
+pub(crate) fn directory_failure(
+    generation: u64,
+    request: u64,
+    record: crate::directories::DirectoryDiagnostic,
+) {
+    let hashes = record
+        .channels
+        .iter()
+        .map(|hash| format!("{hash:016x}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    log().lock().push(
+        "WARN",
+        "directory",
+        &format!(
+            "step={} stage={} class={}{}{} requests={} channels={} hashes=[{}] generation={generation} request={request}",
+            record.step,
+            record.stage,
+            record.class,
+            record
+                .detail
+                .map_or_else(String::new, |detail| format!(" variant={detail}")),
+            record
+                .status
+                .map_or_else(String::new, |status| format!(" status={status}")),
+            record.requests,
+            record.channels.len(),
+            hashes
+        ),
     );
 }
 /// Structured, address-free diagnostics of a remote inspection that was not
@@ -218,5 +327,74 @@ mod tests {
         let out = export();
         assert!(!out.contains("synthetic-secret") && !out.contains("/private/fixture"));
         assert!(out.contains("ERROR") && out.contains("kind=operation"));
+    }
+    #[test]
+    fn a_withdrawn_listing_request_is_not_a_failure_but_a_real_one_is_classified() {
+        use crate::directories::{DirectoryCancelled, DirectoryDiagnostic};
+        use hspterm_ssh_core::directory::DirectoryError;
+        let caller = std::panic::Location::caller();
+        let superseded = anyhow::Error::new(DirectoryCancelled::Superseded);
+        failure(
+            &superseded,
+            &crate::public_errors::summary(&superseded),
+            caller,
+        );
+        let closed = anyhow::Error::new(DirectoryCancelled::Closed);
+        failure(&closed, &crate::public_errors::summary(&closed), caller);
+        // A server status reply carries a path in its message; only the code
+        // and the fixed class may reach the log.
+        let realpath = anyhow::Error::from(DirectoryError::Realpath(
+            russh_sftp::client::error::Error::Status(russh_sftp::protocol::Status {
+                id: 3,
+                status_code: russh_sftp::protocol::StatusCode::PermissionDenied,
+                error_message: "synthetic-private-path /fixture".into(),
+                language_tag: String::new(),
+            }),
+        ));
+        failure(&realpath, &crate::public_errors::summary(&realpath), caller);
+        directory_failure(
+            2,
+            12,
+            DirectoryDiagnostic {
+                step: "channel",
+                stage: "channel",
+                class: "ssh.protocol",
+                detail: Some("ChannelOpenFailure"),
+                status: Some(1),
+                requests: 2,
+                channels: vec![0x1234, 0xabcd],
+            },
+        );
+        let out = export();
+        let line = |needle: &str| out.lines().rfind(|line| line.contains(needle));
+        let superseded = line("kind=cancelled.superseded").expect("superseded class");
+        assert!(superseded.contains("[INFO]") && superseded.contains("目录请求已被更新请求替代"));
+        let closed = line("kind=cancelled.closed").expect("closed class");
+        assert!(closed.contains("[INFO]") && closed.contains("目录请求已取消"));
+        assert!(
+            !out.contains("ERROR] native: api.rs") || !out.contains("目录请求已被更新请求替代")
+        );
+        // The fixed texts only ever appear on INFO lines.
+        assert!(
+            out.lines()
+                .filter(|line| line.contains("[ERROR]"))
+                .all(|line| !line.contains("目录请求已被更新请求替代")
+                    && !line.contains("kind=cancelled"))
+        );
+        let realpath = line("kind=directory").expect("directory class");
+        assert!(
+            realpath.contains("[ERROR]")
+                && realpath.contains("stage=realpath variant=Status status=3")
+        );
+        let record = line("directory: step=channel").expect("structured directory record");
+        assert!(
+            record.contains("[WARN]")
+                && record.contains("class=ssh.protocol variant=ChannelOpenFailure status=1")
+        );
+        assert!(
+            record.contains("requests=2 channels=2 hashes=[0000000000001234,000000000000abcd]")
+        );
+        assert!(record.contains("generation=2 request=12"));
+        assert!(!out.contains("synthetic-private-path") && !out.contains("/fixture"));
     }
 }

@@ -570,6 +570,7 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
     AppearanceController? appearanceController,
     SftpViewSettingsController? sftpViewController,
     TerminalBackend Function()? backendFactory,
+    this.transferLister = _listTransfers,
   }) : sftpView = sftpViewController ?? SftpViewSettingsController(),
        appearance = appearanceController ?? AppearanceController(),
        typography = typographyController ?? TerminalTypographyController(),
@@ -594,6 +595,18 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
   final Future<List<rust.SftpColumnPref>> Function() columnPreferenceLoader;
   final Future<void> Function(String, SftpColumnLayout) columnPreferenceWriter;
   final Future<List<rust.SftpSortPref>> Function() sortPreferenceLoader;
+
+  /// The transfer snapshot the queue and the post-transfer directory refresh
+  /// read; tests replace it to drive completions without a native bridge.
+  final Future<List<jobs.TransferTaskView>> Function() transferLister;
+  static Future<List<jobs.TransferTaskView>> _listTransfers() async {
+    final batches = await Future.wait([
+      rust.listTransferTasks(),
+      rust.listRemoteCopies(),
+    ]);
+    return batches.expand((batch) => batch).toList();
+  }
+
   PaletteBinding paletteBinding = const PaletteBinding(enabled: false);
   shortcut.PaletteShortcutView? _paletteShortcut;
   int _paletteEpoch = 0;
@@ -1326,6 +1339,50 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
       transferTasks.any((t) => t.state == 'Partial' || t.state == 'Failed');
   Timer? _transferTimer;
   Future<void>? _transferRefresh;
+
+  /// One pending post-transfer directory refresh per session. Several
+  /// uploads finishing in a row (a dropped selection of files) used to issue
+  /// one full listing per task onto the same SSH transport the remaining
+  /// uploads were still filling; every newer request also cancelled the one
+  /// before it. Completions inside the coalescing window now share a single
+  /// listing, issued after the burst rather than between its members.
+  static const _transferDirectoryCoalesce = Duration(milliseconds: 600);
+  final _transferDirectoryRefreshes = <LiveTerminalSession, Timer>{};
+
+  /// Schedules the single automatic listing a finished upload asks for. The
+  /// session's path is read when the listing actually starts, and a session
+  /// that reconnected in between is left alone: its cache was already reset
+  /// by the reconnect.
+  void _scheduleTransferDirectoryRefresh(LiveTerminalSession session) {
+    if (_disposed || _shutdown != null || !sessions.contains(session)) return;
+    if (_transferDirectoryRefreshes.containsKey(session)) return;
+    final generation = session.controller.generation;
+    _transferDirectoryRefreshes[session] = Timer(
+      _transferDirectoryCoalesce,
+      () {
+        _transferDirectoryRefreshes.remove(session);
+        if (_disposed ||
+            _shutdown != null ||
+            !sessions.contains(session) ||
+            !session.controller.connected ||
+            !session.sftpEnabled ||
+            session.controller.generation != generation) {
+          return;
+        }
+        _track(
+          loadDirectory(session, session.path, remember: false, refresh: true),
+        );
+      },
+    );
+  }
+
+  void _cancelTransferDirectoryRefreshes() {
+    for (final timer in _transferDirectoryRefreshes.values) {
+      timer.cancel();
+    }
+    _transferDirectoryRefreshes.clear();
+  }
+
   // A read begun before enqueue/stop may contain an older registry snapshot.
   // Join it first, then fetch the state after this explicit mutation.
   Future<void> _refreshAfterTransferMutation() async {
@@ -1345,11 +1402,7 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
   Future<void> _readTransfers() async {
     _transferTimer?.cancel();
     try {
-      final batches = await Future.wait([
-        rust.listTransferTasks(),
-        rust.listRemoteCopies(),
-      ]);
-      final tasks = batches.expand((batch) => batch).toList();
+      final tasks = await transferLister();
       if (_disposed || _shutdown != null) return;
       var ratesChanged = false;
       final running = tasks
@@ -1386,6 +1439,9 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
       if (!listEquals(transferTasks, tasks)) {
         final previous = transferTasks;
         transferTasks = tasks;
+        // Cache invalidation is immediate; the listings that follow are
+        // coalesced to one per session for the whole batch of completions.
+        final refresh = <LiveTerminalSession>{};
         for (final task in tasks.where(
           (t) =>
               t.upload &&
@@ -1426,15 +1482,11 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
               }
               session.directoryCache.remove(parent.isEmpty ? '/' : parent);
             }
-            _track(
-              loadDirectory(
-                session,
-                session.path,
-                remember: false,
-                refresh: true,
-              ),
-            );
+            refresh.add(session);
           }
+        }
+        for (final session in refresh) {
+          _scheduleTransferDirectoryRefresh(session);
         }
         changed();
       } else if (ratesChanged) {
@@ -3355,6 +3407,10 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
           unregisterEditor(editor);
         }
         _transferTimer?.cancel();
+        _cancelTransferDirectoryRefreshes();
+        // A deferred last-directory flush belongs to the closing UI; the
+        // bridge it would call is going away with it.
+        _sftpLastDirFlush?.cancel();
         // A final list read may still own a Native request after its sidebar
         // unmounts. Closing suppresses publication/rearming; await its real end.
         await _transferRefresh;
@@ -3421,6 +3477,7 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
   void dispose() {
     if (_disposed) return;
     _cancelDirectoryFollow();
+    _cancelTransferDirectoryRefreshes();
     _disposed = true;
     typography.removeListener(_typographyChanged);
     unawaited(

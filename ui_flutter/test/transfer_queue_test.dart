@@ -637,6 +637,165 @@ void main() {
   });
 
   testWidgets(
+    '进行中/已暂停/失败 headers pause, continue and cancel their own tasks; 全部取消 confirms once with the per-task rule',
+    (tester) async {
+      final model = QueueFixture()..allTasks = true;
+      model.transferTasks = [
+        task(0, state: 'Running'),
+        task(1, state: 'Waiting'),
+        task(2, state: 'Running', explorer: true),
+        task(3, state: 'Running', origin: 'terminal_paste'),
+        task(4, state: 'Paused'),
+        task(5, state: 'Paused', remoteMove: true, movePhase: 'Intent'),
+        task(6, state: 'Failed', failed: 1),
+        task(7, state: 'Complete'),
+        task(8, state: 'Cancelled'),
+      ];
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: Desk.theme(false),
+          home: Scaffold(
+            body: SizedBox(
+              width: 540,
+              height: 900,
+              child: LiveTransferQueue(model: model),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Finder inHeader(String group, String tooltip) => find.descendant(
+        of: menuGroup(group),
+        matching: find.byTooltip(tooltip),
+      );
+      // One control per category that can use it; the ended categories and
+      // the 失败 category (its 全部重试 stays) offer no pause or continue.
+      expect(find.byTooltip('全部暂停'), findsOneWidget);
+      expect(find.byTooltip('全部继续'), findsOneWidget);
+      expect(inHeader('active', '全部取消'), findsOneWidget);
+      expect(inHeader('paused', '全部取消'), findsOneWidget);
+      expect(inHeader('failed', '全部取消'), findsOneWidget);
+      expect(inHeader('completed', '全部取消'), findsNothing);
+      expect(inHeader('cancelled', '全部取消'), findsNothing);
+      expect(inHeader('completed', '全部暂停'), findsNothing);
+      expect(find.byTooltip('全部重试'), findsOneWidget);
+      // No selection: the selection toolbar keeps its refresh button only.
+      expect(find.byTooltip('批量暂停'), findsNothing);
+      expect(find.byTooltip('批量取消'), findsNothing);
+      expect(find.byTooltip('刷新任务'), findsOneWidget);
+
+      // 全部暂停: waiting, Explorer-paced and terminal-paste rows keep the
+      // per-task rule and are not paused; the selection stays empty.
+      await tester.tap(find.byTooltip('全部暂停'));
+      await tester.pumpAndSettle();
+      expect(model.actions, ['task-0:pause']);
+      expect(find.byTooltip('批量暂停'), findsNothing);
+
+      // 全部继续: an unconfirmed server-to-server move is never resent.
+      await tester.tap(find.byTooltip('全部继续'));
+      await tester.pumpAndSettle();
+      expect(model.actions.sublist(1), ['task-4:continue']);
+      expect(find.text('1 个移动结果未确认，请单独检查；未重发'), findsOneWidget);
+
+      // 全部取消 of 已暂停: one paused task moved bytes, so the per-task
+      // confirmation appears once, naming the count, and declines issue
+      // nothing.
+      await tester.tap(inHeader('paused', '全部取消'));
+      await tester.pumpAndSettle();
+      expect(find.text('取消 2 个任务并删除已传输的文件？'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(model.actions.length, 2);
+
+      // Accepted: every non-ended task of the category cancels, in queue
+      // order, and the confirmation covers the whole set at once.
+      await tester.tap(inHeader('paused', '全部取消'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('取消并删除'));
+      await tester.pumpAndSettle();
+      expect(model.actions.sublist(2), ['task-5:cancel', 'task-4:cancel']);
+
+      // 进行中: the Explorer drag-out and the paste cancel like any other
+      // task; a single confirmation names all four.
+      await tester.tap(inHeader('active', '全部取消'));
+      await tester.pumpAndSettle();
+      expect(find.text('取消 4 个任务并删除已传输的文件？'), findsOneWidget);
+      await tester.tap(find.text('取消并删除'));
+      await tester.pumpAndSettle();
+      expect(model.actions.sublist(4), [
+        'task-3:cancel',
+        'task-2:cancel',
+        'task-1:cancel',
+        'task-0:cancel',
+      ]);
+      // The right-click menu is untouched: a paused row still offers 继续.
+      await rightClick(tester, 4);
+      expect(find.text('继续'), findsOneWidget);
+      await tester.tapAt(const Offset(5, 5));
+      await tester.pumpAndSettle();
+      // Let the unchecked-move notice's SnackBar timer run out.
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+      expect(find.text('1 个移动结果未确认，请单独检查；未重发'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      model.dispose();
+    },
+  );
+
+  testWidgets(
+    'touch shell: the category headers offer the same batch controls',
+    (tester) async {
+      touchShellOverride = true;
+      final model = QueueFixture()..allTasks = true;
+      model.transferTasks = [
+        task(0, state: 'Running'),
+        task(1, state: 'Paused'),
+        task(2, state: 'Failed', failed: 1),
+      ];
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: Desk.theme(false),
+          home: Scaffold(
+            body: SizedBox(
+              width: 360,
+              height: 600,
+              child: LiveTransferQueue(model: model),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('全部暂停'), findsOneWidget);
+      expect(find.byTooltip('全部继续'), findsOneWidget);
+      expect(find.byTooltip('全部取消'), findsNWidgets(3));
+      // The 360dp touch panel lays the two 进行中 controls out without overflow.
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.byTooltip('全部暂停'));
+      await tester.pumpAndSettle();
+      expect(model.actions, ['task-0:pause']);
+      await tester.tap(find.byTooltip('全部继续'));
+      await tester.pumpAndSettle();
+      expect(model.actions.last, 'task-1:continue');
+      await tester.tap(
+        find.descendant(
+          of: menuGroup('failed'),
+          matching: find.byTooltip('全部取消'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      // The failed task moved 100 bytes: the per-task confirmation applies.
+      expect(find.text('取消 1 个任务并删除已传输的文件？'), findsOneWidget);
+      await tester.tap(find.text('取消并删除'));
+      await tester.pumpAndSettle();
+      expect(model.actions.last, 'task-2:cancel');
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      model.dispose();
+    },
+  );
+
+  testWidgets(
     'completed downloads open their own file or folder without SSH or a new transfer',
     (tester) async {
       final directory = Directory.systemTemp.createTempSync(

@@ -161,6 +161,12 @@ enum Command {
         generation: u64,
         reply: oneshot::Sender<Result<crate::RemoteConnector, SshError>>,
     },
+    /// Diagnostics only: hashes of the SFTP channels the original transport
+    /// has open or opening. No channel is created and nothing is sent.
+    SftpChannels {
+        generation: u64,
+        reply: oneshot::Sender<Vec<u64>>,
+    },
     Input {
         generation: u64,
         input: TerminalInput,
@@ -690,6 +696,23 @@ impl ManagedSession {
         response.await.map_err(|_| SshError::Closed)?
     }
 
+    /// Hashes of the SFTP channels this original transport has open or
+    /// opening; empty once the generation is gone. Diagnostics only.
+    pub async fn sftp_channels(&self, generation: u64) -> Vec<u64> {
+        if self.active_generation().ok() != Some(generation) {
+            return Vec::new();
+        }
+        let (reply, response) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::SftpChannels { generation, reply })
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        response.await.unwrap_or_default()
+    }
     pub async fn inspector(&self) -> Result<crate::inspection::Inspector, SshError> {
         self.inspector_for(self.active_generation()?).await
     }
@@ -1074,6 +1097,16 @@ async fn run(
                             .ok_or(SshError::Disconnected)
                             .and_then(SshConnection::remote_connector);
                         drop(reply.send(result));
+                    }
+                    Command::SftpChannels {
+                        generation: expected,
+                        reply,
+                    } => {
+                        let live = connection
+                            .as_ref()
+                            .filter(|_| expected == generation)
+                            .map_or_else(Vec::new, SshConnection::sftp_channels);
+                        drop(reply.send(live));
                     }
                     Command::IntegratedEdit {
                         generation: expected,

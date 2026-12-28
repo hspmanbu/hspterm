@@ -881,11 +881,19 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
     notice(context, message, level: level, popup: refused.isEmpty);
   }
 
-  Future<void> batch(String command) async {
-    final list = tasks
+  /// [targets] defaults to the multi-selection. A category header passes its
+  /// own tasks instead: "全部暂停" (进行中), "全部继续" (已暂停) and "全部取消"
+  /// then act on that one category, whatever the selection is, and the
+  /// category's existing per-task rules (waiting tasks are not paused,
+  /// Explorer-paced drag-outs neither) still apply to each member.
+  Future<void> batch(
+    String command, [
+    List<jobs.TransferTaskView>? targets,
+  ]) async {
+    final list = (targets ?? tasks)
         .where(
           (t) =>
-              selected.contains(t.id) &&
+              (targets != null || selected.contains(t.id)) &&
               (command == 'cancel' || command == 'remove'
                   ? true
                   : !ended(t) &&
@@ -1653,6 +1661,64 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
     // Category headers: 进行中 always shows (folded when it has nothing, so
     // the queue keeps its shape), the other four only while they hold tasks.
     // Each is collapsible; a hand toggle is remembered for the session.
+    // Category-wide controls. Pause only means anything for 进行中 and
+    // continue for 已暂停; "全部取消" sits on every category whose tasks have
+    // not ended (进行中, 已暂停, 失败), so the user sees and confirms exactly
+    // which tasks it will hit, and it reuses the per-task cancel: the same
+    // confirmation rule, the same deletion of the files a task created.
+    // "全部" follows the panel's own scope (全部会话 / 当前会话).
+    List<Widget> batchTools(
+      QueueGroup group,
+      List<jobs.TransferTaskView> tasks,
+    ) {
+      if (tasks.isEmpty || groupEnded(group)) return const [];
+      final cancel = Tool(
+        Icons.close,
+        '全部取消',
+        () => run(cancelTasks(tasks)),
+        size: 14,
+      );
+      switch (group) {
+        case QueueGroup.active:
+          // The per-task rule: waiting tasks and Explorer-paced drag-outs
+          // cannot be paused, and a terminal paste is never paused from the
+          // queue. With nothing pausable the control stays out of the header.
+          final pauseable = tasks
+              .where(
+                (t) =>
+                    !transferWaiting(t) &&
+                    t.remoteTransport != 'explorer_drag' &&
+                    !terminalPaste(t),
+              )
+              .toList();
+          return [
+            if (pauseable.isNotEmpty)
+              Tool(
+                Icons.pause,
+                '全部暂停',
+                () => run(batch('pause', pauseable)),
+                size: 14,
+              ),
+            cancel,
+          ];
+        case QueueGroup.paused:
+          return [
+            Tool(
+              Icons.play_arrow,
+              '全部继续',
+              () => run(batch('continue', tasks)),
+              size: 14,
+            ),
+            cancel,
+          ];
+        case QueueGroup.failed:
+          return [cancel];
+        case QueueGroup.cancelled:
+        case QueueGroup.completed:
+          return const [];
+      }
+    }
+
     Widget heading(QueueGroup group, List<jobs.TransferTaskView> tasks) {
       final open = groupOpen(group, tasks.length);
       return InkWell(
@@ -1670,6 +1736,7 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
                   () => run(_retryAll(tasks)),
                   size: 14,
                 ),
+              ...batchTools(group, tasks),
               if (groupEnded(group) && tasks.isNotEmpty)
                 Tool(
                   Icons.playlist_remove,

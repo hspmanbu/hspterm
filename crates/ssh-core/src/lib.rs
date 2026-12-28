@@ -73,6 +73,26 @@ pub enum Stage {
     Sftp,
     Forward,
 }
+impl Stage {
+    /// Fixed lowercase word for diagnostics; the enum carries no payload.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Proxy => "proxy",
+            Self::JumpHandshake => "jump-handshake",
+            Self::JumpAuthentication => "jump-authentication",
+            Self::JumpChannel => "jump-channel",
+            Self::Handshake => "handshake",
+            Self::Authentication => "authentication",
+            Self::Pty => "pty",
+            Self::Shell => "shell",
+            Self::Tmux => "tmux",
+            Self::Agent => "agent",
+            Self::Sftp => "sftp",
+            Self::Forward => "forward",
+        }
+    }
+}
 
 #[derive(Error)]
 pub enum SshError {
@@ -143,6 +163,49 @@ pub enum SshError {
 impl fmt::Debug for SshError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
+    }
+}
+
+/// Bounded, address-free class of a protocol-layer (russh) error for the run
+/// log: the variant name, plus the peer's CHANNEL_OPEN_FAILURE reason code
+/// when it was the server that refused a channel (1 administratively
+/// prohibited is what sshd sends past `MaxSessions`). Never io text, key
+/// material, an address or a server-provided reason string.
+pub fn protocol_class(error: &russh::Error) -> (&'static str, Option<u32>) {
+    use russh::Error;
+    match error {
+        Error::ChannelOpenFailure(failure) => ("ChannelOpenFailure", Some(failure.code())),
+        Error::Inconsistent => ("Inconsistent", None),
+        Error::Disconnect => ("Disconnect", None),
+        Error::HUP => ("HUP", None),
+        Error::ConnectionTimeout => ("ConnectionTimeout", None),
+        Error::KeepaliveTimeout => ("KeepaliveTimeout", None),
+        Error::InactivityTimeout => ("InactivityTimeout", None),
+        Error::SendError => ("SendError", None),
+        Error::WrongChannel => ("WrongChannel", None),
+        Error::RequestDenied => ("RequestDenied", None),
+        Error::Pending => ("Pending", None),
+        Error::IO(_) => ("IO", None),
+        Error::Elapsed(_) => ("Elapsed", None),
+        Error::Join(_) => ("Join", None),
+        Error::Keys(_) => ("Keys", None),
+        _ => ("Other", None),
+    }
+}
+
+/// Bounded class of an SFTP-level error for the run log: the variant name and
+/// the numeric SSH_FXP_STATUS code the server sent (never its message text,
+/// which can carry a path).
+pub fn sftp_class(error: &russh_sftp::client::error::Error) -> (&'static str, Option<u32>) {
+    use russh_sftp::client::error::Error;
+    match error {
+        Error::Status(status) => ("Status", Some(status.status_code as u32)),
+        Error::ConnectionClosed => ("ConnectionClosed", None),
+        Error::Timeout => ("Timeout", None),
+        Error::Limited(_) => ("Limited", None),
+        Error::UnexpectedPacket => ("UnexpectedPacket", None),
+        Error::UnexpectedBehavior(_) => ("UnexpectedBehavior", None),
+        Error::IO(_) => ("IO", None),
     }
 }
 
@@ -1051,6 +1114,13 @@ impl SshConnection {
         Ok(self.remote.clone())
     }
 
+    /// Diagnostics only: hashes of the SFTP channels this transport has open
+    /// or opening. Reports the set even while the heartbeat considers the
+    /// transport failed, which is exactly when the count matters.
+    pub fn sftp_channels(&self) -> Vec<u64> {
+        self.sftp.live()
+    }
+
     /// A transport capability that can open a channel while the owning actor
     /// continues draining PTY output. The lifetime token still cancels on drop.
     pub(crate) fn sftp_opener(
@@ -1407,6 +1477,43 @@ async fn expect_success(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod failure_class_tests {
+    use super::*;
+    #[test]
+    fn protocol_and_sftp_classes_are_fixed_words_and_numeric_codes_only() {
+        let (class, reason) = protocol_class(&russh::Error::ChannelOpenFailure(
+            russh::ChannelOpenFailure::AdministrativelyProhibited,
+        ));
+        assert_eq!(class, "ChannelOpenFailure");
+        assert_eq!(reason, Some(1));
+        let (class, reason) = protocol_class(&russh::Error::ChannelOpenFailure(
+            russh::ChannelOpenFailure::ResourceShortage,
+        ));
+        assert_eq!(class, "ChannelOpenFailure");
+        assert_eq!(reason, Some(4));
+        let (class, reason) = protocol_class(&russh::Error::Inconsistent);
+        assert_eq!((class, reason), ("Inconsistent", None));
+        let (class, reason) = protocol_class(&russh::Error::IO(std::io::Error::other(
+            "synthetic-private-io-text",
+        )));
+        assert_eq!((class, reason), ("IO", None));
+        let (class, status) = sftp_class(&russh_sftp::client::error::Error::Timeout);
+        assert_eq!((class, status), ("Timeout", None));
+        let (class, status) = sftp_class(&russh_sftp::client::error::Error::Status(
+            russh_sftp::protocol::Status {
+                id: 1,
+                status_code: russh_sftp::protocol::StatusCode::PermissionDenied,
+                error_message: "synthetic-private-path".into(),
+                language_tag: String::new(),
+            },
+        ));
+        assert_eq!((class, status), ("Status", Some(3)));
+        assert_eq!(Stage::JumpHandshake.word(), "jump-handshake");
+        assert_eq!(Stage::Sftp.word(), "sftp");
     }
 }
 

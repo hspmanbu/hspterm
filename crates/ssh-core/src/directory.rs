@@ -35,8 +35,30 @@ pub enum DirectoryError {
     Interrupted,
     #[error("目录分页大小必须为1–256")]
     InvalidPage,
+    /// REALPATH of the requested path failed. Same public text as the other
+    /// remote failures; the variant is the stage a diagnostic reports.
+    #[error("目录读取失败；请检查连接和目录权限")]
+    Realpath(russh_sftp::client::error::Error),
+    /// OPENDIR of the canonical path failed.
+    #[error("目录读取失败；请检查连接和目录权限")]
+    Opendir(russh_sftp::client::error::Error),
+    /// READDIR or the handle close failed.
     #[error("目录读取失败；请检查连接和目录权限")]
     Remote(#[from] RemoteError),
+}
+impl DirectoryError {
+    /// Fixed stage word for diagnostics: which step failed, never a path.
+    pub fn stage(&self) -> &'static str {
+        match self {
+            Self::InvalidPath => "path",
+            Self::Capacity => "capacity",
+            Self::Interrupted => "interrupted",
+            Self::InvalidPage => "page-size",
+            Self::Realpath(_) => "realpath",
+            Self::Opendir(_) => "opendir",
+            Self::Remote(_) => "readdir",
+        }
+    }
 }
 /// The owner closes the dedicated SFTP channel on cancellation. This also
 /// releases server handles when OPENDIR was cancelled before its reply arrived.
@@ -54,11 +76,17 @@ impl DirectoryReader {
         if path.is_empty() || path.len() > 131072 || path.contains('\0') {
             return Err(DirectoryError::InvalidPath);
         }
-        let path = sftp.canonicalize(path).await?;
+        let path = sftp
+            .canonicalize(path)
+            .await
+            .map_err(DirectoryError::Realpath)?;
         if !path.starts_with('/') || path.len() > 131072 || path.contains('\0') {
             return Err(DirectoryError::InvalidPath);
         }
-        let stream = sftp.read_dir_stream(path.clone()).await?;
+        let stream = sftp
+            .read_dir_stream(path.clone())
+            .await
+            .map_err(DirectoryError::Opendir)?;
         Ok(Self {
             path,
             stream,
