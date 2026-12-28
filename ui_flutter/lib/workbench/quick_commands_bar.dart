@@ -14,6 +14,13 @@ const quickCommandsHeaderHeight = 26.0;
 /// this much, and the area's height cap counts in these.
 const quickCommandsRowHeight = 30.0;
 
+/// The room above and below a chip's button.
+const _chipVerticalPadding = 3.0;
+
+/// A chip button's minimum height: one row less the padding around it,
+/// so a row of buttons comes out exactly [quickCommandsRowHeight].
+const _chipButtonMinHeight = quickCommandsRowHeight - 2 * _chipVerticalPadding;
+
 /// Rows the command area shows at least before it scrolls, however small
 /// the window is.
 const quickCommandsMinRows = 3;
@@ -488,7 +495,7 @@ class _QuickCommandChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 3),
+      padding: const EdgeInsets.symmetric(vertical: _chipVerticalPadding),
       child: Tooltip(
         message: [
           if (!enabled) '当前没有已连接的终端 · ',
@@ -500,10 +507,15 @@ class _QuickCommandChip extends StatelessWidget {
           key: ValueKey('quick-command-${command.id}'),
           onPressed: enabled ? () => onSend(command, text) : null,
           style: TextButton.styleFrom(
-            minimumSize: const Size(0, 24),
+            minimumSize: const Size(0, _chipButtonMinHeight),
             padding: const EdgeInsets.symmetric(horizontal: 9),
             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            visualDensity: VisualDensity.compact,
+            // Not the theme's density: compact (the desktop default, and
+            // what this used to force) trims the minimum height by 8, so
+            // a row of buttons came out 22 instead of 30 — shorter than
+            // the row a folded group is pinned to, and folding a group
+            // that fit on one row grew the area.
+            visualDensity: VisualDensity.standard,
             foregroundColor: theme.colorScheme.onSurface,
             disabledForegroundColor: theme.hintColor,
           ),

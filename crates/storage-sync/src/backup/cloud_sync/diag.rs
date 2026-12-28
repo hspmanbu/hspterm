@@ -96,6 +96,8 @@ pub fn unit_kind(id: &str) -> &'static str {
         "history"
     } else if id == "sftp-bookmarks-v1" {
         "bookmarks"
+    } else if id == crate::quick_commands::RECORD {
+        "quick_commands"
     } else if id == crate::terminal_preferences::RECORD {
         "preferences"
     } else if id == crate::appearance::RECORD {

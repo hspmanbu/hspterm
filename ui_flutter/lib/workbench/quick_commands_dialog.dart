@@ -8,9 +8,11 @@ import '../prototype/settings_style.dart';
 import 'quick_commands.dart';
 
 /// Opens the management dialog: add, edit, reorder, delete, import and
-/// export the quick commands. [hosts] (id, name) fills the scope choice;
-/// [currentHostId] is the default scope of a new entry when the user has
-/// been filtering to that host, otherwise new entries are global.
+/// export the quick commands. [hosts] (id, name) fills the scope choice —
+/// the formally saved hosts, which are the only ones a command may be
+/// scoped to; [currentHostId] is the host whose terminal is focused.
+/// Edits are drafts until 保存; deleting, reordering, importing and
+/// resetting write to the vault at once.
 Future<void> showQuickCommandsDialog(
   BuildContext context,
   QuickCommandsController controller, {
@@ -29,7 +31,7 @@ Future<void> showQuickCommandsDialog(
 
 /// The management dialog itself. Edits are drafts until 保存; deleting,
 /// reordering, importing and resetting apply at once (the list is a
-/// device-local convenience, nothing else depends on it).
+/// convenience, nothing else depends on it).
 class QuickCommandsDialog extends StatefulWidget {
   const QuickCommandsDialog({
     super.key,
@@ -152,6 +154,13 @@ class _QuickCommandsDialogState extends State<QuickCommandsDialog> {
       setState(() => _error = '命令不能为空。');
       return;
     }
+    // A scope is a formally saved host (the vault checks it too): an
+    // unsaved new connection, or a host deleted since, is refused here
+    // with the way out, before anything is written.
+    if (_hostId != null && !widget.hosts.any((h) => h.$1 == _hostId)) {
+      setState(() => _error = unsavedHostScopeMessage);
+      return;
+    }
     // A blank label shows the command's first line instead.
     final firstLine = command.split('\n').first.trim();
     final label = _label.text.trim().isEmpty
@@ -171,20 +180,21 @@ class _QuickCommandsDialogState extends State<QuickCommandsDialog> {
       _status = null;
     });
     try {
-      var saved = true;
-      if (_isNew) {
-        await c.add(next);
-      } else {
-        saved = await c.update(next);
-      }
+      final saved = _isNew ? await c.add(next) : await c.update(next);
       if (!mounted) return;
       final wasNew = _isNew;
       setState(() {
-        _status = saved ? '已保存：$label' : '没有保存：该命令已被删除。';
-        _draftId = null;
-        _isNew = false;
+        // A refusal is the controller's to report (the line under the
+        // list); only an entry that is gone gets a status of its own.
+        _status = saved
+            ? '已保存：$label'
+            : (c.error == null ? '没有保存：该命令已被删除。' : null);
+        if (saved || c.error == null) {
+          _draftId = null;
+          _isNew = false;
+        }
       });
-      // A new entry lands at the end of the list: bring it into view.
+      // A new entry lands at the end of its scope: bring it into view.
       if (wasNew && saved) _revealEnd();
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -298,7 +308,7 @@ class _QuickCommandsDialogState extends State<QuickCommandsDialog> {
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      '点击即发送到当前终端（仅命令文本，不含凭据，不同步）。',
+                      '点击即发送到当前终端（仅命令文本，不含凭据；命令列表保存在加密配置中，显示设置仅在本机）。',
                       style: TextStyle(fontSize: 10, color: theme.hintColor),
                     ),
                   ),
@@ -398,8 +408,11 @@ class _QuickCommandsDialogState extends State<QuickCommandsDialog> {
                               itemBuilder: (context, index) {
                                 final q = visible[index];
                                 final selected = q.id == _draftId;
-                                final all = c.commands;
-                                final position = all.indexWhere(
+                                // Up and down move within the entry's
+                                // own scope (global, or its host): the
+                                // scopes keep their positions apart.
+                                final scope = c.commandsInScope(q.hostId);
+                                final position = scope.indexWhere(
                                   (e) => e.id == q.id,
                                 );
                                 return Container(
@@ -489,7 +502,7 @@ class _QuickCommandsDialogState extends State<QuickCommandsDialog> {
                                           Tool(
                                             Icons.arrow_downward,
                                             '下移',
-                                            position < all.length - 1
+                                            position < scope.length - 1
                                                 ? () => c.move(q.id, 1)
                                                 : null,
                                             key: ValueKey(
@@ -688,9 +701,20 @@ class _QuickCommandsDialogState extends State<QuickCommandsDialog> {
                   key: ValueKey('quick-command-field-scope-$_draftId'),
                   initialValue: _hostId,
                   isExpanded: true,
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                     labelText: '作用域',
                     isDense: true,
+                    // A host that is not formally saved (a new connection
+                    // not yet saved, one deleted since) cannot carry a
+                    // command: said here, and refused on 保存.
+                    helperText: _hostId != null && !knownHost
+                        ? unsavedHostScopeMessage
+                        : null,
+                    helperMaxLines: 3,
+                    helperStyle: TextStyle(
+                      fontSize: 10,
+                      color: theme.colorScheme.error,
+                    ),
                   ),
                   items: [
                     const DropdownMenuItem(

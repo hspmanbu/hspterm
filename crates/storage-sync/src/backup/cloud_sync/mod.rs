@@ -15,6 +15,8 @@ mod snapshots;
 pub use snapshots::SnapshotInfo;
 mod references;
 pub use references::{ReferenceChoice, ReferenceSelection, ReferenceSide};
+#[cfg(test)]
+mod quick_commands_tests;
 pub mod settings;
 #[cfg(test)]
 mod tests;
@@ -567,11 +569,12 @@ impl Document {
         next.validate(now)?;
         Ok(next)
     }
-    /// A device that carries no user content of its own: no host and no
-    /// SFTP bookmark. The remaining units (default group, catalog order,
-    /// preference records) are what any fresh installation writes before it
-    /// ever synchronized, so they are not edits of a dataset it has never
-    /// seen. Only meaningful for a first contact, i.e. an EMPTY baseline.
+    /// A device that carries no user content of its own: no host, no SFTP
+    /// bookmark and no quick command. The remaining units (default group,
+    /// catalog order, preference records) are what any fresh installation
+    /// writes before it ever synchronized, so they are not edits of a dataset
+    /// it has never seen. Only meaningful for a first contact, i.e. an EMPTY
+    /// baseline.
     fn pristine(&self) -> Result<bool> {
         for item in &self.items {
             let Some(bundle) = &item.value else {
@@ -580,6 +583,8 @@ impl Document {
             if crate::repository::valid_id(&item.id, "host")
                 || (item.id == "sftp-bookmarks-v1"
                     && !reconciliation::bookmarks_empty(Some(bundle))?)
+                || (item.id == super::QUICK_COMMANDS
+                    && !reconciliation::quick_commands_empty(bundle)?)
             {
                 return Ok(false);
             }
@@ -718,6 +723,45 @@ impl Document {
                     id: id.into(),
                     stamp,
                     value,
+                }
+            } else if id == super::QUICK_COMMANDS
+                && left.and_then(|i| i.value.as_ref()).is_some()
+                && right.and_then(|i| i.value.as_ref()).is_some()
+            {
+                // Entry-level three-way merge with tombstones: a change on one
+                // side is taken, a change on both sides is decided by the
+                // entries' own times, and tombstones past their retention are
+                // dropped here. A document cannot carry a conflict copy, so
+                // this unit never reports a divergence; a whole-unit absence
+                // (one side holds no record at all) takes the generic path.
+                let a = left.and_then(|i| i.value.as_ref());
+                let b = right.and_then(|i| i.value.as_ref());
+                let c = common.and_then(|i| i.value.as_ref());
+                let merged = reconciliation::merge_quick_commands(a, b, c, now)?;
+                // The side the merge keeps its content from also keeps its
+                // exact bytes, so a mere re-encoding never looks like an edit.
+                let preferred = match (a == b, b == c, a == c) {
+                    (_, true, _) | (true, _, _) => a,
+                    (_, _, true) => b,
+                    _ => None,
+                };
+                let mut value = merged;
+                if let Some(side) = preferred
+                    && reconciliation::quick_commands_equal(side, &value)?
+                {
+                    value = side.clone();
+                }
+                let stamp = left
+                    .into_iter()
+                    .chain(right)
+                    .map(|i| &i.stamp)
+                    .max()
+                    .ok_or(SyncError::Invalid)?
+                    .clone();
+                Item {
+                    id: id.into(),
+                    stamp,
+                    value: Some(value),
                 }
             } else {
                 match (left, right) {

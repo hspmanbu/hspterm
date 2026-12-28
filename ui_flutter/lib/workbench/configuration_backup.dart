@@ -67,10 +67,14 @@ class PlaintextBackupSummary {
       bookmarks = v['bookmarks'] as bool,
       history = v['history'] as bool,
       fonts = v['fonts'] as int,
-      syncSettings = v['sync_settings'] as bool;
+      syncSettings = v['sync_settings'] as bool,
+      quickCommands = v['quick_commands'] as bool;
   final int hosts, groups, privateKeys, passwords, trust, fonts;
-  final bool bookmarks, history, syncSettings;
+  final bool bookmarks, history, syncSettings, quickCommands;
 
+  /// `quickCommands` is false for every plaintext file: command bodies travel
+  /// in the encrypted backup only. False means "not in this file", not "none
+  /// configured" — a preview lists the device's own entries as local-only.
   String describe() => [
     '$hosts 个主机（$groups 个分组）',
     '$privateKeys 个私钥、$passwords 个密码凭据',
@@ -79,6 +83,7 @@ class PlaintextBackupSummary {
     if (history) '单行命令历史' else '无命令历史',
     if (fonts > 0) '$fonts 份导入字体',
     syncSettings ? '包含同步设置' : '不包含同步设置（需重新配置）',
+    if (!quickCommands) '不包含快捷命令（仅加密备份包含）',
   ].join('、');
 }
 

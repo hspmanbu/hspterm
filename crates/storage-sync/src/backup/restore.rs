@@ -19,6 +19,10 @@ pub struct DiffItem {
     pub state: String,
     pub local_present: bool,
     pub incoming_present: bool,
+    /// Pre-selected side of the unit (true = use the backup). Rule in
+    /// `default_incoming` below: replace takes the backup, merge only what
+    /// the device lacks, and quick commands missing from the backup are never
+    /// pre-selected for removal.
     pub default_incoming: bool,
     pub local_summary: Option<String>,
     pub incoming_summary: Option<String>,
@@ -126,7 +130,20 @@ pub(super) fn units(snapshot: &Snapshot) -> Result<BTreeMap<String, Unit>> {
                 crate::terminal_preferences::RECORD => "终端颜色、光标与输入偏好",
                 crate::appearance::RECORD => "界面深浅主题",
                 crate::sftp_view_settings::RECORD => "SFTP目录优先、隐藏文件与列表密度默认值",
+                crate::quick_commands::RECORD => "快捷命令",
                 _ => return Err(BackupError::Invalid),
+            };
+            // Quick commands carry command bodies: the preview counts the
+            // entries a caller would see (tombstones excluded) and nothing else.
+            let summary = if *key == crate::quick_commands::RECORD {
+                let count = crate::quick_commands::parse(slice(data))
+                    .map_err(invalid)?
+                    .live_count();
+                format!("快捷命令 {count} 条；命令正文不显示在预览或诊断中")
+            } else if *key == HISTORY {
+                "历史正文不会显示在预览或诊断中".to_owned()
+            } else {
+                "版本化配置；按此项目整体选择本机或备份".to_owned()
             };
             units.insert(
                 (*key).into(),
@@ -134,11 +151,7 @@ pub(super) fn units(snapshot: &Snapshot) -> Result<BTreeMap<String, Unit>> {
                     label: label.into(),
                     category: "用户配置".into(),
                     records: one(key, Arc::clone(data)),
-                    summary: if *key == HISTORY {
-                        "历史正文不会显示在预览或诊断中".into()
-                    } else {
-                        "版本化配置；按此项目整体选择本机或备份".into()
-                    },
+                    summary,
                     sensitive: *key == HISTORY,
                 },
             );
@@ -189,6 +202,23 @@ pub(super) fn units(snapshot: &Snapshot) -> Result<BTreeMap<String, Unit>> {
     }
     Ok(units)
 }
+/// Whether the preview pre-selects the backup side of a unit. Replace mode
+/// takes the backup for every unit; merge only for a unit this device lacks.
+/// For a unit the backup does not carry, "use backup" means removing it from
+/// the formal configuration, and replace mode pre-selects exactly that.
+///
+/// Quick commands are exempt from that removal default: the no-password
+/// export strips the record entirely, so a device restoring such a file in
+/// replace mode would otherwise find its own entries checked for deletion
+/// before anyone looked at the list. A backup that does not carry the unit
+/// never pre-selects it, in either mode; checking the unit stays the explicit
+/// way to delete the local entries.
+fn default_incoming(id: &str, mode: &str, local: bool, incoming: bool) -> bool {
+    if id == QUICK_COMMANDS && !incoming {
+        return false;
+    }
+    mode == "replace" || !local
+}
 pub fn preview(vault: &Vault, incoming: &Snapshot, mode: &str) -> Result<Preview> {
     if !["merge", "replace"].contains(&mode) {
         return Err(BackupError::Invalid);
@@ -204,6 +234,7 @@ pub fn preview(vault: &Vault, incoming: &Snapshot, mode: &str) -> Result<Preview
             let b = remote.get(&id);
             let equal = a.zip(b).is_some_and(|(a, b)| a.records == b.records);
             let unit = b.or(a).expect("union of existing unit keys");
+            let default_incoming = default_incoming(&id, mode, a.is_some(), b.is_some());
             DiffItem {
                 id,
                 label: unit.label.clone(),
@@ -220,7 +251,7 @@ pub fn preview(vault: &Vault, incoming: &Snapshot, mode: &str) -> Result<Preview
                 .into(),
                 local_present: a.is_some(),
                 incoming_present: b.is_some(),
-                default_incoming: mode == "replace" || a.is_none(),
+                default_incoming,
                 local_summary: a.map(|a| a.summary.clone()),
                 incoming_summary: b.map(|b| b.summary.clone()),
                 sensitive_change: !equal

@@ -425,11 +425,7 @@ fn changed<'a>(
         if !possible(id) {
             continue;
         }
-        let limit = if *id == super::super::HISTORY {
-            8 * 1024 * 1024
-        } else {
-            2 * 1024 * 1024
-        };
+        let limit = super::super::limit(id);
         if row(tx, key, id, limit)?.as_deref().map(Vec::as_slice) != *value {
             result.insert(*id);
         }

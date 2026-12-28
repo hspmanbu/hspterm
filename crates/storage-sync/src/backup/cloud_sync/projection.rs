@@ -26,7 +26,7 @@ pub(super) fn history(item: &Item) -> Result<&[u8]> {
         .ok_or(SyncError::Invalid)
 }
 pub(super) fn validate_unit(id: &str, bundle: &Bundle) -> Result<()> {
-    use super::super::{GLOBALS, HISTORY, host_keys, proxy_key};
+    use super::super::{GLOBALS, host_keys, proxy_key};
     if !allowed_id(id) || bundle.records.len() > 5 {
         return Err(SyncError::Invalid);
     }
@@ -94,13 +94,7 @@ pub(super) fn validate_unit(id: &str, bundle: &Bundle) -> Result<()> {
         return Err(SyncError::Invalid);
     }
     for (key, bytes) in &bundle.records {
-        if bytes.len()
-            > if key == HISTORY {
-                8 * 1024 * 1024
-            } else {
-                2 * 1024 * 1024
-            }
-        {
+        if bytes.len() > super::super::limit(key) {
             return Err(SyncError::Capacity);
         }
     }

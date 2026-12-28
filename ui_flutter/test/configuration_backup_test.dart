@@ -6,7 +6,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hspterm/workbench/configuration_backup.dart';
 import 'package:hspterm/workbench/configuration_backup_panel.dart';
 
-Map<String, dynamic> fixture({String mode = 'merge'}) => {
+Map<String, dynamic> fixture({
+  String mode = 'merge',
+  bool withQuickCommands = false,
+}) => {
   'vault_scope': 'synthetic-vault-scope',
   'revision': 'synthetic-revision',
   'mode': mode,
@@ -30,15 +33,51 @@ Map<String, dynamic> fixture({String mode = 'merge'}) => {
         'incoming_summary': remote ? 'fixture@remote:22 · 认证材料不显示' : null,
         'sensitive_change': true,
       },
+    // What the native preview returns for a device that has quick commands
+    // and a plaintext file (which never carries them): the ordinary
+    // category rule labels the unit local-only, like any other local-only
+    // unit. The default is the one exception: a backup that does not carry
+    // quick commands never pre-selects the unit, in either mode, because
+    // checking it would remove the device's own entries.
+    if (withQuickCommands)
+      {
+        'id': 'quick-commands-v1',
+        'label': '快捷命令',
+        'category': '用户配置',
+        'state': 'local_only',
+        'local_present': true,
+        'incoming_present': false,
+        'default_incoming': false,
+        'local_summary': '快捷命令 2 条；命令正文不显示在预览或诊断中',
+        'incoming_summary': null,
+        'sensitive_change': false,
+      },
   ],
 };
-ConfigurationRestore restoreFixture({String mode = 'merge'}) =>
-    ConfigurationRestore(
-      jsonEncode({
-        'ticket': 'synthetic-ticket',
-        'preview': fixture(mode: mode),
-      }),
-    );
+ConfigurationRestore restoreFixture({
+  String mode = 'merge',
+  bool withQuickCommands = false,
+}) => ConfigurationRestore(
+  jsonEncode({
+    'ticket': 'synthetic-ticket',
+    'preview': fixture(mode: mode, withQuickCommands: withQuickCommands),
+  }),
+);
+
+/// Counts of a validated plaintext file, as the native `quick_commands`-aware
+/// summary reports them: a plaintext file never carries quick commands.
+Map<String, dynamic> plaintextCounts({bool quickCommands = false}) => {
+  'hosts': 3,
+  'groups': 2,
+  'private_keys': 2,
+  'passwords': 1,
+  'trust': 4,
+  'bookmarks': true,
+  'history': false,
+  'fonts': 0,
+  'sync_settings': false,
+  'quick_commands': quickCommands,
+};
 
 class _Gateway implements ConfigurationBackupGateway {
   int applies = 0, exports = 0, plaintextExports = 0, plaintextPrepares = 0;
@@ -96,19 +135,11 @@ class _Gateway implements ConfigurationBackupGateway {
   @override
   Future<PlaintextBackupSummary> plaintextSummary(String path) async {
     if (plaintextError != null) throw plaintextError!;
-    return PlaintextBackupSummary({
-      'hosts': 3,
-      'groups': 2,
-      'private_keys': 2,
-      'passwords': 1,
-      'trust': 4,
-      'bookmarks': true,
-      'history': false,
-      'fonts': 0,
-      'sync_settings': false,
-    });
+    return PlaintextBackupSummary(plaintextCounts());
   }
 
+  /// The native preview of a plaintext file against a device that has quick
+  /// commands: the file never carries them, so the unit is local-only.
   @override
   Future<ConfigurationRestore> preparePlaintext(
     String path,
@@ -116,7 +147,7 @@ class _Gateway implements ConfigurationBackupGateway {
   ) async {
     plaintextPrepares++;
     plaintextMode = mode;
-    return restoreFixture(mode: mode);
+    return restoreFixture(mode: mode, withQuickCommands: true);
   }
 }
 
@@ -147,6 +178,25 @@ class _Files implements ConfigurationBackupFiles {
 }
 
 void main() {
+  test(
+    'plaintext summary reads quick_commands and states it after sync settings',
+    () {
+      final plain = PlaintextBackupSummary(plaintextCounts());
+      expect(plain.quickCommands, isFalse);
+      expect(plain.describe(), contains('不包含同步设置（需重新配置）、不包含快捷命令（仅加密备份包含）'));
+      // Only a file that somehow carries the record would omit the note.
+      expect(
+        PlaintextBackupSummary(plaintextCounts(quickCommands: true)).describe(),
+        isNot(contains('快捷命令')),
+      );
+      // The field is part of the native contract, like every other count.
+      final incomplete = plaintextCounts()..remove('quick_commands');
+      expect(
+        () => PlaintextBackupSummary(incomplete),
+        throwsA(isA<TypeError>()),
+      );
+    },
+  );
   test(
     'merge defaults, per-item selection, mode preview and one explicit apply',
     () async {
@@ -341,6 +391,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('导出无密码备份？'), findsOneWidget);
       expect(find.textContaining('任何拿到该文件的人'), findsOneWidget);
+      // Next to the sync-settings note: the file never carries quick commands.
+      expect(find.textContaining('不包含同步设置（需重新配置）'), findsOneWidget);
+      expect(find.textContaining('不包含快捷命令（仅加密备份包含）'), findsOneWidget);
       final confirm = find.byKey(
         const ValueKey('backup-plaintext-export-confirm'),
       );
@@ -400,6 +453,11 @@ void main() {
       expect(find.textContaining('3 个主机（2 个分组）'), findsOneWidget);
       expect(find.textContaining('2 个私钥、1 个密码凭据'), findsOneWidget);
       expect(find.textContaining('不包含同步设置'), findsOneWidget);
+      expect(
+        find.textContaining('不包含同步设置（需重新配置）、不包含快捷命令（仅加密备份包含）'),
+        findsOneWidget,
+        reason: 'stated right after the sync-settings note',
+      );
       expect(gateway.plaintextPrepares, 0, reason: 'counts before any preview');
       await tester.tap(find.byKey(const ValueKey('backup-plaintext-continue')));
       await tester.pumpAndSettle();
@@ -410,7 +468,33 @@ void main() {
         find.byKey(const ValueKey('backup-plaintext-source')),
         findsOneWidget,
       );
-      expect(c.selectedIncoming.length, 3, reason: 'replace defaults');
+      // The device's own quick commands (absent from the plaintext file) are
+      // listed as a local-only unit by the ordinary category rule, with the
+      // count-only summary and no command text.
+      expect(find.textContaining('快捷命令 · 仅本机存在'), findsOneWidget);
+      expect(find.textContaining('快捷命令 2 条'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('backup-item-quick-commands-v1')),
+          matching: find.textContaining('不存在（采用备份将移除本机项）'),
+        ),
+        findsOneWidget,
+        reason: 'the per-item hint still explains what a check would do',
+      );
+      // Replace pre-selects the three host units only. A unit the file does
+      // not carry is never pre-selected for removal, so the device's own
+      // quick commands survive the default selection; checking the unit is
+      // the explicit way to delete them, and the hint above the list stays
+      // true for that case.
+      expect(c.selectedIncoming, {
+        'host-existing',
+        'host-new',
+        'host-local',
+      }, reason: 'replace defaults without quick commands');
+      c.select('quick-commands-v1', true);
+      expect(c.selectedIncoming, contains('quick-commands-v1'));
+      c.select('quick-commands-v1', false);
+      expect(c.selectedIncoming, isNot(contains('quick-commands-v1')));
       await tester.ensureVisible(find.byKey(const ValueKey('backup-apply')));
       await tester.tap(find.byKey(const ValueKey('backup-apply')));
       await tester.pumpAndSettle();
@@ -455,4 +539,31 @@ void main() {
       c.dispose();
     },
   );
+  test('a backup without quick commands never pre-selects the unit in either mode; an explicit check does', () async {
+    final gateway = _Gateway();
+    final c = ConfigurationBackupController(
+      gateway: gateway,
+      onRestored: () async {},
+    );
+    final owner = c.attach();
+    for (final mode in ['merge', 'replace']) {
+      await c.preparePlaintext(owner, 'synthetic-backup.hspplain', mode);
+      // Every other unit follows the mode: replace takes the backup side
+      // of all three host units, merge only the one this device lacks.
+      expect(c.selectedIncoming, {
+        'host-new',
+        if (mode == 'replace') ...{'host-existing', 'host-local'},
+      }, reason: mode);
+      expect(c.selectedIncoming, isNot(contains('quick-commands-v1')));
+      expect(c.hasChanges, isTrue, reason: 'other units still change');
+      // Checking the unit is the explicit way to delete the local entries.
+      c.select('quick-commands-v1', true);
+      expect(c.selectedIncoming, contains('quick-commands-v1'));
+      c.select('quick-commands-v1', false);
+      expect(c.selectedIncoming, isNot(contains('quick-commands-v1')));
+      await c.closePreview();
+    }
+    await c.shutdown();
+    c.dispose();
+  });
 }

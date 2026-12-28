@@ -117,6 +117,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  QuickCommandRecord dco_decode_box_autoadd_quick_command_record(dynamic raw);
+
+  @protected
   RenderFrame dco_decode_box_autoadd_render_frame(dynamic raw);
 
   @protected
@@ -310,6 +313,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<Profile> dco_decode_list_profile(dynamic raw);
 
   @protected
+  List<QuickCommandRecord> dco_decode_list_quick_command_record(dynamic raw);
+
+  @protected
   List<(String, int)> dco_decode_list_record_string_u_32(dynamic raw);
 
   @protected
@@ -450,6 +456,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProxyAuthenticationInput dco_decode_proxy_authentication_input(dynamic raw);
+
+  @protected
+  QuickCommandRecord dco_decode_quick_command_record(dynamic raw);
 
   @protected
   (String, int) dco_decode_record_string_u_32(dynamic raw);
@@ -684,6 +693,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProxyAuthenticationInput sse_decode_box_autoadd_proxy_authentication_input(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  QuickCommandRecord sse_decode_box_autoadd_quick_command_record(
     SseDeserializer deserializer,
   );
 
@@ -935,6 +949,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<Profile> sse_decode_list_profile(SseDeserializer deserializer);
 
   @protected
+  List<QuickCommandRecord> sse_decode_list_quick_command_record(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<(String, int)> sse_decode_list_record_string_u_32(
     SseDeserializer deserializer,
   );
@@ -1123,6 +1142,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProxyAuthenticationInput sse_decode_proxy_authentication_input(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  QuickCommandRecord sse_decode_quick_command_record(
     SseDeserializer deserializer,
   );
 
@@ -1411,6 +1435,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_proxy_authentication_input(
     ProxyAuthenticationInput self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_quick_command_record(
+    QuickCommandRecord self,
     SseSerializer serializer,
   );
 
@@ -1745,6 +1775,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_list_profile(List<Profile> self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_quick_command_record(
+    List<QuickCommandRecord> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_record_string_u_32(
     List<(String, int)> self,
     SseSerializer serializer,
@@ -1984,6 +2020,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_proxy_authentication_input(
     ProxyAuthenticationInput self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_quick_command_record(
+    QuickCommandRecord self,
     SseSerializer serializer,
   );
 

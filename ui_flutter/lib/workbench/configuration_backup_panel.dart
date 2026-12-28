@@ -155,6 +155,8 @@ class _PlaintextRiskDialogState extends State<_PlaintextRiskDialog> {
           const Text(
             '它只用于忘记主密码、重置配置库之后的恢复。请存放在安全位置，恢复后建议删除该文件。加密备份无法在忘记主密码时解开。',
           ),
+          const SizedBox(height: 8),
+          const Text('不包含同步设置（需重新配置）；不包含快捷命令（仅加密备份包含）。'),
           CheckboxListTile(
             key: const ValueKey('backup-plaintext-ack'),
             contentPadding: EdgeInsets.zero,

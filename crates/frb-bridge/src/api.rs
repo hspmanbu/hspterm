@@ -3184,6 +3184,127 @@ pub async fn delete_sftp_bookmark(bookmark_id: String) -> Result<()> {
     .await;
     crate::public_errors::finish(outcome)
 }
+/// One entry of the quick-command area: text the UI sends to the focused
+/// terminal as typed input. Nothing here runs it. `host_id` null means the
+/// entry applies to every host; otherwise only to that saved host's terminal.
+#[derive(Clone)]
+pub struct QuickCommandRecord {
+    pub id: String,
+    /// Button text; the full command is the tooltip.
+    pub name: String,
+    /// Sent verbatim; trailing whitespace can be deliberate.
+    pub command: String,
+    /// Free-form tag; entries of one tag sit together. Empty = no group.
+    pub group_name: String,
+    pub host_id: Option<String>,
+    /// Whether Enter follows the text.
+    pub send_enter: bool,
+    /// Display position within the scope (global, or that one host).
+    pub sort_order: u32,
+    /// Unix milliseconds of the last upsert. Ignored on input, set on save.
+    pub updated_at: u64,
+}
+impl From<hspterm_storage_sync::quick_commands::QuickCommand> for QuickCommandRecord {
+    fn from(value: hspterm_storage_sync::quick_commands::QuickCommand) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            command: value.command,
+            group_name: value.group_name,
+            host_id: value.host_id,
+            send_enter: value.send_enter,
+            sort_order: value.sort_order,
+            updated_at: value.updated_at,
+        }
+    }
+}
+impl From<QuickCommandRecord> for hspterm_storage_sync::quick_commands::QuickCommand {
+    fn from(value: QuickCommandRecord) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            command: value.command,
+            group_name: value.group_name,
+            host_id: value.host_id,
+            send_enter: value.send_enter,
+            sort_order: value.sort_order,
+            updated_at: value.updated_at,
+        }
+    }
+}
+/// Every quick command in display order: global ones first by `sort_order`,
+/// then by host, each host's by `sort_order`.
+pub async fn list_quick_commands() -> Result<Vec<QuickCommandRecord>> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        tokio::task::spawn_blocking(move || {
+            with_vault(|v| {
+                Ok(
+                    hspterm_storage_sync::quick_commands::QuickCommandRepository::new(v)
+                        .list()?
+                        .into_iter()
+                        .map(Into::into)
+                        .collect(),
+                )
+            })
+        })
+        .await?
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
+/// Inserts a new entry or replaces the one with the same ID. A host-scoped
+/// entry needs a formally saved host. Returns the stored entry, with
+/// `updated_at` set.
+pub async fn upsert_quick_command(record: QuickCommandRecord) -> Result<QuickCommandRecord> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        tokio::task::spawn_blocking(move || {
+            with_vault(|v| {
+                Ok(
+                    hspterm_storage_sync::quick_commands::QuickCommandRepository::new(v)
+                        .upsert(record.into())?
+                        .into(),
+                )
+            })
+        })
+        .await?
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
+pub async fn delete_quick_command(id: String) -> Result<()> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        tokio::task::spawn_blocking(move || {
+            with_vault(|v| {
+                hspterm_storage_sync::quick_commands::QuickCommandRepository::new(v).delete(&id)?;
+                Ok(())
+            })
+        })
+        .await?
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
+/// Stores a new display order: the Nth ID gets `sort_order = N`. Every ID
+/// must name an existing entry exactly once; entries not listed keep their
+/// position, so a caller may pass one host's visible list.
+pub async fn reorder_quick_commands(ids: Vec<String>) -> Result<()> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        tokio::task::spawn_blocking(move || {
+            with_vault(|v| {
+                hspterm_storage_sync::quick_commands::QuickCommandRepository::new(v)
+                    .reorder(&ids)?;
+                Ok(())
+            })
+        })
+        .await?
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
 /// Single-Vault, single-SQLite-read snapshot. Credential bodies never cross FFI.
 pub struct HostCatalogSnapshot {
     pub vault_scope: String,

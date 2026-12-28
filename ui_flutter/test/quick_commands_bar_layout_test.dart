@@ -7,34 +7,7 @@ import 'package:hspterm/workbench/quick_commands.dart';
 import 'package:hspterm/workbench/quick_commands_bar.dart';
 import 'package:hspterm/workbench/quick_commands_settings.dart';
 
-/// In-memory stand-in for the device-local record.
-class MemoryGateway implements QuickCommandsGateway {
-  QuickCommandsData? stored;
-  final saves = <QuickCommandsData>[];
-
-  @override
-  Future<QuickCommandsData?> load() async => stored;
-
-  @override
-  Future<void> save(QuickCommandsData value) async {
-    saves.add(value);
-    stored = value;
-  }
-}
-
-QuickCommand q(
-  String id,
-  String command, {
-  String? label,
-  String group = '',
-  bool sendEnter = true,
-}) => QuickCommand(
-  id: id,
-  label: label ?? command,
-  command: command,
-  group: group,
-  sendEnter: sendEnter,
-);
+import 'support/quick_commands_fakes.dart';
 
 Finder _chip(String id) => find.byKey(ValueKey('quick-command-$id'));
 Finder _key(String id) => find.byKey(ValueKey(id));
@@ -46,6 +19,7 @@ Future<void> _pumpBar(
   required QuickCommandsController controller,
   Size size = const Size(1200, 800),
   double? maxBodyHeight,
+  ThemeData? theme,
   void Function(QuickCommand, String)? onSend,
 }) async {
   tester.view.devicePixelRatio = 1;
@@ -53,6 +27,7 @@ Future<void> _pumpBar(
   addTearDown(tester.view.reset);
   await tester.pumpWidget(
     MaterialApp(
+      theme: theme,
       home: Scaffold(
         body: Align(
           alignment: Alignment.bottomCenter,
@@ -75,11 +50,27 @@ Set<double> _rowsOf(WidgetTester tester, Iterable<String> ids) => {
   for (final id in ids) tester.getRect(_chip(id)).top,
 };
 
+Finder _scrollable() => find.descendant(
+  of: _key('quick-commands-scroll'),
+  matching: find.byType(Scrollable),
+);
+
+/// Drags the command area down past the end of its list; the scroll
+/// clamps there, however many rows the buttons wrap to.
+Future<void> _dragToEnd(WidgetTester tester) async {
+  final extent = tester.state<ScrollableState>(_scrollable()).position;
+  await tester.drag(
+    _key('quick-commands-scroll'),
+    Offset(0, -extent.maxScrollExtent - 200),
+  );
+  await tester.pumpAndSettle();
+}
+
 void main() {
   group('layout', () {
     late QuickCommandsController c;
     setUp(() async {
-      c = QuickCommandsController(gateway: MemoryGateway());
+      c = fakeController();
       await c.load();
     });
     tearDown(() => c.dispose());
@@ -203,13 +194,9 @@ void main() {
       expect(body.height, 100);
       final last = _chip('log-39');
       expect(tester.getRect(last).top, greaterThanOrEqualTo(body.bottom));
-      final scrollable = find.descendant(
-        of: _key('quick-commands-scroll'),
-        matching: find.byType(Scrollable),
-      );
+      final scrollable = _scrollable();
       expect(tester.state<ScrollableState>(scrollable).position.pixels, 0);
-      await tester.drag(_key('quick-commands-scroll'), const Offset(0, -400));
-      await tester.pumpAndSettle();
+      await _dragToEnd(tester);
       expect(
         tester.state<ScrollableState>(scrollable).position.pixels,
         greaterThan(0),
@@ -223,8 +210,7 @@ void main() {
         maxBodyHeight: 100,
         onSend: (_, text) => sent.add(text),
       );
-      await tester.drag(_key('quick-commands-scroll'), const Offset(0, -400));
-      await tester.pumpAndSettle();
+      await _dragToEnd(tester);
       await tester.tap(last);
       await tester.pumpAndSettle();
       expect(sent, ['journalctl -u service-39']);
@@ -264,11 +250,13 @@ void main() {
   });
 
   group('folding a group', () {
-    late MemoryGateway gateway;
+    late MemoryQuickCommandsGateway gateway;
+    late FakeQuickCommandsStore store;
     late QuickCommandsController c;
     setUp(() async {
-      gateway = MemoryGateway();
-      c = QuickCommandsController(gateway: gateway);
+      gateway = MemoryQuickCommandsGateway();
+      store = FakeQuickCommandsStore();
+      c = fakeController(gateway: gateway, store: store);
       await c.load();
     });
     tearDown(() => c.dispose());
@@ -337,8 +325,9 @@ void main() {
       expect(_key('quick-commands-folded-'), findsOneWidget);
       expect(gateway.stored!.prefs.collapsedGroups, {''});
       expect(gateway.saves.length, saves + 2);
-      // A restart: a new controller over the same record reads it back.
-      final again = QuickCommandsController(gateway: gateway);
+      // A restart: a new controller over the same library and record
+      // reads both back.
+      final again = fakeController(gateway: gateway, store: store);
       addTearDown(again.dispose);
       await again.load();
       expect(again.isGroupCollapsed(''), isTrue);
@@ -355,21 +344,15 @@ void main() {
       final dir = await Directory.systemTemp.createTemp('hspterm-quick-fold');
       addTearDown(() => dir.delete(recursive: true));
       final gateway = FileQuickCommandsGateway(directory: () async => dir);
-      await gateway.save(
-        QuickCommandsData(
-          commands: [
-            q('a', 'ls -lah', group: '查看'),
-            q('b', 'cd ..'),
-          ],
-          prefs: const QuickCommandsPrefs(collapsedGroups: {'查看', ''}),
-        ),
-      );
+      await gateway.save(const QuickCommandsPrefs(collapsedGroups: {'查看', ''}));
       final raw = jsonDecode(
         await File(
           '${dir.path}${Platform.pathSeparator}${FileQuickCommandsGateway.fileName}',
         ).readAsString(),
       ) as Map<String, dynamic>;
       expect(raw['prefs']['collapsedGroups'], ['', '查看']);
+      // Commands live in the vault: the file never carries them.
+      expect(raw.containsKey('commands'), isFalse);
       final loaded = (await gateway.load())!.prefs;
       expect(loaded.collapsedGroups, {'查看', ''});
       expect(loaded, const QuickCommandsPrefs(collapsedGroups: {'', '查看'}));
@@ -410,9 +393,9 @@ void main() {
         isEmpty,
       );
       // A controller reads such a document through the same gate.
-      final memory = MemoryGateway()
+      final memory = MemoryQuickCommandsGateway()
         ..stored = QuickCommandsData(commands: const [], prefs: prefs.prefs);
-      final c = QuickCommandsController(gateway: memory);
+      final c = fakeController(gateway: memory);
       addTearDown(c.dispose);
       await c.load();
       expect(c.prefs.value.mode, QuickCommandsBarMode.multi);
@@ -421,6 +404,62 @@ void main() {
       final export = encodeQuickCommandExport(const []);
       expect(export, isNot(contains('collapsedGroups')));
       expect(export, isNot(contains('prefs')));
+    });
+
+    testWidgets('a group that fits on one row does not grow when folded: '
+        'the folded row is exactly one row of buttons, the count on the '
+        "name's line", (tester) async {
+      for (final command in c.commands) {
+        await c.remove(command.id);
+      }
+      await c.add(q('a', 'uptime', group: '单行'));
+      await c.add(q('b', 'df -h', group: '单行'));
+      // The desktop's compact density: it used to trim the buttons, so a
+      // row came out shorter than the row a folded group is pinned to.
+      await _pumpBar(
+        tester,
+        controller: c,
+        theme: ThemeData(visualDensity: VisualDensity.compact),
+      );
+      expect(_rowsOf(tester, ['a', 'b']).length, 1);
+      final expanded = tester.getRect(_segment('单行')).height;
+      expect(expanded, quickCommandsRowHeight);
+      await tester.tap(_label('单行'));
+      await tester.pumpAndSettle();
+      final folded = tester.getRect(_segment('单行'));
+      // Folding never takes more room than the one row the group had.
+      expect(folded.height, lessThanOrEqualTo(expanded));
+      expect(folded.height, expanded);
+      // The count sits on the name's line and adds nothing to the row.
+      final name = tester.getRect(find.text('单行'));
+      final count = tester.getRect(find.text('已折叠 2 条'));
+      expect(count.center.dy, closeTo(name.center.dy, 0.5));
+      expect(count.height, lessThanOrEqualTo(folded.height));
+    });
+
+    testWidgets('a group wrapped over several rows folds down to one row: '
+        'clearly shorter', (tester) async {
+      for (final command in c.commands) {
+        await c.remove(command.id);
+      }
+      for (var i = 0; i < 12; i++) {
+        await c.add(q('w-$i', 'echo $i', group: '多行'));
+      }
+      await _pumpBar(tester, controller: c, size: const Size(360, 600));
+      final expanded = tester.getRect(_segment('多行')).height;
+      expect(
+        _rowsOf(tester, [for (var i = 0; i < 12; i++) 'w-$i']).length,
+        greaterThanOrEqualTo(3),
+      );
+      await tester.tap(_label('多行'));
+      await tester.pumpAndSettle();
+      final folded = tester.getRect(_segment('多行')).height;
+      expect(folded, quickCommandsRowHeight);
+      // Clearly shorter: at least two rows of buttons are gone.
+      expect(
+        expanded - folded,
+        greaterThanOrEqualTo(2 * quickCommandsRowHeight),
+      );
     });
 
     test('folding what is already folded saves nothing', () async {
@@ -436,12 +475,12 @@ void main() {
     testWidgets('settings: the layout choice offers no one-row layout; '
         'a device that had it shows the wrapped one', (tester) async {
       // Its own record, read by the panel when it mounts.
-      final local = MemoryGateway()
+      final local = MemoryQuickCommandsGateway()
         ..stored = QuickCommandsData(
           commands: const [],
           prefs: QuickCommandsPrefs.fromJson({'mode': 'single'})!,
         );
-      final sc = QuickCommandsController(gateway: local);
+      final sc = fakeController(gateway: local);
       addTearDown(sc.dispose);
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(1200, 800);

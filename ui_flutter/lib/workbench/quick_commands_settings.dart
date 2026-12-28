@@ -73,8 +73,8 @@ class _QuickCommandsSettingsPanelState
         const SizedBox(height: 4),
         const Text(
           '终端区域下方的常用命令按钮（仅桌面）。点击即把命令文本发送到当前终端；'
-          '不新增本地 Shell，不同步、不包含凭据。按钮按分类分段、自动换行，'
-          '点击分类名可折叠该分类（本机记忆）；按钮区标题栏可随时整体折叠。',
+          '不新增本地 Shell，不包含凭据。命令列表保存在加密配置中；显示设置与折叠状态仅在本机记忆。'
+          '按钮按分类分段、自动换行，点击分类名可折叠该分类；按钮区标题栏可随时整体折叠。',
           style: TextStyle(fontSize: 10),
         ),
         CompactSettingsToggle(

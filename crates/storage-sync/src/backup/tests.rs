@@ -377,3 +377,219 @@ fn unknown_namespaces_and_broken_jump_references_are_rejected_without_writes() {
         before.revision(&local)
     );
 }
+/// Quick commands are a GLOBALS record: the encrypted backup carries it, the
+/// restore preview labels it with the number of entries a caller would see
+/// (tombstones excluded) and never with command text, and a restore into a
+/// fresh vault keeps every field, the display order and the tombstones.
+#[test]
+fn quick_commands_round_trip_through_the_encrypted_backup_with_fields_and_order_intact() {
+    use crate::quick_commands::{QuickCommand, QuickCommandRepository, RECORD};
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = Vault::create(&dir.path().join("source.vault"), b"synthetic-master").unwrap();
+    let h = host(&mut v, "quick");
+    let entry = |id: &str, host: Option<String>, sort_order: u32| QuickCommand {
+        id: id.into(),
+        name: format!("按钮 {id}"),
+        command: format!("private-command-{id} "),
+        group_name: "查看".into(),
+        host_id: host,
+        send_enter: false,
+        sort_order,
+        updated_at: 0,
+    };
+    let mut repo = QuickCommandRepository::new(&mut v);
+    let scoped = repo.upsert(entry("scoped", Some(h.id.clone()), 0)).unwrap();
+    repo.upsert(entry("g-2", None, 2)).unwrap();
+    let first = repo.upsert(entry("g-1", None, 1)).unwrap();
+    repo.delete("g-2").unwrap();
+    let expected = repo.list().unwrap();
+    assert_eq!(expected.len(), 2);
+    assert!(expected[0] == first, "display order: global by sort_order");
+    assert!(expected[1] == scoped, "then the host-scoped entry");
+    let snapshot = Snapshot::capture(&v).unwrap();
+    assert!(snapshot.records.contains_key(RECORD));
+    let path = dir.path().join("quick.hspbackup");
+    snapshot
+        .write_encrypted(&path, b"synthetic-backup-password")
+        .unwrap();
+    let loaded = Snapshot::read_encrypted(&path, b"synthetic-backup-password").unwrap();
+    assert_eq!(snapshot.revision(&v), loaded.revision(&v));
+    // The preview of the same source labels the unit and counts live entries.
+    let p = preview(&v, &loaded, "merge").unwrap();
+    let item = p.items.iter().find(|i| i.id == RECORD).unwrap();
+    assert_eq!(item.label, "快捷命令");
+    assert_eq!(item.category, "用户配置");
+    assert_eq!(item.state, "same");
+    assert!(!item.sensitive_change);
+    let summary = item.local_summary.as_deref().unwrap();
+    assert!(summary.starts_with("快捷命令 2 条"), "{summary}");
+    assert!(
+        !serde_json::to_string(&p)
+            .unwrap()
+            .contains("private-command")
+    );
+    // A fresh vault sees it as added, default-incoming, and restoring it
+    // writes the record byte for byte: fields, order and tombstones intact.
+    let mut fresh = Vault::create(&dir.path().join("fresh.vault"), b"synthetic-fresh").unwrap();
+    assert!(
+        QuickCommandRepository::new(&mut fresh)
+            .list()
+            .unwrap()
+            .is_empty()
+    );
+    let p = preview(&fresh, &loaded, "merge").unwrap();
+    let item = p.items.iter().find(|i| i.id == RECORD).unwrap();
+    assert_eq!(item.state, "added");
+    assert!(item.default_incoming && item.incoming_present && !item.local_present);
+    assert!(
+        item.incoming_summary
+            .as_deref()
+            .unwrap()
+            .starts_with("快捷命令 2 条")
+    );
+    prepare_restore(
+        &fresh,
+        &loaded,
+        &p.vault_scope,
+        &p.revision,
+        &[RECORD.into()],
+    )
+    .unwrap()
+    .commit(&mut fresh)
+    .unwrap();
+    assert_eq!(
+        fresh.get(RECORD).unwrap().unwrap().as_slice(),
+        snapshot.records[RECORD].as_slice()
+    );
+    let restored = QuickCommandRepository::new(&mut fresh).list().unwrap();
+    assert_eq!(restored.len(), 2);
+    for (a, e) in restored.iter().zip(&expected) {
+        assert_eq!(a.id, e.id);
+        assert!(a == e, "entry {} differs", a.id);
+    }
+    assert_eq!(
+        ids_of(
+            &QuickCommandRepository::new(&mut fresh)
+                .list_for_host(Some(&h.id))
+                .unwrap()
+        ),
+        ["g-1", "scoped"]
+    );
+    // Keeping the local (empty) side leaves the device's own state alone.
+    let mut kept = Vault::create(&dir.path().join("kept.vault"), b"synthetic-kept").unwrap();
+    let p = preview(&kept, &loaded, "merge").unwrap();
+    prepare_restore(
+        &kept,
+        &loaded,
+        &p.vault_scope,
+        &p.revision,
+        std::slice::from_ref(&h.id),
+    )
+    .unwrap()
+    .commit(&mut kept)
+    .unwrap();
+    assert!(kept.get(RECORD).unwrap().is_none());
+    // An unreadable stored record fails capture loudly instead of vanishing
+    // from a purported complete backup.
+    v.put(RECORD, br#"{"version":2,"items":[]}"#).unwrap();
+    assert!(matches!(Snapshot::capture(&v), Err(BackupError::Invalid)));
+}
+fn ids_of(items: &[crate::quick_commands::QuickCommand]) -> Vec<String> {
+    items.iter().map(|i| i.id.clone()).collect()
+}
+/// A backup that carries quick commands keeps the ordinary defaults: replace
+/// pre-selects the backup's record over the device's own entries, merge keeps
+/// the local conflict, and a device without any imports them in both modes.
+/// Only a backup without the record — the plaintext file — is exempt from the
+/// replace-mode removal default (see plaintext.rs).
+#[test]
+fn encrypted_backup_with_quick_commands_keeps_the_replace_and_merge_defaults() {
+    use crate::quick_commands::{QuickCommand, QuickCommandRepository, RECORD};
+    let dir = tempfile::tempdir().unwrap();
+    let entry = |id: &str, sort_order: u32| QuickCommand {
+        id: id.into(),
+        name: format!("按钮 {id}"),
+        command: format!("printf {id}-body"),
+        group_name: "查看".into(),
+        host_id: None,
+        send_enter: false,
+        sort_order,
+        updated_at: 0,
+    };
+    let mut local =
+        Vault::create(&dir.path().join("local.vault"), b"synthetic-local-master").unwrap();
+    host(&mut local, "local");
+    QuickCommandRepository::new(&mut local)
+        .upsert(entry("local-entry", 0))
+        .unwrap();
+    let mut remote =
+        Vault::create(&dir.path().join("remote.vault"), b"synthetic-remote-master").unwrap();
+    host(&mut remote, "remote");
+    QuickCommandRepository::new(&mut remote)
+        .upsert(entry("backup-a", 1))
+        .unwrap();
+    QuickCommandRepository::new(&mut remote)
+        .upsert(entry("backup-b", 0))
+        .unwrap();
+    let incoming = Snapshot::capture(&remote).unwrap();
+    let fresh = Vault::create(&dir.path().join("fresh.vault"), b"synthetic-fresh").unwrap();
+    for mode in ["merge", "replace"] {
+        let p = preview(&local, &incoming, mode).unwrap();
+        let item = p.items.iter().find(|i| i.id == RECORD).unwrap();
+        assert_eq!(item.state, "conflict", "{mode}");
+        assert_eq!(item.default_incoming, mode == "replace", "{mode}");
+        assert_eq!(
+            selections(&p).contains(&RECORD.to_owned()),
+            mode == "replace",
+            "{mode}"
+        );
+        let p = preview(&fresh, &incoming, mode).unwrap();
+        let item = p.items.iter().find(|i| i.id == RECORD).unwrap();
+        assert_eq!(item.state, "added", "{mode}");
+        assert!(item.default_incoming, "{mode}");
+        assert!(selections(&p).contains(&RECORD.to_owned()), "{mode}");
+    }
+    // Replace with the default selection swaps the device's entries for the
+    // backup's record byte for byte, display order included.
+    let p = preview(&local, &incoming, "replace").unwrap();
+    prepare_restore(
+        &local,
+        &incoming,
+        &p.vault_scope,
+        &p.revision,
+        &selections(&p),
+    )
+    .unwrap()
+    .commit(&mut local)
+    .unwrap();
+    assert_eq!(
+        local.get(RECORD).unwrap().unwrap().as_slice(),
+        incoming.records[RECORD].as_slice()
+    );
+    assert_eq!(
+        ids_of(&QuickCommandRepository::new(&mut local).list().unwrap()),
+        ["backup-b", "backup-a"]
+    );
+    // Merge with the default selection keeps the device's own entries.
+    let mut other = Vault::create(&dir.path().join("merge.vault"), b"synthetic-merge").unwrap();
+    host(&mut other, "merge");
+    QuickCommandRepository::new(&mut other)
+        .upsert(entry("other-entry", 0))
+        .unwrap();
+    let p = preview(&other, &incoming, "merge").unwrap();
+    assert!(!selections(&p).contains(&RECORD.to_owned()));
+    prepare_restore(
+        &other,
+        &incoming,
+        &p.vault_scope,
+        &p.revision,
+        &selections(&p),
+    )
+    .unwrap()
+    .commit(&mut other)
+    .unwrap();
+    assert_eq!(
+        ids_of(&QuickCommandRepository::new(&mut other).list().unwrap()),
+        ["other-entry"]
+    );
+}

@@ -27,6 +27,10 @@ use zeroize::Zeroizing;
 const CATALOG: &str = "host-catalog-v1";
 const HISTORY: &str = "config-command-history-v1";
 const TYPOGRAPHY: &str = "local-terminal-typography-v1";
+/// Quick commands: encrypted backup and cloud sync only. The plaintext export
+/// strips this record (`Snapshot::write_plaintext`), so a no-password file
+/// never carries command bodies.
+const QUICK_COMMANDS: &str = crate::quick_commands::RECORD;
 const MAX_RECORDS: usize = 80_000;
 const GLOBALS: &[&str] = &[
     crate::appearance::RECORD,
@@ -39,6 +43,7 @@ const GLOBALS: &[&str] = &[
     crate::terminal_preferences::RECORD,
     HISTORY,
     "sftp-bookmarks-v1",
+    QUICK_COMMANDS,
 ];
 type Bytes = Arc<Zeroizing<Vec<u8>>>;
 type Records = BTreeMap<String, Bytes>;
@@ -134,6 +139,8 @@ fn limit(id: &str) -> usize {
         crate::typography::FONT_LIMIT
     } else if id == HISTORY {
         8 * 1024 * 1024
+    } else if id == QUICK_COMMANDS {
+        crate::quick_commands::MAX_BYTES
     } else {
         2 * 1024 * 1024
     }
@@ -367,6 +374,9 @@ impl Snapshot {
         crate::appearance::load(&vault).map_err(invalid)?;
         crate::sftp_view_settings::load(&vault).map_err(invalid)?;
         crate::bookmarks::BookmarkRepository::new(&mut vault)
+            .validate_backup()
+            .map_err(invalid)?;
+        crate::quick_commands::QuickCommandRepository::new(&mut vault)
             .validate_backup()
             .map_err(invalid)?;
         crate::command_history::HistoryRepository::new(&mut vault)

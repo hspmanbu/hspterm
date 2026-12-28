@@ -21,6 +21,7 @@ pub mod local_tasks;
 pub mod network_defaults;
 pub mod openssh_import;
 pub mod preview_cache;
+pub mod quick_commands;
 pub mod raw_edits;
 pub mod recent_hosts;
 mod repository;

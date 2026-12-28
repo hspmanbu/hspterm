@@ -26,9 +26,9 @@ import 'tmux.dart';
 import 'transfers.dart';
 import 'transfers/explorer.dart';
 
-// These functions are ignored because they are not marked as `pub`: `agent_connected`, `agent_scope`, `allowed_integration`, `apply_entry_preferences`, `bind_display`, `check_directory_session`, `check_file_generation`, `close_terminal_owned`, `configuration_restored`, `configuration_synchronized`, `connect_terminal_inner`, `connect_terminal_run`, `credential`, `display_sources`, `ensure_command_source`, `entry`, `event`, `history_version`, `integrated_result`, `integration_guard`, `integration_status`, `invalidate_backup_agents`, `invalidate_synchronized_agents`, `key_credential`, `migrate_legacy_profiles`, `modifiers`, `next_id`, `parse_account_lines`, `persist_key_file`, `property_children`, `publish_terminal_preferences`, `record_integration_commands`, `record`, `remember_host_key`, `remote_sftp`, `replace_display`, `replace_host_key`, `retire_stale_search`, `retire_suggestions_for`, `retire_suggestions`, `sessions`, `suggestion_context`, `terminal_path_context_revision`, `terminal_path_context`, `tmux_event`, `transfer_agent_registry`, `transfer_connection`, `trust_id`, `unlock_vault_inner`, `validate_remote_path`, `vault`, `with_vault`
+// These functions are ignored because they are not marked as `pub`: `agent_connected`, `agent_scope`, `allowed_integration`, `apply_entry_preferences`, `bind_display`, `check_directory_session`, `check_file_generation`, `close_terminal_owned`, `configuration_restored`, `configuration_synchronized`, `connect_terminal_inner`, `connect_terminal_run`, `credential`, `display_sources`, `ensure_command_source`, `entry`, `event`, `history_version`, `inspection_refused`, `integrated_result`, `integration_guard`, `integration_status`, `invalidate_backup_agents`, `invalidate_synchronized_agents`, `key_credential`, `migrate_legacy_profiles`, `modifiers`, `next_id`, `parse_account_lines`, `persist_key_file`, `property_children`, `publish_terminal_preferences`, `record_integration_commands`, `record`, `remember_host_key`, `remote_sftp`, `replace_display`, `replace_host_key`, `retire_stale_search`, `retire_suggestions_for`, `retire_suggestions`, `sessions`, `suggestion_context`, `terminal_path_context_revision`, `terminal_path_context`, `tmux_event`, `transfer_agent_registry`, `transfer_connection`, `trust_id`, `unlock_vault_inner`, `validate_remote_path`, `vault`, `with_vault`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `DirSizeJob`, `Entry`, `SavedProfile`, `SuggestionProposal`, `SuggestionsCache`, `TerminalCloseState`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `fmt`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`, `default`
 
 Future<void> unlockVault({required String path, required String password}) =>
@@ -457,6 +457,27 @@ Future<SftpBookmark> saveSftpBookmark({required SftpBookmark value}) =>
 
 Future<void> deleteSftpBookmark({required String bookmarkId}) =>
     RustLib.instance.api.crateApiDeleteSftpBookmark(bookmarkId: bookmarkId);
+
+/// Every quick command in display order: global ones first by `sort_order`,
+/// then by host, each host's by `sort_order`.
+Future<List<QuickCommandRecord>> listQuickCommands() =>
+    RustLib.instance.api.crateApiListQuickCommands();
+
+/// Inserts a new entry or replaces the one with the same ID. A host-scoped
+/// entry needs a formally saved host. Returns the stored entry, with
+/// `updated_at` set.
+Future<QuickCommandRecord> upsertQuickCommand({
+  required QuickCommandRecord record,
+}) => RustLib.instance.api.crateApiUpsertQuickCommand(record: record);
+
+Future<void> deleteQuickCommand({required String id}) =>
+    RustLib.instance.api.crateApiDeleteQuickCommand(id: id);
+
+/// Stores a new display order: the Nth ID gets `sort_order = N`. Every ID
+/// must name an existing entry exactly once; entries not listed keep their
+/// position, so a caller may pass one host's visible list.
+Future<void> reorderQuickCommands({required List<String> ids}) =>
+    RustLib.instance.api.crateApiReorderQuickCommands(ids: ids);
 
 Future<HostCatalogSnapshot> hostCatalogSnapshot() =>
     RustLib.instance.api.crateApiHostCatalogSnapshot();
@@ -2842,6 +2863,68 @@ class ProxyAuthenticationInput {
           runtimeType == other.runtimeType &&
           username == other.username &&
           password == other.password;
+}
+
+/// One entry of the quick-command area: text the UI sends to the focused
+/// terminal as typed input. Nothing here runs it. `host_id` null means the
+/// entry applies to every host; otherwise only to that saved host's terminal.
+class QuickCommandRecord {
+  final String id;
+
+  /// Button text; the full command is the tooltip.
+  final String name;
+
+  /// Sent verbatim; trailing whitespace can be deliberate.
+  final String command;
+
+  /// Free-form tag; entries of one tag sit together. Empty = no group.
+  final String groupName;
+  final String? hostId;
+
+  /// Whether Enter follows the text.
+  final bool sendEnter;
+
+  /// Display position within the scope (global, or that one host).
+  final int sortOrder;
+
+  /// Unix milliseconds of the last upsert. Ignored on input, set on save.
+  final int updatedAt;
+
+  const QuickCommandRecord({
+    required this.id,
+    required this.name,
+    required this.command,
+    required this.groupName,
+    this.hostId,
+    required this.sendEnter,
+    required this.sortOrder,
+    required this.updatedAt,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      command.hashCode ^
+      groupName.hashCode ^
+      hostId.hashCode ^
+      sendEnter.hashCode ^
+      sortOrder.hashCode ^
+      updatedAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is QuickCommandRecord &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          command == other.command &&
+          groupName == other.groupName &&
+          hostId == other.hostId &&
+          sendEnter == other.sendEnter &&
+          sortOrder == other.sortOrder &&
+          updatedAt == other.updatedAt;
 }
 
 class RelativeTerminalPaths {

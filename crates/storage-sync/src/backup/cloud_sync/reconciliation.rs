@@ -131,6 +131,78 @@ pub(super) fn merge_bookmarks(
     Ok((Some(bookmark_bundle(result)?), conflict))
 }
 
+/// The quick-command document carried by a unit, `None` when the unit is
+/// absent. The stored record is validated on the way in, so a malformed
+/// document never reaches the merge.
+fn quick_commands(bundle: Option<&Bundle>) -> Result<Option<crate::quick_commands::Document>> {
+    bundle
+        .map(|b| {
+            crate::quick_commands::parse(
+                b.records
+                    .get(super::super::QUICK_COMMANDS)
+                    .map(Vec::as_slice)
+                    .ok_or(SyncError::Invalid)?,
+            )
+            .map_err(|_| SyncError::Invalid)
+        })
+        .transpose()
+}
+/// Whether a quick-command unit carries no entry a caller could see (only
+/// tombstones, or nothing). User-created entries are content, so a device
+/// holding any is not a pristine first contact.
+pub(super) fn quick_commands_empty(bundle: &Bundle) -> Result<bool> {
+    Ok(quick_commands(Some(bundle))?
+        .expect("present bundle")
+        .live_count()
+        == 0)
+}
+/// Whether two quick-command units carry the same entries regardless of
+/// their stored order.
+pub(super) fn quick_commands_equal(a: &Bundle, b: &Bundle) -> Result<bool> {
+    crate::quick_commands::same_entries(
+        a.records
+            .get(super::super::QUICK_COMMANDS)
+            .map(Vec::as_slice)
+            .ok_or(SyncError::Invalid)?,
+        b.records
+            .get(super::super::QUICK_COMMANDS)
+            .map(Vec::as_slice)
+            .ok_or(SyncError::Invalid)?,
+    )
+    .map_err(|_| SyncError::Invalid)
+}
+/// Entry-level three-way merge of the quick-command document, semantics in
+/// `quick_commands::Document::merge`: a change on one side is taken, a change
+/// on both sides is decided by the entries' own `updated_at`/`deleted_at`,
+/// tombstones included, so a deletion propagates instead of reviving the
+/// entry and a later edit revives it deliberately. The unit never reports a
+/// divergence — a document cannot carry a conflict copy of an entry — and
+/// expired tombstones are dropped here.
+pub(super) fn merge_quick_commands(
+    a: Option<&Bundle>,
+    b: Option<&Bundle>,
+    base: Option<&Bundle>,
+    now: u64,
+) -> Result<Bundle> {
+    let (a, b, base) = (
+        quick_commands(a)?,
+        quick_commands(b)?,
+        quick_commands(base)?,
+    );
+    let merged = crate::quick_commands::Document::merge(a.as_ref(), b.as_ref(), base.as_ref(), now)
+        .map_err(|error| match error {
+            crate::quick_commands::QuickCommandError::Capacity => SyncError::Capacity,
+            _ => SyncError::Invalid,
+        })?;
+    let raw = crate::quick_commands::encode(&merged).map_err(|error| match error {
+        crate::quick_commands::QuickCommandError::Capacity => SyncError::Capacity,
+        _ => SyncError::Invalid,
+    })?;
+    Ok(Bundle {
+        records: BTreeMap::from([(super::super::QUICK_COMMANDS.into(), raw.to_vec())]),
+    })
+}
+
 /// The cloud ID that keeps representing an endpoint: the first cloud host with that
 /// endpoint in ID order, or the jump a same-endpoint host collapses into.
 fn canonical_hosts(
@@ -267,6 +339,25 @@ impl Document {
                         }
                     }
                     *bundle = bookmark_bundle(doc.items)?;
+                } else if item.id == super::super::QUICK_COMMANDS {
+                    // Scoped quick commands follow their host's cloud/local
+                    // identity exactly like bookmarks; the bytes stay verbatim
+                    // when no scoped entry references a folded host.
+                    let next = crate::quick_commands::remap_hosts(
+                        bundle
+                            .records
+                            .get(super::super::QUICK_COMMANDS)
+                            .map(Vec::as_slice)
+                            .ok_or(SyncError::Invalid)?,
+                        aliases,
+                    )
+                    .map_err(|_| SyncError::Invalid)?;
+                    *bundle = Bundle {
+                        records: BTreeMap::from([(
+                            super::super::QUICK_COMMANDS.into(),
+                            next.to_vec(),
+                        )]),
+                    };
                 } else if item.id == super::super::HISTORY {
                     let raw = bundle
                         .records

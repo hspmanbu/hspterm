@@ -84,6 +84,7 @@ class WorkbenchApp extends StatefulWidget {
     this.modelFactory,
     this.uiLayoutGateway,
     this.quickCommandsGateway,
+    this.quickCommandsStore,
     this.unlockGateway,
   });
   final LiveWorkbenchModel? model;
@@ -97,9 +98,15 @@ class WorkbenchApp extends StatefulWidget {
   /// in-memory store to start at a chosen scale.
   final UiLayoutPreferenceGateway? uiLayoutGateway;
 
-  /// Desktop: where the quick commands are stored; defaults to the plain
-  /// file beside the vault. Tests substitute an in-memory store.
+  /// Desktop: where the quick commands' display preferences are stored,
+  /// and the pre-vault command file the one-time import reads; defaults
+  /// to the plain file beside the vault. Tests substitute an in-memory
+  /// one.
   final QuickCommandsGateway? quickCommandsGateway;
+
+  /// Desktop: the quick commands themselves (the vault through the Rust
+  /// bridge). Tests substitute an in-memory store.
+  final QuickCommandsStore? quickCommandsStore;
 
   /// "信任本机": the device-local unlock cache the start-up attempt and the
   /// settings switch use; defaults to the platform's (DPAPI on Windows,
@@ -178,11 +185,13 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
   /// touches the store.
   UiLayoutPreferenceController? _uiLayout;
 
-  /// Desktop: the quick-command area under the terminal — its list and
-  /// its display preferences, both device-local. Desktop only: the touch
-  /// shell never builds the area nor reads the store.
+  /// Desktop: the quick-command area under the terminal — its list (the
+  /// vault, read once the vault is open) and its display preferences
+  /// (device-local). Desktop only: the touch shell never builds the area
+  /// nor reads either store.
   late final _quickCommands = QuickCommandsController(
     gateway: widget.quickCommandsGateway,
+    store: widget.quickCommandsStore,
   );
 
   /// Whether the area belongs above the terminal (its position
@@ -256,7 +265,6 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     // Threshold-gated stall/jank/counts instrumentation (round-8 feedback).
     _diagnostics.start();
     _quickCommands.prefs.addListener(_syncQuickCommandsAbove);
-    if (!touchShell) unawaited(_quickCommands.load());
     if (touchShell) {
       // One sink behind every Android system notification: the workbench's
       // own events and the terminal notice hub's "desktop" side.
@@ -331,6 +339,7 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     if (!_unlocked) unawaited(_inspectVault());
     if (_unlocked) {
       _loadTouchKeybarPreference();
+      _loadQuickCommands();
       // Launched from a notification: once the first frame is up, open what
       // it was about.
       WidgetsBinding.instance.addPostFrameCallback(
@@ -713,6 +722,7 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     }
     await m.refreshTransfers();
     _loadTouchKeybarPreference();
+    _loadQuickCommands();
   }
 
   /// First frame of the open workbench: memory samples, a launch from a
@@ -922,6 +932,29 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
   void _syncQuickCommandsAbove() {
     _quickCommandsAbove.value =
         _quickCommands.prefs.value.position == QuickCommandsPosition.above;
+  }
+
+  /// Desktop: the quick commands live in the vault, so they are read once
+  /// it is open (never from the lock screen). A pre-vault file's commands
+  /// imported by this start are reported where the user sees them; a
+  /// refused import shows through the controller's own error instead.
+  void _loadQuickCommands() {
+    if (touchShell) return;
+    unawaited(() async {
+      await _quickCommands.load();
+      final migrated = _quickCommands.migrated;
+      final context = _navigator.currentContext;
+      if (migrated == 0 || !mounted || context == null || !context.mounted) {
+        return;
+      }
+      notice(
+        context,
+        _quickCommands.legacyRetired
+            ? '已把 $migrated 条本地快捷命令导入加密配置；'
+                  '原文件保留为 ${FileQuickCommandsGateway.migratedFileName}。'
+            : '已把 $migrated 条本地快捷命令导入加密配置。',
+      );
+    }());
   }
 
   /// Placeholder values of the quick commands for the focused session:
