@@ -536,7 +536,9 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
   /// anchor, otherwise the band replaces it. A press on a row never starts
   /// one (the row's press-select and drag-out keep that pointer), and the
   /// header, column grips, both scrollbar strips, an open file menu and the
-  /// touch shell are left alone. The rectangle lives in viewport
+  /// touch shell are left alone. A press released before the slop is a
+  /// click on blank space: it clears the selection, with Ctrl or Shift
+  /// held it keeps it. The rectangle lives in viewport
   /// coordinates; rows are matched against the live scroll offset, so a
   /// wheel or the edge auto-scroll never misaligns the two.
   static const _rubberBandSlop = 4.0;
@@ -685,12 +687,26 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
   void _bandUp(PointerEvent event) {
     final band = _band;
     if (band == null || event.pointer != band.pointer) return;
-    // A cancelled pointer (the system took it) undoes the sweep.
-    if (event is PointerCancelEvent && band.active) {
-      selected
-        ..clear()
-        ..addAll(band.base);
-      anchor = band.baseAnchor;
+    if (event is PointerCancelEvent) {
+      // A cancelled pointer (the system took it) undoes the sweep.
+      if (band.active) {
+        selected
+          ..clear()
+          ..addAll(band.base);
+        anchor = band.baseAnchor;
+      }
+    } else if (event is PointerUpEvent && !band.active) {
+      // A click on blank space (released before the slop, no rectangle)
+      // clears the selection the way it does in every file manager; Ctrl or
+      // Shift held keeps it, like a modified click on a row. Right clicks
+      // never reach here (no primary button, the menu keeps them) and the
+      // touch shell is filtered in _bandDown.
+      final keyboard = HardwareKeyboard.instance;
+      if (!keyboard.isControlPressed && !keyboard.isShiftPressed) {
+        _focus.requestFocus();
+        selected.clear();
+        anchor = null;
+      }
     }
     _bandEnd();
   }

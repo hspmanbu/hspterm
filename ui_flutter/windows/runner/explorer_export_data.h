@@ -33,6 +33,13 @@
 //   S_OK (static_assert in the .cpp).
 // - IStream::Read returns S_FALSE only at EOF, never for a short read at
 //   the chunk boundary; CopyTo is implemented (not E_NOTIMPL).
+// - The shell's copy engine may tag its CFSTR_FILEDESCRIPTORW /
+//   CFSTR_FILECONTENTS request DVASPECT_COPY (Shlobj.h) instead of
+//   DVASPECT_CONTENT, asks with tymed = HGLOBAL|ISTREAM|ISTORAGE and lets
+//   the source pick, and addresses the first file as lindex 0 or -1: each
+//   of those is served; only a request without the offered tymed bit is
+//   DV_E_TYMED, without the aspect DV_E_DVASPECT, past the group
+//   DV_E_LINDEX (see SupportedAspect/ResolveIndex in the .cpp).
 // [UNVERIFIED native/platform] authored and syntax-checked on Linux only;
 // Windows 11 drag/drop behaviour still needs a real machine.
 namespace hspterm {

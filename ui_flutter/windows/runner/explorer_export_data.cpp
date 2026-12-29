@@ -62,16 +62,59 @@ UINT LogicalPerformedEffectFormat() {
   static const UINT format = RegisterClipboardFormatW(CFSTR_LOGICALPERFORMEDDROPEFFECT);
   return format;
 }
+UINT PasteSucceededFormat() {
+  static const UINT format = RegisterClipboardFormatW(CFSTR_PASTESUCCEEDED);
+  return format;
+}
 
 // Fixed word for a clipboard format in the diagnostics (no names, no
-// paths): the four this object answers, or "other" with the raw id.
-enum class FormatKind : uint8_t { Descriptors, Contents, Performed, LogicalPerformed, Other };
+// paths): the five this object answers, or "other" with the raw id.
+enum class FormatKind : uint8_t {
+  Descriptors,
+  Contents,
+  Performed,
+  LogicalPerformed,
+  PasteSucceeded,
+  Other
+};
 FormatKind KindOf(UINT format) {
   if (format == DescriptorFormat()) return FormatKind::Descriptors;
   if (format == ContentsFormat()) return FormatKind::Contents;
   if (format == PerformedEffectFormat()) return FormatKind::Performed;
   if (format == LogicalPerformedEffectFormat()) return FormatKind::LogicalPerformed;
+  if (format == PasteSucceededFormat()) return FormatKind::PasteSucceeded;
   return FormatKind::Other;
+}
+
+// The aspects this object answers for its two file formats. The shell asks
+// with DVASPECT_CONTENT, but its copy engine may also tag the very same
+// request DVASPECT_COPY (Shlobj.h: "the format represents a copy of the
+// data"): a user log showed the copy engine's CFSTR_FILECONTENTS request
+// (tymed 13 = HGLOBAL|ISTREAM|ISTORAGE, lindex 0) answered DV_E_DVASPECT,
+// after which EndOperation failed with that HRESULT and nothing was ever
+// pulled. DVASPECT_LINK (a shortcut to the data, which this object cannot
+// be) and DVASPECT_SHORTNAME (CF_HDROP only) stay refused.
+bool SupportedAspect(DWORD aspect) {
+  return aspect == DVASPECT_CONTENT || aspect == DVASPECT_COPY;
+}
+
+// What a refused descriptor/contents request carried, for one trace line:
+// the tymed mask with dwAspect above it (bytes = dwAspect << 8 | tymed), so
+// the next log names both members the shell sent instead of leaving the
+// refused one to guess at.
+uint64_t RefusedBytes(DWORD aspect, DWORD tymed) {
+  return (static_cast<uint64_t>(aspect) << 8) | (tymed & 0xffu);
+}
+
+// The file a CFSTR_FILECONTENTS request names: the shell addresses file i
+// with lindex = i, and -1 (what the enumerator advertises) is the first file
+// like 0. False for any other negative value or an index past the group.
+bool ResolveIndex(LONG lindex, size_t count, size_t& index) {
+  if (lindex < -1) return false;
+  const size_t candidate = lindex == -1 ? 0 : static_cast<size_t>(lindex);
+  if (candidate >= count) return false;
+  index = candidate;
+  return true;
 }
 
 class DataObject;
@@ -559,9 +602,19 @@ class DataObject final : public IDataObject, public IDropSource, public IDataObj
   HRESULT STDMETHODCALLTYPE GetData(FORMATETC* format, STGMEDIUM* medium) override {
     if (!format || !medium) return E_POINTER;
     const FormatKind kind = KindOf(format->cfFormat);
+    // Each refusal names the one member that failed — aspect, then tymed,
+    // then index — with the HRESULT that belongs to it, and the line carries
+    // both dwAspect and tymed (RefusedBytes) so a log shows the request.
+    const uint64_t refused = RefusedBytes(format->dwAspect, format->tymed);
     if (kind == FormatKind::Descriptors) {
+      if (!SupportedAspect(format->dwAspect)) {
+        shared_->Note("get_rejected", format->lindex, 0, DV_E_DVASPECT, refused, 0, format->cfFormat);
+        return DV_E_DVASPECT;
+      }
+      // Any tymed that includes HGLOBAL is served as HGLOBAL; the group is
+      // not tied to one lindex, so none is required here.
       if (!(format->tymed & TYMED_HGLOBAL)) {
-        shared_->Note("get_rejected", -1, 0, DV_E_TYMED, format->tymed, 0, format->cfFormat);
+        shared_->Note("get_rejected", format->lindex, 0, DV_E_TYMED, refused, 0, format->cfFormat);
         return DV_E_TYMED;
       }
       if (!descriptors_served_.exchange(true)) {
@@ -570,30 +623,41 @@ class DataObject final : public IDataObject, public IDropSource, public IDataObj
       shared_->Touch();
       // Every call is traced: the order of the shell's descriptor reads
       // against the gesture (hover, drop, copy thread) is diagnostic.
-      shared_->Note("get_descriptors", -1, 0, S_OK, 0, 0, static_cast<uint32_t>(shared_->files.size()));
+      shared_->Note("get_descriptors", -1, 0, S_OK, refused, 0, static_cast<uint32_t>(shared_->files.size()));
       return Descriptors(format, medium);
     }
     if (kind == FormatKind::Contents) {
-      if (format->dwAspect != DVASPECT_CONTENT) {
-        shared_->Note("get_rejected", format->lindex, 0, DV_E_DVASPECT, format->tymed, 0, format->cfFormat);
+      if (!SupportedAspect(format->dwAspect)) {
+        shared_->Note("get_rejected", format->lindex, 0, DV_E_DVASPECT, refused, 0, format->cfFormat);
         return DV_E_DVASPECT;
       }
+      // The shell asks with every mechanism it can take (HGLOBAL | ISTREAM |
+      // ISTORAGE) and lets the source choose; ISTREAM anywhere in the mask
+      // is enough, and the medium then says ISTREAM.
       if (!(format->tymed & TYMED_ISTREAM)) {
-        shared_->Note("get_rejected", format->lindex, 0, DV_E_TYMED, format->tymed, 0, format->cfFormat);
+        shared_->Note("get_rejected", format->lindex, 0, DV_E_TYMED, refused, 0, format->cfFormat);
         return DV_E_TYMED;
       }
-      if (format->lindex < 0 || static_cast<size_t>(format->lindex) >= shared_->files.size())
+      size_t index;
+      if (!ResolveIndex(format->lindex, shared_->files.size(), index)) {
+        shared_->Note("get_rejected", format->lindex, 0, DV_E_LINDEX, refused, 0, format->cfFormat);
         return DV_E_LINDEX;
-      if (shared_->done.load()) return E_FAIL;  // the delivery is final; nothing is served any more
-      const size_t index = static_cast<size_t>(format->lindex);
-      if (shared_->files[index].directory) return E_FAIL;
+      }
+      if (shared_->done.load()) {  // the delivery is final; nothing is served any more
+        shared_->Note("get_rejected", format->lindex, 0, E_FAIL, refused, 0, format->cfFormat);
+        return E_FAIL;
+      }
+      if (shared_->files[index].directory) {  // a folder has no contents stream
+        shared_->Note("get_rejected", format->lindex, 0, E_FAIL, refused, 0, format->cfFormat);
+        return E_FAIL;
+      }
       const uint32_t stream = shared_->next_stream.fetch_add(1);
       // No Dart round trip here: Explorer calls this on its drop thread and
       // expects an answer at once. The stream opens its source on first Read.
       auto* reader = new StreamReader(shared_, index, stream);
       shared_->streams_opened.fetch_add(1);
       shared_->Touch();
-      shared_->Note("stream_handled", static_cast<int32_t>(index), stream);
+      shared_->Note("stream_handled", static_cast<int32_t>(index), stream, S_OK, refused);
       medium->tymed = TYMED_ISTREAM;
       // ReleaseStgMedium releases it; that is the end signal. pstm is the
       // STGMEDIUM union payload: nothing else may be assigned after it.
@@ -617,28 +681,28 @@ class DataObject final : public IDataObject, public IDropSource, public IDataObj
     // ones repeat every DragOver and are not traced.
     switch (kind) {
       case FormatKind::Descriptors:
-        if (!queried_descriptors_.exchange(true)) shared_->Note("query_descriptors", -1, 0, S_OK, format->tymed);
+        if (!queried_descriptors_.exchange(true)) shared_->Note("query_descriptors", format->lindex, 0, S_OK, RefusedBytes(format->dwAspect, format->tymed));
         break;
       case FormatKind::Contents:
-        if (!queried_contents_.exchange(true)) shared_->Note("query_contents", format->lindex, 0, S_OK, format->tymed);
+        if (!queried_contents_.exchange(true)) shared_->Note("query_contents", format->lindex, 0, S_OK, RefusedBytes(format->dwAspect, format->tymed));
         break;
       default:
         if (!queried_other_.exchange(true)) shared_->Note("query_other", format->lindex, 0, S_OK, format->tymed, 0, format->cfFormat);
         break;
     }
     if (!queried_.exchange(true)) shared_->Note("first_query");
-    if (format->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
+    // A format this object does not carry is DV_E_FORMATETC whatever its
+    // other members say; aspect, tymed and index only refine a format that
+    // is offered, each with its own code.
+    if (kind != FormatKind::Descriptors && kind != FormatKind::Contents) return DV_E_FORMATETC;
+    if (!SupportedAspect(format->dwAspect)) return DV_E_DVASPECT;
     if (kind == FormatKind::Descriptors) {
-      if (format->lindex != -1) return DV_E_LINDEX;
-      return (format->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_TYMED;
+      if (!(format->tymed & TYMED_HGLOBAL)) return DV_E_TYMED;
+      return format->lindex == -1 || format->lindex == 0 ? S_OK : DV_E_LINDEX;
     }
-    if (kind == FormatKind::Contents) {
-      if (format->lindex != -1 &&
-          (format->lindex < 0 || static_cast<size_t>(format->lindex) >= shared_->files.size()))
-        return DV_E_LINDEX;
-      return (format->tymed & TYMED_ISTREAM) ? S_OK : DV_E_TYMED;
-    }
-    return DV_E_FORMATETC;
+    if (!(format->tymed & TYMED_ISTREAM)) return DV_E_TYMED;
+    size_t index;
+    return ResolveIndex(format->lindex, shared_->files.size(), index) ? S_OK : DV_E_LINDEX;
   }
   HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC*, FORMATETC*) override {
     return E_NOTIMPL;
@@ -646,17 +710,19 @@ class DataObject final : public IDataObject, public IDropSource, public IDataObj
   HRESULT STDMETHODCALLTYPE SetData(FORMATETC* format, STGMEDIUM* medium, BOOL release) override {
     if (!format || !medium) return E_POINTER;
     const FormatKind kind = KindOf(format->cfFormat);
-    if (kind != FormatKind::Performed && kind != FormatKind::LogicalPerformed) {
-      // The shell may push its own formats (drag image bits, paste result);
+    if (kind != FormatKind::Performed && kind != FormatKind::LogicalPerformed &&
+        kind != FormatKind::PasteSucceeded) {
+      // The shell may push its own formats (drag image bits, drop context);
       // the first one is traced, repeats are not.
       if (!set_other_.exchange(true)) {
         shared_->Note("set_other", -1, 0, E_NOTIMPL, 0, 0, format->cfFormat);
       }
       return E_NOTIMPL;
     }
-    // Explorer reports what it really did here (NONE when the user cancels its
-    // copy dialog or the copy fails). Both formats carry one DWORD in an HGLOBAL.
-    if (format->tymed != TYMED_HGLOBAL || !medium->hGlobal) {
+    // Explorer reports what it really did here (NONE when the user cancels
+    // its copy dialog or the copy fails). All three formats carry one DWORD
+    // in an HGLOBAL; a mask that includes HGLOBAL is served as HGLOBAL.
+    if (!(format->tymed & TYMED_HGLOBAL) || !medium->hGlobal) {
       shared_->Note("set_rejected", -1, 0, DV_E_TYMED, format->tymed, 0, format->cfFormat);
       return DV_E_TYMED;
     }
@@ -678,8 +744,16 @@ class DataObject final : public IDataObject, public IDropSource, public IDataObj
         shared_->Note("shell_aborted");
         shared_->RequestCheck();
       }
-    } else {
+    } else if (kind == FormatKind::LogicalPerformed) {
       shared_->Note("logical_performed_effect", -1, 0, S_OK, 0, 0, 0, value);
+    } else {
+      // CFSTR_PASTESUCCEEDED is the target's notice that a delete-on-paste
+      // (a cut) succeeded and the source may delete its original. This
+      // object only ever offers copies (DoDragDrop allows DROPEFFECT_COPY,
+      // no CFSTR_PREFERREDDROPEFFECT), so there is nothing to delete; the
+      // value is recorded so a log shows whether the shell used the format
+      // at all, and accepting it keeps the object within the protocol.
+      shared_->Note("paste_succeeded", -1, 0, S_OK, 0, 0, 0, value);
     }
     if (release) ReleaseStgMedium(medium);
     return S_OK;

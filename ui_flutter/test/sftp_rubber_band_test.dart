@@ -209,6 +209,132 @@ void main() {
   );
 
   testWidgets(
+    'a click on the blank list space clears the selection; a drag there still bands',
+    (tester) async {
+      final m = WorkbenchModel()..demo();
+      m.focus!.disconnected = false;
+      await mount(tester, m);
+      final list = tester.getRect(find.byType(ListView));
+      final shown = rows(tester, m);
+      // Two rows selected: a click, then a Ctrl+click on another.
+      await tester.tapAt(
+        tester.getCenter(row(shown[1].$1)),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pump();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.tapAt(
+        tester.getCenter(row(shown[3].$1)),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pump();
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      expectSelection(tester, shown, {1, 3});
+      // Below the rows: a move under the slop changes nothing until the
+      // release, which is a click on blank space and clears the selection.
+      final below = Offset(list.left + 30, list.bottom - 20);
+      final click = await tester.startGesture(
+        below,
+        kind: PointerDeviceKind.mouse,
+      );
+      await click.moveBy(const Offset(0, -2));
+      await tester.pump();
+      expect(find.byKey(band), findsNothing);
+      expectSelection(tester, shown, {1, 3});
+      await click.up();
+      await tester.pump();
+      expect(find.byKey(band), findsNothing);
+      expectSelection(tester, shown, {});
+      // Right of the columns is blank space as well: it clears too.
+      await tester.tapAt(
+        tester.getCenter(row(shown[5].$1)),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pump();
+      expectSelection(tester, shown, {5});
+      await tester.tapAt(
+        Offset(list.right + 30, shown[6].$2.center.dy),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pump();
+      expect(find.byKey(band), findsNothing);
+      expectSelection(tester, shown, {});
+      // The same blank space still bands once the pointer passes the slop.
+      final drag = await tester.startGesture(
+        below,
+        kind: PointerDeviceKind.mouse,
+      );
+      await drag.moveTo(Offset(list.left + 120, shown[2].$2.center.dy));
+      await tester.pump();
+      expect(find.byKey(band), findsOneWidget);
+      expectSelection(tester, shown, {2, 3, 4, 5, 6});
+      await drag.up();
+      await tester.pump();
+      expect(find.byKey(band), findsNothing);
+      expectSelection(tester, shown, {2, 3, 4, 5, 6});
+      expect(m.focus!.entered, isEmpty);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    },
+  );
+
+  testWidgets(
+    'Ctrl or Shift held on the blank click keeps the selection, as do a cancelled click and a right click',
+    (tester) async {
+      final m = WorkbenchModel()..demo();
+      m.focus!.disconnected = false;
+      await mount(tester, m);
+      final list = tester.getRect(find.byType(ListView));
+      final shown = rows(tester, m);
+      final below = Offset(list.left + 30, list.bottom - 20);
+      await tester.tapAt(
+        tester.getCenter(row(shown[2].$1)),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pump();
+      expectSelection(tester, shown, {2});
+      // Ctrl+click on blank space: the selection stays.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.tapAt(below, kind: PointerDeviceKind.mouse);
+      await tester.pump();
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      expectSelection(tester, shown, {2});
+      // Shift+click on blank space: the selection stays.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.tapAt(below, kind: PointerDeviceKind.mouse);
+      await tester.pump();
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      expectSelection(tester, shown, {2});
+      // A pointer the system cancels is not a click: the selection stays.
+      final cancelled = await tester.startGesture(
+        below,
+        kind: PointerDeviceKind.mouse,
+      );
+      await cancelled.cancel();
+      await tester.pump();
+      expectSelection(tester, shown, {2});
+      // A right click on blank space is the file menu's, not a clear.
+      await tester.tapAt(
+        below,
+        kind: PointerDeviceKind.mouse,
+        buttons: kSecondaryMouseButton,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(band), findsNothing);
+      expectSelection(tester, shown, {2});
+      // Close the menu from a far corner, outside the panel.
+      await tester.tapAt(const Offset(760, 560), kind: PointerDeviceKind.mouse);
+      await tester.pumpAndSettle();
+      expectSelection(tester, shown, {2});
+      expect(m.focus!.entered, isEmpty);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      m.dispose();
+    },
+  );
+
+  testWidgets(
     'a drag that starts on a row keeps the press-select and drag-out and never draws a rectangle',
     (tester) async {
       final m = WorkbenchModel()..demo();
