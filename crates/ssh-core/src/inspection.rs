@@ -30,6 +30,22 @@ const OPEN_DEADLINE: Duration = Duration::from_secs(9);
 /// acknowledgement normally follows within seconds of the remote command's
 /// own exit. No admission is held while waiting.
 const RETIRE_DEADLINE: Duration = Duration::from_secs(60);
+/// One server-side `rm -rf --` for a whole delete batch. SFTP's per-entry
+/// REMOVE/RMDIR walk needs two or more round trips per entry and has no
+/// overall bound, which is how a multi-select with folders stayed "deleting"
+/// for minutes. Operands are validated absolute paths only; the batch is
+/// one command on one channel.
+pub const REMOVE_MAX_PATHS: usize = 10_000;
+/// Longer operands fall back to the SFTP walk on the bridge side.
+pub const REMOVE_MAX_PATH_BYTES: usize = 4096;
+/// russh serializes the exec request as one SSH packet; a packet past the
+/// peer's 256 KiB limit is a protocol violation that drops the connection.
+pub const REMOVE_MAX_COMMAND_BYTES: usize = 64 * 1024;
+/// `rm -rf` of any realistic tree finishes in seconds; past this the channel
+/// is abandoned (parked until the peer retires it) and the caller verifies.
+pub const REMOVE_DEADLINE: Duration = Duration::from_secs(60);
+// The command bound must stay well inside OpenSSH's 256 KiB packet limit.
+const _: () = assert!(REMOVE_MAX_COMMAND_BYTES < 256 * 1024);
 
 /// Bounded, address-free record of how the last action on this Root ended
 /// and how long the inspector has been parked. Numbers and fixed words only.
@@ -191,7 +207,58 @@ enum Action {
     TmuxHistory(String),
     TmuxClick(String),
     DirSize(String),
-    Terminate { pid: u32, start: u64, boot: String },
+    /// One `rm -rf --` over validated absolute paths: the batched remote
+    /// delete. Every operand is re-validated by [command]; the bridge admits
+    /// and verifies the paths on SFTP before and after.
+    Remove(Vec<String>),
+    Terminate {
+        pid: u32,
+        start: u64,
+        boot: String,
+    },
+}
+/// Which admission lane an action takes and how long its command may run.
+/// Deletion owns a third one-slot lane: a slow DirSize/ServerCopy walk must
+/// not turn a user-confirmed delete into the slow SFTP fallback, and a
+/// running `rm -rf` must not block sampling or history reads either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    Short { queued: bool },
+    Long,
+    Remove,
+}
+fn lane(action: &Action) -> Lane {
+    match action {
+        Action::ServerCopy(_) | Action::DirSize(_) => Lane::Long,
+        Action::Remove(_) => Lane::Remove,
+        _ => Lane::Short {
+            queued: matches!(action, Action::Sample | Action::TmuxClick(_)),
+        },
+    }
+}
+fn deadline(action: &Action) -> Duration {
+    match lane(action) {
+        Lane::Long => Duration::from_secs(120),
+        Lane::Remove => REMOVE_DEADLINE,
+        Lane::Short { .. } => DEADLINE,
+    }
+}
+/// A delete operand fit for `rm -rf`: an absolute POSIX path without
+/// control bytes, a `..` component or a leading `~` (never expanded by the
+/// remote shell here, but refused so a hand-edited selection cannot mean a
+/// different directory than the one listed), and not the root itself.
+pub fn validate_remove_path(path: &str) -> Result<(), InspectionError> {
+    let trimmed = path.trim_end_matches('/');
+    if !trimmed.starts_with('/')
+        || trimmed.is_empty()
+        || path.len() > REMOVE_MAX_PATH_BYTES
+        || path.starts_with('~')
+        || path.split('/').any(|component| component == "..")
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(InspectionError::Identity);
+    }
+    Ok(())
 }
 fn command(action: &Action) -> Result<String, InspectionError> {
     if let Action::TmuxHistory(request) | Action::TmuxClick(request) = action {
@@ -234,8 +301,30 @@ fn command(action: &Action) -> Result<String, InspectionError> {
         }
         return Ok(format!(
             "python3 -I -S -c '{}' {request}",
-            include_str!("inspection/server_copy.py").replace('\'', "'\\''")
+            include_str!("inspection/server_copy.py").replace('\'', "'\\''"),
         ));
+    }
+    if let Action::Remove(paths) = action {
+        // `--` ends option parsing, so a leading '-' cannot turn an operand
+        // into a flag; each path is one single-quoted word with any inner
+        // quote closed, escaped and reopened (`'\''`), which every POSIX
+        // shell (sh/bash/dash/zsh/ksh and fish alike) reads back literally.
+        // Nothing else of the path is interpreted: no tilde, parameter,
+        // command or arithmetic expansion happens inside single quotes.
+        if paths.is_empty() || paths.len() > REMOVE_MAX_PATHS {
+            return Err(InspectionError::Identity);
+        }
+        let mut script = String::from("rm -rf --");
+        for path in paths {
+            validate_remove_path(path)?;
+            script.push_str(" '");
+            script.push_str(&path.replace('\'', "'\\''"));
+            script.push('\'');
+        }
+        if script.len() > REMOVE_MAX_COMMAND_BYTES {
+            return Err(InspectionError::Identity);
+        }
+        return Ok(script);
     }
     let args = match action {
         Action::Sample => "sample".into(),
@@ -271,6 +360,9 @@ pub struct Inspector {
     /// Long tasks (DirSize/ServerCopy): one at a time on their own lane so a
     /// 120s walk cannot starve periodic sampling and tmux history reads.
     long_slot: Arc<Semaphore>,
+    /// Batched `rm -rf` deletes: one at a time, independent of both other
+    /// lanes so a slow walk never forces a delete onto the SFTP fallback.
+    remove_slot: Arc<Semaphore>,
     sample_waiter: Arc<Semaphore>,
     /// Set when a completed action's channel never acknowledged CLOSE. Later
     /// actions report the definite Degraded error instead of endless Busy;
@@ -296,6 +388,7 @@ impl Inspector {
             transport,
             slot: Arc::new(Semaphore::new(1)),
             long_slot: Arc::new(Semaphore::new(1)),
+            remove_slot: Arc::new(Semaphore::new(1)),
             sample_waiter: Arc::new(Semaphore::new(1)),
             degraded: Arc::new(AtomicBool::new(false)),
             parked_at: Arc::new(parking_lot::Mutex::new(None)),
@@ -357,22 +450,22 @@ impl Inspector {
     pub(crate) async fn wait_closed(&self) {
         // Called only AFTER original Root cancellation. Pending open workers
         // then retire; this does not wait for a peer that can no longer reply.
-        let (short, long) = (self.slot.acquire(), self.long_slot.acquire());
-        tokio::pin!(short, long);
+        let (short, long, remove) = (
+            self.slot.acquire(),
+            self.long_slot.acquire(),
+            self.remove_slot.acquire(),
+        );
+        tokio::pin!(short, long, remove);
         let _ = (&mut short).await;
         let _ = (&mut long).await;
+        let _ = (&mut remove).await;
     }
     async fn execute(
         &self,
         action: Action,
         cancel: CancellationToken,
     ) -> Result<Vec<u8>, SshError> {
-        let long = matches!(action, Action::ServerCopy(_) | Action::DirSize(_));
-        let deadline = if long {
-            Duration::from_secs(120)
-        } else {
-            DEADLINE
-        };
+        let deadline = deadline(&action);
         let command = command(&action)?;
         let started = std::time::Instant::now();
         if self.transport.is_cancelled() || self.handle.is_closed() {
@@ -389,15 +482,14 @@ impl Inspector {
         if self.degraded.load(Ordering::Acquire) && !matches!(action, Action::Sample) {
             return Err(InspectionError::Degraded.into());
         }
-        // Short probes and long walks take separate one-slot lanes so a long
-        // DirSize/ServerCopy can never starve sampling or history reads.
-        let (slot, queued) = if long {
-            (&self.long_slot, false)
-        } else {
-            (
-                &self.slot,
-                matches!(action, Action::Sample | Action::TmuxClick(_)),
-            )
+        // Short probes, long walks and deletes take separate one-slot lanes
+        // so none can starve another: a long DirSize/ServerCopy never turns
+        // a delete into the SFTP fallback, and a running `rm -rf` never
+        // blocks sampling or history reads.
+        let (slot, queued) = match lane(&action) {
+            Lane::Long => (&self.long_slot, false),
+            Lane::Remove => (&self.remove_slot, false),
+            Lane::Short { queued } => (&self.slot, queued),
         };
         let permit =
             acquire_slot(slot, &self.sample_waiter, queued, &cancel, &self.transport).await?;
@@ -570,6 +662,20 @@ impl Inspector {
         {
             return Err(InspectionError::Unconfirmed.into());
         }
+        Ok(())
+    }
+    /// Removes every validated absolute path server-side with one
+    /// `rm -rf --` on one exec channel. Success means the shell accepted the
+    /// request and `rm` exited 0; it does NOT by itself prove that every
+    /// operand is gone, so the caller verifies each path afterwards (an
+    /// SFTP-only account, `ForceCommand`, rbash or a chroot without `rm`
+    /// ends as `Unavailable`, a stalled exec as `Unconfirmed`).
+    pub async fn remove_paths(
+        &self,
+        paths: Vec<String>,
+        cancel: CancellationToken,
+    ) -> Result<(), SshError> {
+        self.execute(Action::Remove(paths), cancel).await?;
         Ok(())
     }
     /// Uses the identity remembered at attach, never a caller-supplied session.
@@ -903,6 +1009,144 @@ mod tests {
         .unwrap();
         assert!(cmd.ends_with(&format!("terminate 123 456 {BOOT}")));
         assert!(cmd.starts_with("python3 -I -S -c '"));
+    }
+    #[test]
+    fn remove_operands_are_single_quoted_and_inner_quotes_escaped() {
+        let paths = [
+            "/tmp/a b.txt",
+            "/tmp/中文 目录/说明.txt",
+            "/tmp/it's.txt",
+            "/tmp/-rf",
+            "/tmp/$(rm -rf /tmp/x)",
+            "/tmp/`id`",
+            "/tmp/a;rm -rf /",
+            "/tmp/a/./b",
+            "/tmp/..hidden",
+            "/tmp/'",
+            "/tmp/trailing/",
+        ];
+        let script = command(&Action::Remove(
+            paths.iter().map(|p| p.to_string()).collect(),
+        ))
+        .unwrap();
+        assert_eq!(
+            script,
+            concat!(
+                "rm -rf -- '/tmp/a b.txt' '/tmp/中文 目录/说明.txt' '/tmp/it'\\''s.txt' ",
+                "'/tmp/-rf' '/tmp/$(rm -rf /tmp/x)' '/tmp/`id`' '/tmp/a;rm -rf /' ",
+                "'/tmp/a/./b' '/tmp/..hidden' '/tmp/'\\''' '/tmp/trailing/'",
+            ),
+            "every operand is one single-quoted word; `--` precedes them"
+        );
+        // A batch of one keeps the same shape.
+        assert_eq!(
+            command(&Action::Remove(vec!["/x".into()])).unwrap(),
+            "rm -rf -- '/x'"
+        );
+    }
+    #[test]
+    fn dangerous_remove_paths_are_refused_before_any_command() {
+        for path in [
+            "",
+            "/",
+            "//",
+            "///",
+            ".",
+            "..",
+            "../..",
+            "/a/../b",
+            "/a/b/../../c",
+            "~",
+            "~/x",
+            "~user/x",
+            "relative/x",
+            "/tmp/a\nb",
+            "/tmp/a\u{7f}b",
+            "/tmp/a\0b",
+        ] {
+            assert!(
+                command(&Action::Remove(vec![path.to_string()])).is_err(),
+                "{path:?} must never become an rm operand"
+            );
+        }
+        // The quoted apostrophe and the dotted name are ordinary operands.
+        assert!(validate_remove_path("/tmp/it's.txt").is_ok());
+        assert!(validate_remove_path("/tmp/..hidden").is_ok());
+        assert!(validate_remove_path("/tmp/trailing/").is_ok());
+        // Operand count and the one-packet command bound.
+        let long = format!("/tmp/{}", "x".repeat(REMOVE_MAX_PATH_BYTES));
+        assert!(command(&Action::Remove(vec![long])).is_err());
+        let many: Vec<String> = (0..=REMOVE_MAX_PATHS)
+            .map(|i| format!("/tmp/{i}"))
+            .collect();
+        assert!(command(&Action::Remove(many)).is_err());
+        let wide: Vec<String> = (0..100)
+            .map(|i| format!("/tmp/{}/{}", i, "y".repeat(1000)))
+            .collect();
+        assert!(wide.iter().all(|path| validate_remove_path(path).is_ok()));
+        assert!(
+            command(&Action::Remove(wide)).is_err(),
+            "command over 64 KiB"
+        );
+        assert_eq!(REMOVE_MAX_COMMAND_BYTES, 64 * 1024);
+        // An empty batch is not a command either.
+        assert!(command(&Action::Remove(vec![])).is_err());
+    }
+    /// The real `/bin/sh` parser reads every operand back byte-for-byte:
+    /// quoting does not depend on the remote shell being bash.
+    #[cfg(unix)]
+    #[test]
+    fn posix_shell_reads_each_operand_back_literally() {
+        let paths = [
+            "/tmp/a b.txt",
+            "/tmp/中文 目录/说明.txt",
+            "/tmp/it's.txt",
+            "/tmp/-rf",
+            "/tmp/$(rm -rf /tmp/x)",
+            "/tmp/`id`",
+            "/tmp/a;rm -rf /",
+            "/tmp/*",
+            "/tmp/$HOME",
+            "/tmp/\\n",
+            "/tmp/'\\''",
+        ];
+        let script = command(&Action::Remove(
+            paths.iter().map(|p| p.to_string()).collect(),
+        ))
+        .unwrap();
+        let operands = script.strip_prefix("rm -rf -- ").unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("printf '%s\\n' {operands}")])
+            .output()
+            .expect("/bin/sh");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lines: Vec<&[u8]> = output.stdout.split(|b| *b == b'\n').collect();
+        assert_eq!(lines.len(), paths.len() + 1, "one line per operand");
+        for (path, line) in paths.iter().zip(&lines) {
+            assert_eq!(*line, path.as_bytes(), "{path:?}");
+        }
+        assert!(lines.last().unwrap().is_empty());
+    }
+    #[test]
+    fn deletion_has_its_own_lane_and_deadline() {
+        assert_eq!(lane(&Action::Remove(vec!["/x".into()])), Lane::Remove);
+        assert_eq!(
+            deadline(&Action::Remove(vec!["/x".into()])),
+            REMOVE_DEADLINE
+        );
+        assert_eq!(REMOVE_DEADLINE, Duration::from_secs(60));
+        assert_eq!(lane(&Action::DirSize("/x".into())), Lane::Long);
+        assert_eq!(
+            deadline(&Action::DirSize("/x".into())),
+            Duration::from_secs(120)
+        );
+        assert_eq!(lane(&Action::Processes), Lane::Short { queued: false });
+        assert_eq!(lane(&Action::Sample), Lane::Short { queued: true });
+        assert_eq!(deadline(&Action::Sample), DEADLINE);
     }
     #[test]
     fn malformed_metadata_and_duplicate_processes_are_not_partially_published() {

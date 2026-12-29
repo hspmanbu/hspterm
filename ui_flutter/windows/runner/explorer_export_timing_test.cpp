@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace {
 using hspterm::DeliveryEnd;
@@ -16,6 +17,12 @@ void expect(DeliveryEnd actual, DeliveryEnd wanted, const char* what, uint32_t n
   if (actual != wanted) {
     std::fprintf(stderr, "FAIL %s (now=%u): got %s, wanted %s\n", what, now,
                  hspterm::Name(actual), hspterm::Name(wanted));
+    ++failures;
+  }
+}
+void check(bool ok, const char* what) {
+  if (!ok) {
+    std::fprintf(stderr, "FAIL %s\n", what);
     ++failures;
   }
 }
@@ -73,6 +80,57 @@ int main() {
     expect(hspterm::DecideDeliveryEnd(f), DeliveryEnd::NotYet, "released, before settle", f.now_ms);
     f.now_ms = 1000 + hspterm::kSettleMs;
     expect(hspterm::DecideDeliveryEnd(f), DeliveryEnd::ExplorerReleased, "released", f.now_ms);
+  }
+  // Every byte was read to EOF, no stream is open and the shell reported the
+  // effect it performed, but it keeps the object referenced and never calls
+  // EndOperation: that is a finished copy, not two minutes of idle waiting.
+  {
+    DeliveryFacts f = dropped(1000);
+    f.streams_opened = 2;
+    f.all_delivered = true;
+    f.performed_reported = true;
+    f.external_refs = 1;
+    f.now_ms = 1000 + hspterm::kSettleMs - 1;
+    expect(hspterm::DecideDeliveryEnd(f), DeliveryEnd::NotYet, "reported, before settle", f.now_ms);
+    f.now_ms = 1000 + hspterm::kSettleMs;
+    expect(hspterm::DecideDeliveryEnd(f), DeliveryEnd::ExplorerDone, "reported, all delivered", f.now_ms);
+    // Not everything was read: the copy is still in progress.
+    f.all_delivered = false;
+    expect(hspterm::DecideDeliveryEnd(f), DeliveryEnd::NotYet, "reported, partial", f.now_ms);
+    // A stream is still open (the shell may read again): not final.
+    f.all_delivered = true;
+    f.live_streams = 1;
+    f.last_activity_ms = f.now_ms;
+    expect(hspterm::DecideDeliveryEnd(f), DeliveryEnd::NotYet, "reported, stream held", f.now_ms);
+    // The shell never said what it did: only the bounds end it.
+    f.live_streams = 0;
+    f.performed_reported = false;
+    expect(hspterm::DecideDeliveryEnd(f), DeliveryEnd::NotYet, "unreported, all delivered", f.now_ms);
+    // Nothing was ever pulled, however the effect was reported: not this path.
+    f.performed_reported = true;
+    f.streams_opened = 0;
+    expect(hspterm::DecideDeliveryEnd(f), DeliveryEnd::NotYet, "reported, nothing pulled", f.now_ms);
+  }
+  // The shell accepted the drop and then reported DROPEFFECT_NONE through
+  // CFSTR_PERFORMEDDROPEFFECT: its own copy is aborted, nothing more is
+  // read, so the delivery ends as ExplorerAborted once no Read is served.
+  {
+    DeliveryFacts f = dropped(1200);
+    f.streams_opened = 1;
+    f.live_streams = 1;
+    f.external_refs = 1;
+    f.shell_aborted = true;
+    expect(hspterm::DecideDeliveryEnd(f), DeliveryEnd::ExplorerAborted, "shell aborted", f.now_ms);
+    f.active_reads = 1;
+    expect(hspterm::DecideDeliveryEnd(f), DeliveryEnd::NotYet, "shell aborted during read", f.now_ms);
+    f.active_reads = 0;
+    f.end_operation = true;
+    expect(hspterm::DecideDeliveryEnd(f), DeliveryEnd::ExplorerDone, "EndOperation after abort", f.now_ms);
+    f.end_operation = false;
+    f.cancel_requested = true;
+    expect(hspterm::DecideDeliveryEnd(f), DeliveryEnd::Cancelled, "app cancel over shell abort", f.now_ms);
+    check(!hspterm::TimedOut(DeliveryEnd::ExplorerAborted), "abort is not a timeout");
+    check(std::strcmp(hspterm::Name(DeliveryEnd::ExplorerAborted), "ExplorerAborted") == 0, "abort name");
   }
   // Nothing was ever pulled: cancelled by the no-pull bound, not before.
   {

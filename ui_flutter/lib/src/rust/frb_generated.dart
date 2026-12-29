@@ -13229,11 +13229,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   SftpRemoveBatchOutcome dco_decode_sftp_remove_batch_outcome(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 2)
-      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
     return SftpRemoveBatchOutcome(
       succeeded: dco_decode_list_String(arr[0]),
       failed: dco_decode_list_sftp_remove_failure(arr[1]),
+      method: dco_decode_String(arr[2]),
     );
   }
 
@@ -15747,7 +15748,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_succeeded = sse_decode_list_String(deserializer);
     var var_failed = sse_decode_list_sftp_remove_failure(deserializer);
-    return SftpRemoveBatchOutcome(succeeded: var_succeeded, failed: var_failed);
+    var var_method = sse_decode_String(deserializer);
+    return SftpRemoveBatchOutcome(
+      succeeded: var_succeeded,
+      failed: var_failed,
+      method: var_method,
+    );
   }
 
   @protected
@@ -17955,6 +17961,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_list_String(self.succeeded, serializer);
     sse_encode_list_sftp_remove_failure(self.failed, serializer);
+    sse_encode_String(self.method, serializer);
   }
 
   @protected

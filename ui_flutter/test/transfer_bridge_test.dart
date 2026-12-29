@@ -136,6 +136,89 @@ Future<void> exerciseTransfers() async {
         downloadBytesPerSecond: 0,
       ),
     );
+    // "Pause all" must reach the tasks still waiting for a slot, not only
+    // the running one: a paused waiter leaves the queue (Paused, idle,
+    // nothing written), and the slot the running task frees on its own
+    // pause starts none of them. Downloads share the queue, so a waiting
+    // download is covered the same way.
+    await rust.saveTransferPreferences(
+      value: const jobs.TransferPreferences(
+        concurrency: 1,
+        uploadBytesPerSecond: 1,
+        downloadBytesPerSecond: 1,
+      ),
+    );
+    final heldIds = <String>[];
+    for (var i = 0; i < 3; i++) {
+      heldIds.add(
+        await rust.enqueueTransfer(
+          id: c.id!,
+          local: limited.path,
+          remote: '${server.directory.path}/held-$i.bin',
+          upload: true,
+        ),
+      );
+    }
+    final heldDownload = await rust.enqueueTransfer(
+      id: c.id!,
+      local: '${server.directory.path}/held-download.bin',
+      remote: '${server.directory.path}/limited.bin',
+      upload: false,
+    );
+    await waitTask(
+      heldIds.first,
+      (t) => t.state == 'Running' && t.acknowledged > 0,
+    );
+    final heldViews = await rust.listTransferTasks();
+    final heldWaiting = heldViews.where((t) => t.state == 'Waiting').toList();
+    expect(
+      heldWaiting.map((t) => t.id),
+      unorderedEquals([heldIds[1], heldIds[2], heldDownload]),
+    );
+    for (final waiting in heldWaiting) {
+      await rust.stopTransfer(taskId: waiting.id, cancel: false);
+      final paused = await waitTask(waiting.id, (t) => !t.busy);
+      expect(paused.state, 'Paused');
+      expect(paused.acknowledged, 0);
+    }
+    // The runner pauses last; its slot opens with no waiter left in the
+    // queue. A waiter the scheduler still held would go Scanning/Running
+    // within moments at this rate.
+    await rust.stopTransfer(taskId: heldIds.first, cancel: false);
+    expect((await waitTask(heldIds.first, (t) => !t.busy)).state, 'Paused');
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    final afterPause = await rust.listTransferTasks();
+    expect(afterPause.where((t) => t.state == 'Paused' && !t.busy).length, 4);
+    expect(afterPause.where((t) => t.busy), isEmpty);
+    for (final name in ['held-1.bin', 'held-2.bin', 'held-download.bin']) {
+      expect(await File('${server.directory.path}/$name').exists(), false);
+    }
+    // "Continue all" resumes waiter and runner alike: the three uploads and
+    // the download complete, in the order they were continued.
+    await rust.saveTransferPreferences(
+      value: const jobs.TransferPreferences(
+        concurrency: 2,
+        uploadBytesPerSecond: 0,
+        downloadBytesPerSecond: 0,
+      ),
+    );
+    for (final id in [heldIds[1], heldIds[2], heldIds.first, heldDownload]) {
+      await rust.resumeTransfer(id: c.id!, taskId: id, decision: 'continue');
+    }
+    for (var i = 0; i < 3; i++) {
+      expect((await waitTask(heldIds[i], (t) => !t.busy)).state, 'Complete');
+      expect(
+        await File('${server.directory.path}/held-$i.bin').readAsBytes(),
+        await limited.readAsBytes(),
+      );
+    }
+    expect((await waitTask(heldDownload, (t) => !t.busy)).state, 'Complete');
+    expect(
+      await File('${server.directory.path}/held-download.bin').readAsBytes(),
+      await limited.readAsBytes(),
+    );
+    await rust.clearEndedTransfers();
+    expect(await rust.listTransferTasks(), isEmpty);
     final source = File('${server.directory.path}/source.bin');
     final block = Uint8List.fromList(List.generate(65536, (i) => i % 251));
     final file = await source.open(mode: FileMode.write);

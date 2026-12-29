@@ -160,10 +160,28 @@ class RemoteDeleteFailure {
 /// already-absent path counts as achieved) and every refusal, replacing the
 /// old all-or-nothing error with an explicit partial result.
 class RemoteDeleteResult {
-  const RemoteDeleteResult({required this.succeeded, required this.failed});
+  const RemoteDeleteResult({
+    required this.succeeded,
+    required this.failed,
+    this.method = '',
+  });
   final List<String> succeeded;
   final List<RemoteDeleteFailure> failed;
+
+  /// Which engine the bridge used: `exec` (one server-side `rm -rf`,
+  /// verified), `exec_then_sftp` (the command ran but left roots behind),
+  /// `sftp` (the per-entry walk because the exec path was unavailable, busy
+  /// or skipped) or empty when nothing ran. Unknown codes read as no notice.
+  final String method;
   bool get fullySucceeded => failed.isEmpty;
+
+  /// The user-facing notice when the delete took the slow path; null when
+  /// the server-side command did the work or nothing ran.
+  String? get notice => switch (method) {
+    'exec_then_sftp' => '远程命令未删净，已改用逐项删除',
+    'sftp' => '远端命令不可用，已改用逐项删除（较慢）',
+    _ => null,
+  };
 }
 
 class DemoFile {

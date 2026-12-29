@@ -659,6 +659,18 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
     return tasks.where((x) => selected.contains(x.id)).toList();
   }
 
+  /// [list] with the tasks still waiting for a slot first, keeping the
+  /// given order inside each part. A pause or cancel of a waiter is one
+  /// engine call that returns once the waiter has left the queue, so the
+  /// slot a running task frees afterwards cannot start a task the same
+  /// command was about to stop anyway (uploads and downloads share the
+  /// queue, so the rule covers both).
+  List<jobs.TransferTaskView> waitingFirst(List<jobs.TransferTaskView> list) =>
+      [
+        ...list.where(transferWaiting),
+        ...list.where((t) => !transferWaiting(t)),
+      ];
+
   /// Cancel ends tasks for good: the core deletes every destination the task
   /// created (partially downloaded local files, uploaded remote files and
   /// their directories; never a file that existed before). A task that
@@ -683,7 +695,9 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
       if (!confirmed || !mounted) return false;
     }
     var issued = false;
-    for (final t in targets.where((t) => !ended(t))) {
+    // Waiting tasks go first: one that started on the slot a cancelled
+    // running task frees would have created files to delete as well.
+    for (final t in waitingFirst(targets.where((t) => !ended(t)).toList())) {
       if (mounted) await action(t, 'cancel');
       issued = true;
     }
@@ -884,8 +898,16 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
   /// [targets] defaults to the multi-selection. A category header passes its
   /// own tasks instead: "全部暂停" (进行中), "全部继续" (已暂停) and "全部取消"
   /// then act on that one category, whatever the selection is, and the
-  /// category's existing per-task rules (waiting tasks are not paused,
-  /// Explorer-paced drag-outs neither) still apply to each member.
+  /// category's existing per-task rules (Explorer-paced drag-outs are
+  /// neither paused nor continued) still apply to each member.
+  ///
+  /// "全部暂停" covers the tasks still waiting for a slot exactly like the
+  /// running ones, and reaches them first (see [waitingFirst]): each pause
+  /// is one engine call that completes before the next, and pausing a
+  /// waiter removes its queue ticket, so the slot a running task frees on
+  /// its own pause has nothing left to start. Paused the other way round,
+  /// the first running task to stop would hand its slot to a waiter that
+  /// was never paused, and that task would upload.
   Future<void> batch(
     String command, [
     List<jobs.TransferTaskView>? targets,
@@ -910,7 +932,7 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
     }
     if (command == 'remove') return run(m.removeTransferTasks(list));
     var unchecked = 0;
-    for (final t in list) {
+    for (final t in command == 'pause' ? waitingFirst(list) : list) {
       if (uncertainMove(t) && (command == 'continue' || command == 'retry')) {
         unchecked++;
         continue;
@@ -958,8 +980,9 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
   }
 
   /// The task menu follows the task's category (and acts on the whole
-  /// selection when the task is part of one): 进行中 → 暂停/取消 (等待中 →
-  /// 取消 only), 已暂停 → 继续/取消, 失败 → 重试/取消并清理, 已完成 →
+  /// selection when the task is part of one): 进行中 → 暂停/取消 (a task still
+  /// waiting for a slot pauses like a running one and then shows under
+  /// 已暂停), 已暂停 → 继续/取消, 失败 → 重试/取消并清理, 已完成 →
   /// 打开文件/打开所在位置/移除记录, 已取消 → 移除记录/重新开始. Right-click
   /// on the desktop; a long-press on the touch shell.
   ///
@@ -989,9 +1012,9 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
         ),
       if (group == QueueGroup.active) ...[
         // A shell-paced drag cannot be paused; Explorer owns its progress.
-        if (!paste &&
-            !transferWaiting(t) &&
-            t.remoteTransport != 'explorer_drag')
+        // A waiting task pauses like a running one: its queue ticket goes
+        // with the pause, so no later free slot starts it.
+        if (!paste && t.remoteTransport != 'explorer_drag')
           DeskMenuItem(value: 'pause', child: Text('暂停$many')),
         if (!paste &&
             !t.busy &&
@@ -1680,15 +1703,16 @@ class _LiveTransferQueueState extends State<LiveTransferQueue> {
       );
       switch (group) {
         case QueueGroup.active:
-          // The per-task rule: waiting tasks and Explorer-paced drag-outs
-          // cannot be paused, and a terminal paste is never paused from the
-          // queue. With nothing pausable the control stays out of the header.
+          // The per-task rule: Explorer-paced drag-outs cannot be paused,
+          // and a terminal paste is never paused from the queue. A task
+          // still waiting for a slot is paused like a running one — the
+          // header would otherwise stop the running tasks only, and the
+          // first slot they free would start the next waiter. With
+          // nothing pausable the control stays out of the header.
           final pauseable = tasks
               .where(
                 (t) =>
-                    !transferWaiting(t) &&
-                    t.remoteTransport != 'explorer_drag' &&
-                    !terminalPaste(t),
+                    t.remoteTransport != 'explorer_drag' && !terminalPaste(t),
               )
               .toList();
           return [

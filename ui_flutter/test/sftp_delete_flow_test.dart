@@ -355,4 +355,130 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('删除失败明细'), findsNothing);
   });
+
+  test(
+    'the slow-path notice is derived from the engine the bridge reports',
+    () {
+      expect(
+        const RemoteDeleteResult(succeeded: [], failed: []).notice,
+        isNull,
+      );
+      expect(
+        const RemoteDeleteResult(
+          succeeded: [],
+          failed: [],
+          method: 'exec',
+        ).notice,
+        isNull,
+        reason: 'the server-side command did the work: nothing to flag',
+      );
+      expect(
+        const RemoteDeleteResult(
+          succeeded: [],
+          failed: [],
+          method: 'exec_then_sftp',
+        ).notice,
+        '远程命令未删净，已改用逐项删除',
+      );
+      expect(
+        const RemoteDeleteResult(
+          succeeded: [],
+          failed: [],
+          method: 'sftp',
+        ).notice,
+        '远端命令不可用，已改用逐项删除（较慢）',
+      );
+      expect(
+        const RemoteDeleteResult(
+          succeeded: [],
+          failed: [],
+          method: 'future',
+        ).notice,
+        isNull,
+        reason: 'an unknown code never becomes free text',
+      );
+    },
+  );
+
+  testWidgets(
+    'an SFTP-fallback batch is reported as the slow path, logged with its engine, and leaves no progress behind',
+    (tester) async {
+      final (model, source) = await _mount(tester);
+      final file = source.files.firstWhere((f) => !f.folder);
+      // A row that survives the batch: the entry point is checked on it.
+      final survivor = source.files.firstWhere(
+        (f) => !f.folder && f.name != file.name,
+      );
+      final row = find.byKey(ValueKey('file-${file.name}'));
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+      await _openMenu(tester, row);
+      model.gate = Completer<void>();
+      model.decide = (paths) => RemoteDeleteResult(
+        succeeded: List.of(paths),
+        failed: const [],
+        method: 'sftp',
+      );
+      AppRunLog.instance.clear();
+      await tester.tap(_tool('删除'));
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(model.deleted, hasLength(1));
+
+      // In flight: the entry point is disabled and says why.
+      await _openMenu(tester, row);
+      expect(_deleteTool(tester, '正在删除…'), isNotNull);
+      expect(_tool('删除'), findsNothing);
+
+      model.gate!.complete();
+      await tester.pumpAndSettle();
+      // The fallback is the visible part of the outcome, not a quiet line.
+      expect(find.text('已删除 1 项（远端命令不可用，已改用逐项删除（较慢））'), findsOneWidget);
+      final event = _deleteEvent();
+      expect(event, contains('kind=remote'));
+      expect(event, contains('result=ok'));
+      expect(event, contains('method=sftp'));
+      expect(find.byKey(ValueKey('file-${file.name}')), findsNothing);
+
+      // Progress cleared: the entry is idle and usable again for the next
+      // selection, exactly as after a server-side delete.
+      await _openMenu(tester, find.byKey(ValueKey('file-${survivor.name}')));
+      expect(_deleteTool(tester, '正在删除…'), isNull);
+      expect(_deleteTool(tester, '删除')?.onPressed, isNotNull);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a partial result after the command ran keeps the failure details and names the fallback',
+    (tester) async {
+      final (model, source) = await _mount(tester);
+      final files = source.files.where((f) => !f.folder).take(2).toList();
+      await tester.tap(find.byKey(ValueKey('file-${files.first.name}')));
+      await tester.pumpAndSettle();
+      await _ctrlTap(tester, find.byKey(ValueKey('file-${files.last.name}')));
+      model.decide = (paths) => RemoteDeleteResult(
+        succeeded: [paths.first],
+        failed: [RemoteDeleteFailure(paths.last, 'PermissionDenied', '权限不足')],
+        method: 'exec_then_sftp',
+      );
+      final row = find.byKey(ValueKey('file-${files.first.name}'));
+      await _openMenu(tester, row);
+      await tester.tap(_tool('删除'));
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.text('删除了 1 项，1 项失败（远程命令未删净，已改用逐项删除）'), findsOneWidget);
+      expect(find.text('查看明细'), findsOneWidget);
+      expect(_deleteEvent(), contains('method=exec_then_sftp'));
+      expect(_deleteTool(tester, '正在删除…'), isNull);
+      await tester.tap(find.text('查看明细'));
+      await tester.pumpAndSettle();
+      expect(find.text('权限不足'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+    },
+  );
 }

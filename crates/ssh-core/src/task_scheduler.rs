@@ -1,5 +1,13 @@
 //! FIFO admission for top-level transfers: one directory consumes one slot.
 //! No SSH ownership, reconnection, priorities or per-file task splitting.
+//!
+//! The scheduler knows no pause: a caller that wants a waiting task not to
+//! start cancels the token it passed to [`Admission::enter`]. The biased
+//! select then fails with `Cancelled` even when the ticket was granted in
+//! the meantime, and dropping the admission removes the ticket from the
+//! FIFO, so no slot freed later can start that task. A running task is
+//! paused the same way; its permit goes with the worker, and the release
+//! hands the slot only to tickets still queued.
 use parking_lot::Mutex;
 use std::{
     collections::{HashMap, VecDeque},
@@ -219,5 +227,71 @@ mod tests {
         assert_eq!(scheduler.counts().active, 0);
         assert!(scheduler.set_limit(0).is_err());
         assert!(TaskScheduler::new(33).is_err());
+    }
+    #[tokio::test]
+    async fn a_paused_waiter_leaves_the_fifo_and_no_later_slot_starts_it() {
+        // "Pause all" reaches the tasks waiting for a slot the same way as
+        // the running ones: the caller cancels the token `enter` waits on.
+        // The admission fails with Cancelled and, on drop, removes its
+        // ticket, so the slot the running task frees afterwards goes to
+        // nobody — the paused waiter is never started by the scheduler.
+        let scheduler = TaskScheduler::new(1).unwrap();
+        let stop = CancellationToken::new();
+        let running = scheduler.enqueue().enter(&stop).await.unwrap();
+        let pause = CancellationToken::new();
+        let waiting = scheduler.enqueue();
+        let mut waiting = Box::pin(waiting.enter(&pause));
+        assert!(
+            timeout(Duration::from_millis(10), &mut waiting)
+                .await
+                .is_err()
+        );
+        pause.cancel();
+        assert!(matches!(waiting.await, Err(AdmissionError::Cancelled)));
+        assert_eq!(
+            scheduler.counts(),
+            SchedulerCounts {
+                limit: 1,
+                active: 1,
+                waiting: 0
+            }
+        );
+        assert!(scheduler.0.lock().queue.is_empty());
+        drop(running);
+        assert_eq!(
+            scheduler.counts(),
+            SchedulerCounts {
+                limit: 1,
+                active: 0,
+                waiting: 0
+            }
+        );
+        // The paused ticket neither kept the slot nor waits ahead in the
+        // queue: the next admission is granted at once.
+        let next = scheduler.enqueue().enter(&stop).await.unwrap();
+        assert_eq!(scheduler.counts().active, 1);
+        drop(next);
+        assert_eq!(scheduler.counts().active, 0);
+    }
+    #[tokio::test]
+    async fn a_grant_racing_the_pause_still_ends_cancelled() {
+        // A waiter paused at the very moment its slot opens: the stop branch
+        // of the biased select wins, so the task never sees its permit.
+        let scheduler = TaskScheduler::new(1).unwrap();
+        let stop = CancellationToken::new();
+        let running = scheduler.enqueue().enter(&stop).await.unwrap();
+        let pause = CancellationToken::new();
+        let waiting = scheduler.enqueue();
+        let mut waiting = Box::pin(waiting.enter(&pause));
+        assert!(
+            timeout(Duration::from_millis(10), &mut waiting)
+                .await
+                .is_err()
+        );
+        drop(running);
+        pause.cancel();
+        assert!(matches!(waiting.await, Err(AdmissionError::Cancelled)));
+        assert_eq!(scheduler.counts().active, 0);
+        assert_eq!(scheduler.counts().waiting, 0);
     }
 }

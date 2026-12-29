@@ -11,7 +11,10 @@
 // The gesture (startDrag reply) and the delivery (finished) are separate: the
 // data object outlives DoDragDrop because Explorer pulls CFSTR_FILECONTENTS
 // from its copy thread after Drop returned. Diagnostics go native→Dart as
-// fixed stage words plus numbers (`diagnostic`), never paths or names.
+// fixed stage words plus numbers (`diagnostic`), never paths or names; every
+// native stage and every Dart decision (`trace`) is also written to the
+// Windows debug output with OutputDebugStringW, so the call order of one
+// drag is readable with DebugView even when the launch's run log is lost.
 // [UNVERIFIED native/platform] authored on Linux; needs a Windows 11 machine.
 class ExplorerExportBridge {
  public:

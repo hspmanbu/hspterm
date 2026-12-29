@@ -3154,6 +3154,7 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
                   failure.reasonText,
                 ),
             ]),
+            method: batch.method,
           );
         },
         affectedDirectories: affected,

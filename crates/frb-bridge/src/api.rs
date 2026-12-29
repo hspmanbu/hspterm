@@ -160,6 +160,11 @@ struct Entry {
     agents: Arc<crate::agents::AgentRegistry>,
     inspection: crate::inspection::Registry,
     sftp: tokio::sync::Mutex<Option<(u64, Arc<hspterm_ssh_core::SftpSession>)>>,
+    /// A batched delete's `rm -rf` exec overran its deadline on this
+    /// transport: later deletes skip straight to the SFTP walk instead of
+    /// paying the deadline again. Cleared by a successful exec or a new
+    /// transport (the SFTP cache reset below).
+    remove_exec_stalled: AtomicBool,
     directories: crate::directories::DirectoryListings,
     file_searches: crate::directories::DirectoryListings,
     visible: AtomicBool,
@@ -541,6 +546,7 @@ pub async fn create_terminal(columns: u16, rows: u16, history_lines: u32) -> Res
         let entry = Arc::new(Entry {
             session: Arc::new(session),
             sftp: tokio::sync::Mutex::new(None),
+            remove_exec_stalled: AtomicBool::new(false),
             directories: crate::directories::DirectoryListings::default(),
             file_searches: crate::directories::DirectoryListings::default(),
             transfer_target: Mutex::new(None),
@@ -3880,6 +3886,8 @@ pub async fn disconnect_terminal(id: u32) -> Result<()> {
         .await;
         e.transfer_closing.store(false, Ordering::Release);
         e.sftp.lock().await.take();
+        // A new transport gets a fresh chance at the server-side delete.
+        e.remove_exec_stalled.store(false, Ordering::Release);
         disconnected?;
         agent_revoked?;
         agent_operations?;
@@ -5625,11 +5633,16 @@ pub struct SftpRemoveFailure {
 }
 /// One batched delete result: every entry actually removed (including tree
 /// children and already-absent paths) and every refusal, so a partial
-/// completion is explicit data instead of an all-or-nothing error.
+/// completion is explicit data instead of an all-or-nothing error. `method`
+/// names the engine that did the work — `exec` (one server-side `rm -rf`,
+/// verified), `exec_then_sftp` (the command ran but left roots behind), `sftp`
+/// (the per-entry walk; the exec path was unavailable, busy or skipped) or
+/// empty when nothing ran — so the UI can say when a delete took the slow path.
 #[derive(Clone)]
 pub struct SftpRemoveBatchOutcome {
     pub succeeded: Vec<String>,
     pub failed: Vec<SftpRemoveFailure>,
+    pub method: String,
 }
 
 pub async fn sftp_remove(
@@ -5641,14 +5654,8 @@ pub async fn sftp_remove(
     /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
     let outcome: Result<_> = crate::public_errors::guard(async move {
         validate_remote_path(&path)?;
-        if ["/", ".", ".."].contains(&path.as_str()) {
-            bail!("不能删除根目录或当前目录入口");
-        }
+        let root = crate::remove_tree::admit_root(&path)?;
         let remote = remote_sftp(id, expected_generation).await?;
-        let root = path.trim_end_matches('/').to_owned();
-        if root.is_empty() {
-            bail!("不能删除根目录");
-        }
         let mut outcome = crate::remove_tree::RemoveOutcome::default();
         let mut budget = crate::remove_tree::REMOVE_MAX_ENTRIES;
         if crate::remove_tree::remove_lossy(&root) {
@@ -5682,6 +5689,10 @@ pub async fn sftp_remove(
 
 /// One batched multi-select delete: admission validates every path before any
 /// deletion, then per-entry errors accumulate instead of aborting siblings.
+/// The batch is one server-side `rm -rf --` on the session's exec channel
+/// when every path is exec-ready and the inspector is available; otherwise,
+/// or when the command is refused or leaves roots behind, the per-entry
+/// SFTP walk finishes the work and the outcome says so.
 pub async fn sftp_remove_batch(
     id: u32,
     paths: Vec<String>,
@@ -5698,15 +5709,28 @@ pub async fn sftp_remove_batch(
         let mut roots = Vec::with_capacity(paths.len());
         for path in paths {
             validate_remote_path(&path)?;
-            let root = path.trim_end_matches('/').to_owned();
-            ensure!(
-                !root.is_empty() && ![".", ".."].contains(&root.as_str()),
-                "不能删除根目录或当前目录入口"
-            );
-            roots.push(root);
+            roots.push(crate::remove_tree::admit_root(&path)?);
         }
+        let e = entry(id)?;
         let remote = remote_sftp(id, expected_generation).await?;
-        crate::remove_tree::remove_remote_paths(&remote, roots, true).await
+        let generation = e.session.status().generation;
+        // The exec channel is an optimization with a bounded fallback: an
+        // inspector the session cannot provide (closing, degraded Root)
+        // sends the batch down the SFTP walk instead of failing it.
+        let exec = match e.session.inspector_for(generation).await {
+            Ok(inspector) => {
+                // Fires when this transport's Root retires (close, reconnect):
+                // the exec and its channel-open abandon at once.
+                let cancel = inspector.transport_cancel();
+                Some(crate::remove_tree::RemoveExec {
+                    inspector,
+                    cancel,
+                    stalled: &e.remove_exec_stalled,
+                })
+            }
+            Err(_) => None,
+        };
+        crate::remove_tree::remove_remote_paths(&remote, roots, true, exec, id, generation).await
     })
     .await;
     crate::public_errors::finish(outcome)

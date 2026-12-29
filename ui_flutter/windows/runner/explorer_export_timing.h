@@ -12,7 +12,7 @@
 // drop, returns from IDropTarget::Drop and pulls CFSTR_FILECONTENTS streams
 // afterwards from its copy engine, so the delivery ends when the shell says
 // so (IDataObjectAsyncCapability::EndOperation), or lets go (releases the
-// data object and every IStream), or stays silent past a bounded wait.
+// data object and every IStream), or stayed silent past a bounded wait.
 namespace hspterm {
 
 // Explorer accepted the drop but never asked for a single stream: that long
@@ -27,13 +27,18 @@ constexpr uint32_t kSettleMs = 1 * 1000;
 
 enum class DeliveryEnd : uint8_t {
   NotYet,
-  // IDataObjectAsyncCapability::EndOperation: the shell finished (or
-  // aborted) its copy and will not touch the object again.
+  // IDataObjectAsyncCapability::EndOperation, or every descriptor read to
+  // EOF and the shell reported the effect it performed: the shell finished
+  // (or aborted) its copy and will not touch the object again.
   ExplorerDone,
   // Nobody but this process holds the data object and no stream is open.
   ExplorerReleased,
   // The application asked to stop (queue cancel, exit).
   Cancelled,
+  // Dropped, then the shell reported DROPEFFECT_NONE through
+  // CFSTR_PERFORMEDDROPEFFECT: it aborted its own copy (its dialog was
+  // cancelled, or the copy failed) and will read nothing more.
+  ExplorerAborted,
   // Dropped, but the shell never requested a stream before the bound.
   NoPullTimeout,
   // Streams were handed out, then nothing happened before the bound.
@@ -50,6 +55,7 @@ inline const char* Name(DeliveryEnd end) {
     case DeliveryEnd::ExplorerDone: return "ExplorerDone";
     case DeliveryEnd::ExplorerReleased: return "ExplorerReleased";
     case DeliveryEnd::Cancelled: return "Cancelled";
+    case DeliveryEnd::ExplorerAborted: return "ExplorerAborted";
     case DeliveryEnd::NoPullTimeout: return "NoPullTimeout";
     case DeliveryEnd::IdleTimeout: return "IdleTimeout";
   }
@@ -62,6 +68,11 @@ struct DeliveryFacts {
   bool drag_returned = false;     // DoDragDrop returned
   bool end_operation = false;     // the shell signalled EndOperation
   bool cancel_requested = false;  // the application asked to stop
+  // The shell accepted the drop and later set CFSTR_PERFORMEDDROPEFFECT to
+  // DROPEFFECT_NONE: its copy is over and nothing more will be read.
+  bool shell_aborted = false;
+  bool all_delivered = false;     // every descriptor reached EOF at least once
+  bool performed_reported = false;  // the shell set CFSTR_PERFORMEDDROPEFFECT
   int live_streams = 0;           // IStream objects the shell still holds
   int active_reads = 0;           // IStream::Read calls being served now
   int external_refs = 0;          // data object references held by others
@@ -77,10 +88,21 @@ inline DeliveryEnd DecideDeliveryEnd(const DeliveryFacts& f) {
   // An explicit stop waits for the Read being served (its bytes are already
   // on the wire) and nothing else.
   if (f.cancel_requested) return f.active_reads > 0 ? DeliveryEnd::NotYet : DeliveryEnd::Cancelled;
+  // The shell's own abort (performed effect NONE) ends it the same way: no
+  // read follows it, so waiting for a release or EndOperation only delays
+  // the queue's final state.
+  if (f.shell_aborted) return f.active_reads > 0 ? DeliveryEnd::NotYet : DeliveryEnd::ExplorerAborted;
   if (f.active_reads > 0) return DeliveryEnd::NotYet;
   const uint32_t since_return = f.now_ms - f.returned_at_ms;
   const uint32_t idle = f.now_ms - f.last_activity_ms;
   if (since_return < kSettleMs) return DeliveryEnd::NotYet;
+  // Every byte was pulled, no stream is open and the shell said what it did:
+  // the copy is over even if the shell keeps the object referenced without
+  // ever calling EndOperation (then the idle bound would keep the queue
+  // "delivering" for two minutes).
+  if (f.live_streams == 0 && f.streams_opened > 0 && f.all_delivered && f.performed_reported) {
+    return DeliveryEnd::ExplorerDone;
+  }
   if (f.live_streams > 0) {
     return idle >= kIdleTimeoutMs ? DeliveryEnd::IdleTimeout : DeliveryEnd::NotYet;
   }

@@ -13662,9 +13662,11 @@ impl SseDecode for crate::api::SftpRemoveBatchOutcome {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_succeeded = <Vec<String>>::sse_decode(deserializer);
         let mut var_failed = <Vec<crate::api::SftpRemoveFailure>>::sse_decode(deserializer);
+        let mut var_method = <String>::sse_decode(deserializer);
         return crate::api::SftpRemoveBatchOutcome {
             succeeded: var_succeeded,
             failed: var_failed,
+            method: var_method,
         };
     }
 }
@@ -16078,6 +16080,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::SftpRemoveBatchOutcome {
         [
             self.succeeded.into_into_dart().into_dart(),
             self.failed.into_into_dart().into_dart(),
+            self.method.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -17899,6 +17902,7 @@ impl SseEncode for crate::api::SftpRemoveBatchOutcome {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <Vec<String>>::sse_encode(self.succeeded, serializer);
         <Vec<crate::api::SftpRemoveFailure>>::sse_encode(self.failed, serializer);
+        <String>::sse_encode(self.method, serializer);
     }
 }
 

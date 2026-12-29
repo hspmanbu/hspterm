@@ -22,8 +22,17 @@
 // its copy engine (IDataObjectAsyncCapability lets it say so). The data
 // object therefore outlives DoDragDrop, every IStream opens its source lazily
 // on the first Read, and the delivery is final (on_finished) only when the
-// shell signalled EndOperation, or released the data object and every
-// stream, or stayed silent past the bounds in explorer_export_timing.h.
+// shell signalled EndOperation (or read everything and reported its effect),
+// or explicitly aborted through CFSTR_PERFORMEDDROPEFFECT=NONE, or released
+// the data object and every stream, or stayed silent past the bounds in
+// explorer_export_timing.h.
+//
+// Two contract details that decided whether Explorer ever pulled a byte:
+// - STGMEDIUM payload members alias (one union): after assigning the real
+//   member nothing else may be assigned, or the shell receives NULL with
+//   S_OK (static_assert in the .cpp).
+// - IStream::Read returns S_FALSE only at EOF, never for a short read at
+//   the chunk boundary; CopyTo is implemented (not E_NOTIMPL).
 // [UNVERIFIED native/platform] authored and syntax-checked on Linux only;
 // Windows 11 drag/drop behaviour still needs a real machine.
 namespace hspterm {

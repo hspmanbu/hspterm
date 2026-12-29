@@ -128,20 +128,39 @@ typedef ExplorerDragStarter = Future<ExplorerDragSession> Function({
 });
 
 class _Task {
-  const _Task(this.id, this.name, this.folder);
+  _Task(this.id, this.name, this.folder, this.bytes);
   final String id, name;
   final bool folder;
+
+  /// Size the client knew at selection time (null: unknown). Only plain
+  /// files with a known size can be offered to the shell without first
+  /// waiting for the engine's remote scan.
+  final int? bytes;
+  bool delivered = false;
+  Future<void>? resolving, delivering;
 }
 
 class _Entry {
-  const _Entry(this.task, this.descriptor);
+  _Entry(this.task, this.descriptor, {this.node = -1});
   final _Task task;
   final ExplorerExportEntry descriptor;
+
+  /// Engine plan node for `open`; -1 until the lazy inventory resolved it.
+  int node;
 }
 
 /// One gesture: one task per selected root, one native data object for all of
 /// them. Shell requests map to engine streams; the end report finalizes every
 /// task from the engine's own byte accounting, never from the drop effect.
+///
+/// Two hand-off modes. With a directory (or an unknown size) in the
+/// selection the descriptors must come from the engine's remote scan, so the
+/// native gesture waits for it (`prepare`). Plain files with a known size are
+/// fully described by the client already: the gesture starts at once and the
+/// engine registration (inventory + delivery + open) happens on the shell's
+/// first pull, inside the native stream's bounded first Read. That removes
+/// the SFTP round trips between the pointer leaving the window and
+/// DoDragDrop — the seconds during which Explorer shows no "copy" cursor.
 class ExplorerExportDelivery implements ExplorerDragSource {
   ExplorerExportDelivery(
     this.backend, {
@@ -152,8 +171,13 @@ class ExplorerExportDelivery implements ExplorerDragSource {
   final _tasks = <_Task>[];
   final entries = <_Entry>[];
   final _rust = <int, String>{};
-  bool _prepared = false, _ended = false;
+  final _reads = <int, int>{};
+  bool _prepared = false, _ended = false, _lazy = false;
   ExplorerDragSession? _session;
+
+  /// True when the descriptors were offered from the client (plain files with
+  /// a known size) and the engine registration is deferred to the first pull.
+  bool get lazy => _lazy;
 
   Future<void> add({
     required int id,
@@ -161,6 +185,7 @@ class ExplorerExportDelivery implements ExplorerDragSource {
     required String path,
     required String name,
     required bool folder,
+    int? bytes,
   }) async {
     final task = await backend.begin(
       id: id,
@@ -169,13 +194,46 @@ class ExplorerExportDelivery implements ExplorerDragSource {
       name: name,
       folder: folder,
     );
-    _tasks.add(_Task(task, name, folder));
+    _tasks.add(_Task(task, name, folder, bytes));
   }
 
   /// Enumerates descriptors only; large trees keep the pointer held.
+  ///
+  /// Fast hand-off: when every root is a plain file with a known size, the
+  /// descriptors are the client's own (validated names, no duplicates) and
+  /// no remote round trip precedes the gesture; the engine inventory is
+  /// cross-checked on the first pull ([open]). Otherwise the recursive scan
+  /// runs to completion here, as before.
   Future<void> prepare() async {
     if (_tasks.isEmpty || _tasks.length > 128) {
       throw StateError('请选择1–128个文件或目录');
+    }
+    final roots = <String>{};
+    for (final task in _tasks) {
+      validateExplorerExportName(task.name);
+      if (!roots.add(task.name.toUpperCase())) {
+        throw StateError('所选名称在Windows中重复');
+      }
+    }
+    if (_tasks.every(
+      (task) => !task.folder && task.bytes != null && task.bytes! >= 0,
+    )) {
+      for (final task in _tasks) {
+        entries.add(
+          _Entry(
+            task,
+            ExplorerExportEntry(
+              node: -1,
+              name: task.name,
+              directory: false,
+              bytes: task.bytes!,
+            ),
+          ),
+        );
+      }
+      _lazy = true;
+      _prepared = true;
+      return;
     }
     final seen = <String>{};
     for (final task in _tasks) {
@@ -196,7 +254,7 @@ class ExplorerExportDelivery implements ExplorerDragSource {
         if (!seen.add(item.name.toUpperCase())) {
           throw StateError('所选名称在Windows中重复');
         }
-        entries.add(_Entry(task, item));
+        entries.add(_Entry(task, item, node: item.node));
       }
     }
     if (entries.length > explorerExportMaxEntries) {
@@ -215,13 +273,78 @@ class ExplorerExportDelivery implements ExplorerDragSource {
   ];
 
   /// Runs the native gesture; returns when it ended. The session's `finished`
-  /// later carries the shell's report for [end].
+  /// later carries the shell's report for [end]. The engine's delivery phase
+  /// starts before the gesture for scanned trees and on the first pull for
+  /// the fast hand-off (the engine requires the scan first).
   Future<ExplorerDragSession> start() async {
     if (!_prepared || _session != null) throw StateError('拖出尚未准备好或已经开始');
-    for (final task in _tasks) {
-      await backend.deliver(task.id);
+    if (!_lazy) {
+      for (final task in _tasks) {
+        await _deliver(task);
+      }
     }
     return _session = await startDrag(files: files, source: this);
+  }
+
+  /// Fast hand-off: resolves the engine's plan node for a client-described
+  /// entry on its first pull. The engine's inventory must agree with what the
+  /// shell was offered (name, type and size): a file that changed since the
+  /// listing is refused, never served truncated. One attempt per task:
+  /// concurrent pulls share it, and a refusal stays a refusal.
+  Future<void> _resolve(_Entry entry) async {
+    if (entry.node >= 0) return;
+    final task = entry.task;
+    await (task.resolving ??= () async {
+      final items = await backend.inventory(task.id);
+      final item = items.length == 1 ? items.single : null;
+      if (item == null ||
+          item.directory ||
+          item.name != entry.descriptor.name) {
+        ExplorerDragHost.trace(
+          ExplorerDragTrace(
+            stage: 'pull_source_changed',
+            stream: items.length,
+            bytes: item?.bytes ?? -1,
+            isFailed: true,
+          ),
+        );
+        throw StateError('拖出源类型已改变，请刷新后重新选择');
+      }
+      if (item.bytes != entry.descriptor.bytes) {
+        ExplorerDragHost.trace(
+          ExplorerDragTrace(
+            stage: 'pull_source_resized',
+            stream: items.length,
+            bytes: entry.descriptor.bytes,
+            count: item.bytes,
+            isFailed: true,
+          ),
+        );
+        throw StateError('源文件在拖出前已改变，请刷新列表后重新拖出');
+      }
+      entry.node = item.node;
+      ExplorerDragHost.trace(
+        ExplorerDragTrace(
+          stage: 'pull_resolved',
+          stream: item.node,
+          bytes: item.bytes,
+        ),
+      );
+    }());
+  }
+
+  /// One delivery phase per task: concurrent pulls share it, a failure lets
+  /// a later pull or the end report try once more.
+  Future<void> _deliver(_Task task) async {
+    if (task.delivered) return;
+    final pending = task.delivering ??= backend.deliver(task.id);
+    try {
+      await pending;
+      task.delivered = true;
+    } catch (_) {
+      if (identical(task.delivering, pending)) task.delivering = null;
+      rethrow;
+    }
   }
 
   @override
@@ -231,12 +354,37 @@ class ExplorerExportDelivery implements ExplorerDragSource {
     }
     final entry = entries[index];
     if (entry.descriptor.directory) throw StateError('目录不提供数据流');
-    final id = await backend.open(entry.task.id, entry.descriptor.node);
-    if (_ended) {
-      await backend.close(id).catchError((Object _) {});
-      throw StateError('Explorer数据流已结束');
+    final watch = Stopwatch()..start();
+    try {
+      await _resolve(entry);
+      await _deliver(entry.task);
+      final id = await backend.open(entry.task.id, entry.node);
+      if (_ended) {
+        await backend.close(id).catchError((Object _) {});
+        throw StateError('Explorer数据流已结束');
+      }
+      _rust[stream] = id;
+      ExplorerDragHost.trace(
+        ExplorerDragTrace(
+          stage: 'pull_opened',
+          index: index,
+          stream: stream,
+          durationMs: watch.elapsedMilliseconds,
+          bytes: entry.descriptor.bytes,
+        ),
+      );
+    } catch (_) {
+      ExplorerDragHost.trace(
+        ExplorerDragTrace(
+          stage: 'pull_open_failed',
+          index: index,
+          stream: stream,
+          durationMs: watch.elapsedMilliseconds,
+          isFailed: true,
+        ),
+      );
+      rethrow;
     }
-    _rust[stream] = id;
   }
 
   @override
@@ -244,7 +392,40 @@ class ExplorerExportDelivery implements ExplorerDragSource {
     final id = _rust[stream];
     if (id == null || _ended) throw StateError('Explorer数据流已结束');
     if (offset < 0 || length <= 0) throw StateError('Explorer读取请求无效');
-    return backend.read(id, offset, length.clamp(1, explorerExportChunk));
+    final watch = Stopwatch()..start();
+    try {
+      final bytes = await backend.read(
+        id,
+        offset,
+        length.clamp(1, explorerExportChunk),
+      );
+      final calls = _reads[stream] = (_reads[stream] ?? 0) + 1;
+      // First pull and then every 64 reads (4 MiB): latency and offset.
+      if (calls % 64 == 1) {
+        ExplorerDragHost.trace(
+          ExplorerDragTrace(
+            stage: 'pull_read',
+            stream: stream,
+            durationMs: watch.elapsedMilliseconds,
+            bytes: offset + bytes.length,
+            count: calls,
+          ),
+        );
+      }
+      return bytes;
+    } catch (_) {
+      ExplorerDragHost.trace(
+        ExplorerDragTrace(
+          stage: 'pull_read_failed',
+          stream: stream,
+          durationMs: watch.elapsedMilliseconds,
+          bytes: offset,
+          count: (_reads[stream] ?? 0) + 1,
+          isFailed: true,
+        ),
+      );
+      rethrow;
+    }
   }
 
   @override
@@ -253,6 +434,33 @@ class ExplorerExportDelivery implements ExplorerDragSource {
     if (id != null) {
       unawaited(backend.close(id).catchError((Object _) {}));
     }
+  }
+
+  /// How the delivery ended, as one fixed stage word. `dropped` plus an
+  /// untaken pull (no stream ever requested) is distinguished from a gesture
+  /// the user cancelled (never dropped) and from a delivery the queue
+  /// stopped: the three look identical in the queue ("cancelled") but have
+  /// different causes.
+  static ({String stage, bool failed}) endStage(ExplorerDragReport report) {
+    if (report.errors > 0) return (stage: 'end_read_failed', failed: true);
+    return switch (report.end) {
+      ExplorerDragEnd.explorerDone => (
+        stage: 'end_explorer_done',
+        failed: false,
+      ),
+      ExplorerDragEnd.explorerReleased => (
+        stage: 'end_released',
+        failed: false,
+      ),
+      ExplorerDragEnd.explorerAborted => (stage: 'end_aborted', failed: true),
+      ExplorerDragEnd.noPullTimeout => (stage: 'end_no_pull', failed: true),
+      ExplorerDragEnd.idleTimeout => (stage: 'end_idle', failed: true),
+      ExplorerDragEnd.cancelled =>
+        report.dropped
+            ? (stage: 'end_cancelled', failed: false)
+            : (stage: 'end_not_dropped', failed: false),
+      ExplorerDragEnd.notYet => (stage: 'end_unfinished', failed: true),
+    };
   }
 
   /// The shell let go. Final state is decided by the engine from delivered
@@ -265,6 +473,20 @@ class ExplorerExportDelivery implements ExplorerDragSource {
   /// changes nothing here: the engine's byte accounting names the real state.
   Future<void> end(ExplorerDragReport report) async {
     _ended = true;
+    final ended = endStage(report);
+    ExplorerDragHost.trace(
+      ExplorerDragTrace(
+        stage: ended.stage,
+        stream: report.streams,
+        hr: report.endHr,
+        ms: report.firstReadMs,
+        durationMs: report.totalMs,
+        bytes: report.delivered.fold(0, (sum, bytes) => sum + bytes),
+        count: report.readCalls,
+        effect: report.effect,
+        isFailed: ended.failed,
+      ),
+    );
     final outcome = report.errors > 0
         ? 'failed'
         : report.dropped &&
@@ -275,23 +497,39 @@ class ExplorerExportDelivery implements ExplorerDragSource {
     final error = report.errors > 0
         ? '资源管理器未能完整读取数据（${report.errors} 次读取失败）；请在资源管理器窗口查看错误'
         : null;
-    ExplorerDragHost.trace(
-      ExplorerDragTrace(
-        stage: 'delivery_end',
-        stream: report.streams,
-        hr: report.endHr,
-        ms: report.firstReadMs,
-        durationMs: report.totalMs,
-        bytes: report.delivered.fold(0, (sum, bytes) => sum + bytes),
-        count: report.readCalls,
-        effect: report.effect,
-      ),
-    );
+    // Fast hand-off, drop accepted, nothing pulled: register the delivery
+    // now so the engine records the task as unread ("未请求数据流") exactly
+    // like the scanned path, instead of silently dropping it.
+    if (_lazy &&
+        report.dropped &&
+        report.streams == 0 &&
+        report.end != ExplorerDragEnd.cancelled) {
+      for (final entry in entries) {
+        try {
+          await _resolve(entry);
+          await _deliver(entry.task);
+        } catch (_) {
+          ExplorerDragHost.trace(
+            const ExplorerDragTrace(
+              stage: 'end_register_failed',
+              isFailed: true,
+            ),
+          );
+        }
+      }
+    }
     Object? failure;
     for (final task in _tasks) {
       try {
         await backend.finish(task.id, outcome: outcome, error: error);
       } catch (error) {
+        ExplorerDragHost.trace(
+          ExplorerDragTrace(
+            stage: 'end_finish_failed',
+            count: _tasks.indexOf(task),
+            isFailed: true,
+          ),
+        );
         failure ??= error;
       }
     }
@@ -305,6 +543,13 @@ class ExplorerExportDelivery implements ExplorerDragSource {
   /// Explicit stop from the queue or exit: engine tasks end now, in-flight
   /// native reads fail, and a gesture still in progress is cancelled.
   Future<void> cancel() async {
+    ExplorerDragHost.trace(
+      ExplorerDragTrace(
+        stage: 'app_cancel',
+        count: _tasks.length,
+        isFailed: false,
+      ),
+    );
     Object? failure;
     for (final task in _tasks) {
       try {
@@ -388,12 +633,16 @@ class _ExportGesture {
 }
 
 /// The primary pointer captured at mouse-down (mirrors the handoff's own
-/// lease) so preparation can start on the first drag-like move.
+/// lease) so preparation can start on the first drag-like move. The watch
+/// stamps every stage of this gesture from the press, which is where the
+/// user perceives the delay before Explorer shows "copy".
 class _Pressed {
-  _Pressed(this.pointer, this.origin, this.gesture);
+  _Pressed(this.pointer, this.origin, this.gesture)
+    : watch = Stopwatch()..start();
   final int pointer;
   final Offset origin;
   final _ExportGesture gesture;
+  final Stopwatch watch;
   bool preparing = false;
 }
 
@@ -410,6 +659,9 @@ class _ExplorerExportDragState extends State<ExplorerExportDrag> {
     if (!(widget.canCapture?.call() ?? false)) return null;
     final gesture = _ExportGesture(lease, widget.source, _selection());
     _pressed = _Pressed(lease.pointer, lease.origin, gesture);
+    ExplorerDragHost.trace(
+      ExplorerDragTrace(stage: 'captured', count: gesture.files.length),
+    );
     return gesture;
   }
 
@@ -431,12 +683,21 @@ class _ExplorerExportDragState extends State<ExplorerExportDrag> {
     if (pressed == null ||
         pressed.preparing ||
         pressed.pointer != event.pointer ||
-        (event.position - pressed.origin).distance < kTouchSlop) {
+        (event.position - pressed.origin).distance <
+            (event.kind == PointerDeviceKind.mouse
+                ? kPrecisePointerHitSlop
+                : kTouchSlop)) {
       return;
     }
     pressed.preparing = true;
     final gesture = pressed.gesture;
     if (gesture.lease.released || gesture.lease.handedOff) return;
+    ExplorerDragHost.trace(
+      ExplorerDragTrace(
+        stage: 'prepare_started',
+        ms: pressed.watch.elapsedMilliseconds,
+      ),
+    );
     final preparation = _prepare(gesture);
     // Errors surface when the pointer leaves (or are dropped with the
     // gesture); this keeps the future observed in the meantime.
@@ -467,15 +728,18 @@ class _ExplorerExportDragState extends State<ExplorerExportDrag> {
           path: file.id,
           name: file.name,
           folder: file.folder,
+          bytes: file.byteSize,
         );
       }
       _check(gesture);
       await delivery.prepare();
       // Everything Explorer may ask during the hover is known now: no Dart
-      // round trip happens between DoDragDrop starting and the drop.
+      // round trip happens between DoDragDrop starting and the drop. With
+      // plain files the descriptors are the client's own (`prepared_fast`,
+      // no remote wait); a tree needed the engine's scan (`prepared`).
       ExplorerDragHost.trace(
         ExplorerDragTrace(
-          stage: 'prepared',
+          stage: delivery.lazy ? 'prepared_fast' : 'prepared',
           durationMs: watch.elapsedMilliseconds,
           bytes: delivery.files.fold(0, (sum, file) => sum + file.bytes),
           count: gesture.files.length,
@@ -489,6 +753,7 @@ class _ExplorerExportDragState extends State<ExplorerExportDrag> {
   /// task that never started delivering) rather than left "waiting".
   Future<void> _discard(_ExportGesture gesture) async {
     gesture.discarded = true;
+    ExplorerDragHost.trace(const ExplorerDragTrace(stage: 'discarded'));
     final delivery = gesture.delivery;
     if (delivery == null) return;
     try {
@@ -496,6 +761,24 @@ class _ExplorerExportDragState extends State<ExplorerExportDrag> {
     } catch (_) {}
     if (gesture.lease.handedOff) return;
     await delivery.abandon().catchError((Object _) {});
+  }
+
+  /// Why the gesture can no longer be exported, as a fixed number for the
+  /// trace: 1 lease released, 2 closing, 3 session gone, 4 disconnected,
+  /// 5 generation changed, 6 selection changed.
+  int _checkFailure(_ExportGesture gesture) {
+    final model = widget.model;
+    final source = gesture.source;
+    if (gesture.lease.released) return 1;
+    if (!mounted || model.isClosing) return 2;
+    if (!model.sessions.contains(source)) return 3;
+    if (!source.controller.connected) return 4;
+    if (gesture.nativeId == null ||
+        source.controller.id != gesture.nativeId ||
+        source.controller.generation != gesture.generation) {
+      return 5;
+    }
+    return 6;
   }
 
   void _check(_ExportGesture gesture) {
@@ -544,9 +827,16 @@ class _ExplorerExportDragState extends State<ExplorerExportDrag> {
       if (!ExplorerDragHost.supported) {
         throw StateError('当前平台不支持虚拟文件拖出');
       }
+      ExplorerDragHost.trace(
+        ExplorerDragTrace(
+          stage: 'handoff',
+          count: files.length,
+          bytes: files.where((f) => f.folder).length,
+        ),
+      );
       // Usually already running since the slop; the inventory (SFTP channel
       // open + stat, several round trips) must be complete before DoDragDrop
-      // so the hover never waits on Dart.
+      // so the hover never waits on Dart. Plain files skip it (fast hand-off).
       final preparation = _prepare(gesture);
       try {
         await preparation;
@@ -573,6 +863,9 @@ class _ExplorerExportDragState extends State<ExplorerExportDrag> {
       // DoDragDrop. Delivery survives source-widget disposal.
       GestureBinding.instance.cancelPointer(gesture.lease.pointer);
       final session = await delivery.start();
+      ExplorerDragHost.trace(
+        ExplorerDragTrace(stage: 'gesture_started', count: files.length),
+      );
       unawaited(model.refreshTransfers());
       // The startDrag reply only ends the gesture; Explorer pulls the
       // streams afterwards. `finished` is the delivery's own end.
@@ -598,7 +891,24 @@ class _ExplorerExportDragState extends State<ExplorerExportDrag> {
       if (registered) model.unregisterExplorerExport(gesture.delivery!);
       await gesture.delivery?.abandon().catchError((Object _) {});
       if (error is! ExplorerExportCancelled) {
+        ExplorerDragHost.trace(
+          ExplorerDragTrace(
+            stage: 'export_failed',
+            count: _checkFailure(gesture),
+            isFailed: true,
+          ),
+        );
         model.reportOperation(StateError('无法开始Explorer拖出：$error'));
+      } else {
+        // A cancelled hand-off (button released before the pointer left,
+        // session gone) is a user action, not a failure; the reason code
+        // still tells which check stopped it.
+        ExplorerDragHost.trace(
+          ExplorerDragTrace(
+            stage: 'handoff_cancelled',
+            count: _checkFailure(gesture),
+          ),
+        );
       }
     }
   }

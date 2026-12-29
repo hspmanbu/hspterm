@@ -1413,6 +1413,10 @@ Future<void> sftpRemove({
 
 /// One batched multi-select delete: admission validates every path before any
 /// deletion, then per-entry errors accumulate instead of aborting siblings.
+/// The batch is one server-side `rm -rf --` on the session's exec channel
+/// when every path is exec-ready and the inspector is available; otherwise,
+/// or when the command is refused or leaves roots behind, the per-entry
+/// SFTP walk finishes the work and the outcome says so.
 Future<SftpRemoveBatchOutcome> sftpRemoveBatch({
   required int id,
   required List<String> paths,
@@ -3528,15 +3532,24 @@ class SftpLastDir {
 
 /// One batched delete result: every entry actually removed (including tree
 /// children and already-absent paths) and every refusal, so a partial
-/// completion is explicit data instead of an all-or-nothing error.
+/// completion is explicit data instead of an all-or-nothing error. `method`
+/// names the engine that did the work — `exec` (one server-side `rm -rf`,
+/// verified), `exec_then_sftp` (the command ran but left roots behind), `sftp`
+/// (the per-entry walk; the exec path was unavailable, busy or skipped) or
+/// empty when nothing ran — so the UI can say when a delete took the slow path.
 class SftpRemoveBatchOutcome {
   final List<String> succeeded;
   final List<SftpRemoveFailure> failed;
+  final String method;
 
-  const SftpRemoveBatchOutcome({required this.succeeded, required this.failed});
+  const SftpRemoveBatchOutcome({
+    required this.succeeded,
+    required this.failed,
+    required this.method,
+  });
 
   @override
-  int get hashCode => succeeded.hashCode ^ failed.hashCode;
+  int get hashCode => succeeded.hashCode ^ failed.hashCode ^ method.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -3544,7 +3557,8 @@ class SftpRemoveBatchOutcome {
       other is SftpRemoveBatchOutcome &&
           runtimeType == other.runtimeType &&
           succeeded == other.succeeded &&
-          failed == other.failed;
+          failed == other.failed &&
+          method == other.method;
 }
 
 /// One path the server refused to delete, with its restricted reason code and

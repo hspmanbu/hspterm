@@ -38,6 +38,10 @@ enum ExplorerDragEnd {
   /// The queue or application exit asked to stop.
   cancelled,
 
+  /// Dropped, then the shell set `CFSTR_PERFORMEDDROPEFFECT` to NONE: it
+  /// aborted its own copy (its dialog cancelled, or the copy failed).
+  explorerAborted,
+
   /// Dropped, but no stream was ever requested before the bound.
   noPullTimeout,
 
@@ -49,6 +53,7 @@ enum ExplorerDragEnd {
     'ExplorerDone' => ExplorerDragEnd.explorerDone,
     'ExplorerReleased' => ExplorerDragEnd.explorerReleased,
     'Cancelled' => ExplorerDragEnd.cancelled,
+    'ExplorerAborted' => ExplorerDragEnd.explorerAborted,
     'NoPullTimeout' => ExplorerDragEnd.noPullTimeout,
     'IdleTimeout' => ExplorerDragEnd.idleTimeout,
     _ => ExplorerDragEnd.notYet,
@@ -141,7 +146,7 @@ class ExplorerDragReport {
   }
 }
 
-/// One structured native diagnostic: a fixed stage word plus numbers only.
+/// One structured diagnostic: a fixed stage word plus numbers only.
 /// Never paths, names or payloads; it ends up in the exportable run log.
 class ExplorerDragTrace {
   const ExplorerDragTrace({
@@ -154,14 +159,20 @@ class ExplorerDragTrace {
     this.bytes = 0,
     this.count = 0,
     this.effect = 0,
+    this.isFailed,
   });
   final String stage;
   final int index, stream, hr, ms, durationMs, bytes, count, effect;
 
-  /// Stages that report a failure (HRESULT with the severity bit, or an
-  /// explicit `_failed`/reentered word).
+  /// Dart-side stages name a failure by word alone (no HRESULT): the trace
+  /// says so itself. Native stages leave this null and go by `hr`/the word.
+  final bool? isFailed;
+
+  /// Stages that report a failure (HRESULT with the severity bit, an
+  /// explicit `_failed`/reentered word, or a Dart stage marked failed).
   bool get failed =>
-      stage.endsWith('_failed') || stage.endsWith('reentered') || hr < 0;
+      isFailed ??
+      (stage.endsWith('_failed') || stage.endsWith('reentered') || hr < 0);
 
   static String hex(int hr) =>
       '0x${(hr & 0xffffffff).toRadixString(16).padLeft(8, '0').toUpperCase()}';
@@ -218,7 +229,37 @@ class ExplorerDragHost {
   static void Function(ExplorerDragTrace trace) onTrace = (trace) =>
       logTraceToRunLog(AppRunLog.instance, trace);
 
-  static void trace(ExplorerDragTrace trace) => onTrace(trace);
+  /// Whether Dart-side stages are also mirrored to the runner, which writes
+  /// them to the Windows debug output next to its own, so one drag's whole
+  /// call order (hand-off → DoDragDrop → query/get → read → end) is readable
+  /// live with DebugView even when the run log of that launch never gets
+  /// exported. Off outside Windows (no runner on the other side).
+  @visibleForTesting
+  static bool mirrorToRunner = supported;
+
+  static void trace(ExplorerDragTrace trace) {
+    onTrace(trace);
+    if (mirrorToRunner) unawaited(_mirror(trace));
+  }
+
+  static Future<void> _mirror(ExplorerDragTrace trace) async {
+    try {
+      await channel.invokeMethod<void>('trace', {
+        'stage': trace.stage,
+        'index': trace.index,
+        'stream': trace.stream,
+        'hr': trace.hr,
+        'ms': trace.ms,
+        'durationMs': trace.durationMs,
+        'bytes': trace.bytes,
+        'count': trace.count,
+        'effect': trace.effect,
+      });
+    } catch (_) {
+      // The mirror is best effort: a runner without the handler (older
+      // build) or a closing engine must not break the drag.
+    }
+  }
 
   /// One allowlisted run-log line per trace: `kind=explorer_export`,
   /// `result=<stage>`, plus numbers only (latency, bytes, ids, HRESULT as
@@ -267,6 +308,7 @@ class ExplorerDragHost {
     final active = _ActiveDrag(source);
     _active = active;
     _install();
+    final watch = Stopwatch()..start();
     try {
       final reply = await channel.invokeMethod<Map<Object?, Object?>>(
         'startDrag',
@@ -276,11 +318,30 @@ class ExplorerDragHost {
       );
       final dropped = reply?['dropped'] == true;
       final copied = reply?['copied'] == true;
+      // The gesture reply: how long DoDragDrop ran and what the target
+      // returned. Not the end of the delivery (see `finished`).
+      trace(
+        ExplorerDragTrace(
+          stage: 'gesture_returned',
+          count: files.length,
+          durationMs: watch.elapsedMilliseconds,
+          effect: copied ? 1 : 0,
+          bytes: dropped ? 1 : 0,
+        ),
+      );
       if (!active.gesture.isCompleted) {
         active.gesture.complete((dropped: dropped, copied: copied));
       }
       return ExplorerDragSession(active.finished.future);
     } catch (_) {
+      trace(
+        ExplorerDragTrace(
+          stage: 'gesture_failed',
+          isFailed: true,
+          count: files.length,
+          durationMs: watch.elapsedMilliseconds,
+        ),
+      );
       _release(active);
       rethrow;
     }

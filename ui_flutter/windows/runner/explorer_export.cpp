@@ -28,6 +28,37 @@ constexpr DWORD kReadTimeoutMs = 5 * 60 * 1000;
 constexpr size_t kMaxDescriptors = 32768;
 constexpr size_t kMaxNameUnits = 259;
 
+// Every structured diagnostic also goes to the Windows debug output, so the
+// exact call order (query/get/stream/release/end) can be watched live with
+// DebugView/WinDbg even when the run log of the drag's launch is never
+// exported. Fixed words and numbers only, same as the run log.
+void DebugLine(const std::wstring& line) {
+  OutputDebugStringW((L"[hspterm.explorer_export] " + line + L"\n").c_str());
+}
+std::wstring Hex(HRESULT hr) {
+  // Manual formatting: the CRT format helpers are C4996 errors in this project.
+  const unsigned int bits = static_cast<unsigned int>(hr);
+  std::wstring text = L"0x";
+  for (int shift = 28; shift >= 0; shift -= 4) {
+    text += static_cast<wchar_t>(L"0123456789ABCDEF"[(bits >> shift) & 0xf]);
+  }
+  return text;
+}
+std::wstring Line(const hspterm::VirtualDragTrace& record) {
+  std::wstring line;
+  line += L"stage=";
+  line += std::wstring(record.stage.begin(), record.stage.end());
+  line += L" ms=" + std::to_wstring(record.ms);
+  line += L" durationMs=" + std::to_wstring(record.duration_ms);
+  line += L" index=" + std::to_wstring(record.index);
+  line += L" stream=" + std::to_wstring(record.stream);
+  line += L" hr=" + Hex(record.hr);
+  line += L" bytes=" + std::to_wstring(record.bytes);
+  line += L" count=" + std::to_wstring(record.count);
+  line += L" effect=" + std::to_wstring(record.effect);
+  return line;
+}
+
 const Value* Field(const Map* map, const char* key) {
   if (!map) return nullptr;
   const auto it = map->find(Value(key));
@@ -201,8 +232,11 @@ struct ExplorerExportBridge::Impl {
 
   // Structured diagnostics for the run log: fixed stage words and numbers
   // only (stage, descriptor/stream ids, HRESULT, ms since drag start, step
-  // latency, bytes). Fire and forget; Dart forwards them to AppRunLog.
+  // latency, bytes). Also mirrored to the Windows debug output so the call
+  // order can be followed live. Fire and forget; Dart forwards them to
+  // AppRunLog.
   static void Trace(const std::shared_ptr<Link>& link, const hspterm::VirtualDragTrace& record) {
+    DebugLine(L"native " + Line(record));
     if (!link->alive.load() || !link->channel) return;
     try {
       link->channel->InvokeMethod("diagnostic", std::make_unique<Value>(Map{
@@ -233,6 +267,23 @@ struct ExplorerExportBridge::Impl {
                                       return delivery->finished();
                                     }),
                      deliveries.end());
+    const std::string end(hspterm::Name(report.end));
+    uint64_t total = 0;
+    for (uint64_t bytes : report.delivered) total += bytes;
+    DebugLine(L"finished end=" + std::wstring(end.begin(), end.end()) +
+              L" dropped=" + std::to_wstring(report.dropped ? 1 : 0) +
+              L" effect=" + std::to_wstring(report.effect) +
+              L" errors=" + std::to_wstring(report.errors) +
+              L" streams=" + std::to_wstring(report.streams) +
+              L" reads=" + std::to_wstring(report.read_calls) +
+              L" bytes=" + std::to_wstring(total) +
+              L" async=" + std::to_wstring(report.async_mode ? 1 : 0) +
+              L" endHr=" + Hex(report.end_hr) +
+              L" endEffects=" + std::to_wstring(report.end_effects) +
+              L" gestureMs=" + std::to_wstring(report.gesture_ms) +
+              L" firstAcceptMs=" + std::to_wstring(report.first_accept_ms) +
+              L" firstReadMs=" + std::to_wstring(report.first_read_ms) +
+              L" totalMs=" + std::to_wstring(report.total_ms));
     if (!link->alive.load() || !link->channel) return;
     List delivered;
     for (uint64_t bytes : report.delivered)
@@ -244,7 +295,7 @@ struct ExplorerExportBridge::Impl {
                                       {Value("effect"), Value(static_cast<int32_t>(report.effect))},
                                       {Value("errors"), Value(static_cast<int32_t>(report.errors))},
                                       {Value("delivered"), Value(std::move(delivered))},
-                                      {Value("end"), Value(std::string(hspterm::Name(report.end)))},
+                                      {Value("end"), Value(end)},
                                       {Value("allDelivered"), Value(report.all_delivered)},
                                       {Value("asyncMode"), Value(report.async_mode)},
                                       {Value("endHr"), Value(static_cast<int32_t>(report.end_hr))},
@@ -295,10 +346,36 @@ struct ExplorerExportBridge::Impl {
     return true;
   }
 
+  // A Dart-side decision (hand-off, preparation, discard, end) mirrored to
+  // the Windows debug output so native and Dart stages interleave in call
+  // order. Same fixed words and numbers as `diagnostic`; nothing to answer.
+  static void DartTrace(const Map* map) {
+    hspterm::VirtualDragTrace record;
+    record.stage = Text(map, "stage") ? *Text(map, "stage") : "unknown";
+    int64_t number = 0;
+    if (Number(Field(map, "index"), number)) record.index = static_cast<int32_t>(number);
+    if (Number(Field(map, "stream"), number)) record.stream = static_cast<uint32_t>(number);
+    if (Number(Field(map, "hr"), number)) record.hr = static_cast<HRESULT>(number);
+    if (Number(Field(map, "ms"), number)) record.ms = static_cast<DWORD>(number);
+    if (Number(Field(map, "durationMs"), number)) record.duration_ms = static_cast<DWORD>(number);
+    if (Number(Field(map, "bytes"), number)) record.bytes = static_cast<uint64_t>(number);
+    if (Number(Field(map, "count"), number)) record.count = static_cast<uint32_t>(number);
+    if (Number(Field(map, "effect"), number)) record.effect = static_cast<DWORD>(number);
+    DebugLine(L"dart " + Line(record));
+  }
+
   static void Handle(const std::shared_ptr<Link>& link, const flutter::MethodCall<Value>& call,
                      std::unique_ptr<flutter::MethodResult<Value>> result) {
     const auto& method = call.method_name();
+    if (method == "trace") {
+      const auto* args = call.arguments();
+      DartTrace(args ? std::get_if<Map>(args) : nullptr);
+      result->Success();
+      return;
+    }
     if (method == "cancelDrag") {
+      DebugLine(L"cancelDrag active=" + std::to_wstring(link->active.load() ? 1 : 0) +
+                L" deliveries=" + std::to_wstring(link->deliveries.size()));
       link->cancel_requested = true;
       // A gesture in progress ends through IDropSource; a delivery already
       // past its gesture is finalized now (a Read being served lands first).
@@ -314,14 +391,17 @@ struct ExplorerExportBridge::Impl {
     const auto* map = args ? std::get_if<Map>(args) : nullptr;
     std::vector<hspterm::VirtualFileDescriptor> files;
     if (!Descriptors(map, files)) {
+      DebugLine(L"startDrag rejected: invalid descriptors");
       result->Error("drag_files", "拖出描述符无效；请刷新后重新选择");
       return;
     }
     if (link->active.exchange(true)) {
+      DebugLine(L"startDrag rejected: busy");
       result->Error("drag_busy", "已有一次Explorer拖出正在进行");
       return;
     }
     link->cancel_requested = false;
+    DebugLine(L"startDrag files=" + std::to_wstring(files.size()));
     hspterm::VirtualDragReport report;
     hspterm::VirtualDragResult outcome;
     std::shared_ptr<hspterm::VirtualDelivery> delivery;
@@ -356,6 +436,16 @@ struct ExplorerExportBridge::Impl {
       return;
     }
     if (delivery) link->deliveries.push_back(std::move(delivery));
+    DebugLine(L"gesture_reply outcome=" +
+              std::wstring(outcome == hspterm::VirtualDragResult::Dropped     ? L"Dropped"
+                           : outcome == hspterm::VirtualDragResult::Cancelled ? L"Cancelled"
+                                                                             : L"Failed") +
+              L" dropped=" + std::to_wstring(report.dropped ? 1 : 0) +
+              L" effect=" + std::to_wstring(report.effect) +
+              L" streams=" + std::to_wstring(report.streams) +
+              L" reads=" + std::to_wstring(report.read_calls) +
+              L" gestureMs=" + std::to_wstring(report.gesture_ms) +
+              L" firstAcceptMs=" + std::to_wstring(report.first_accept_ms));
     if (outcome == hspterm::VirtualDragResult::Failed) {
       result->Error("drag_failed", "Windows未能开始或完成拖动；请重试或改用下载");
       return;

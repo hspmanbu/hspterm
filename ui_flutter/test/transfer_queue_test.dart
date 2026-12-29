@@ -358,10 +358,11 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    // 等待中 → 取消 only.
+    // 等待中 → 暂停/取消: a task still waiting for a slot pauses like a
+    // running one (the pause removes its queue ticket).
     await rightClick(tester, 0);
     expect(find.text('取消'), findsOneWidget);
-    expect(find.text('暂停'), findsNothing);
+    expect(find.text('暂停'), findsOneWidget);
     expect(find.text('继续'), findsNothing);
     await tester.tapAt(const Offset(760, 560));
     await tester.pumpAndSettle();
@@ -641,8 +642,8 @@ void main() {
     (tester) async {
       final model = QueueFixture()..allTasks = true;
       model.transferTasks = [
-        task(0, state: 'Running'),
-        task(1, state: 'Waiting'),
+        task(0, state: 'Waiting', acknowledged: 0),
+        task(1, state: 'Running'),
         task(2, state: 'Running', explorer: true),
         task(3, state: 'Running', origin: 'terminal_paste'),
         task(4, state: 'Paused'),
@@ -684,17 +685,20 @@ void main() {
       expect(find.byTooltip('批量取消'), findsNothing);
       expect(find.byTooltip('刷新任务'), findsOneWidget);
 
-      // 全部暂停: waiting, Explorer-paced and terminal-paste rows keep the
-      // per-task rule and are not paused; the selection stays empty.
+      // 全部暂停: the waiting row is paused first, then the running rows in
+      // queue order — a waiter paused only after the runners would be
+      // started by the first slot they free. Explorer-paced and
+      // terminal-paste rows keep the per-task rule and are not paused; the
+      // selection stays empty.
       await tester.tap(find.byTooltip('全部暂停'));
       await tester.pumpAndSettle();
-      expect(model.actions, ['task-0:pause']);
+      expect(model.actions, ['task-0:pause', 'task-1:pause']);
       expect(find.byTooltip('批量暂停'), findsNothing);
 
       // 全部继续: an unconfirmed server-to-server move is never resent.
       await tester.tap(find.byTooltip('全部继续'));
       await tester.pumpAndSettle();
-      expect(model.actions.sublist(1), ['task-4:continue']);
+      expect(model.actions.sublist(2), ['task-4:continue']);
       expect(find.text('1 个移动结果未确认，请单独检查；未重发'), findsOneWidget);
 
       // 全部取消 of 已暂停: one paused task moved bytes, so the per-task
@@ -705,7 +709,7 @@ void main() {
       expect(find.text('取消 2 个任务并删除已传输的文件？'), findsOneWidget);
       await tester.tap(find.text('取消'));
       await tester.pumpAndSettle();
-      expect(model.actions.length, 2);
+      expect(model.actions.length, 3);
 
       // Accepted: every non-ended task of the category cancels, in queue
       // order, and the confirmation covers the whole set at once.
@@ -713,20 +717,21 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('取消并删除'));
       await tester.pumpAndSettle();
-      expect(model.actions.sublist(2), ['task-5:cancel', 'task-4:cancel']);
+      expect(model.actions.sublist(3), ['task-5:cancel', 'task-4:cancel']);
 
-      // 进行中: the Explorer drag-out and the paste cancel like any other
-      // task; a single confirmation names all four.
+      // 进行中: the waiting row cancels first (nothing to delete yet), then
+      // the Explorer drag-out and the paste cancel like any other task; a
+      // single confirmation names all four.
       await tester.tap(inHeader('active', '全部取消'));
       await tester.pumpAndSettle();
       expect(find.text('取消 4 个任务并删除已传输的文件？'), findsOneWidget);
       await tester.tap(find.text('取消并删除'));
       await tester.pumpAndSettle();
-      expect(model.actions.sublist(4), [
+      expect(model.actions.sublist(5), [
+        'task-0:cancel',
         'task-3:cancel',
         'task-2:cancel',
         'task-1:cancel',
-        'task-0:cancel',
       ]);
       // The right-click menu is untouched: a paused row still offers 继续.
       await rightClick(tester, 4);
@@ -737,6 +742,61 @@ void main() {
       await tester.pump(const Duration(seconds: 6));
       await tester.pumpAndSettle();
       expect(find.text('1 个移动结果未确认，请单独检查；未重发'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      model.dispose();
+    },
+  );
+
+  testWidgets(
+    '全部暂停 reaches the waiting tasks before the running ones, uploads and downloads alike',
+    (tester) async {
+      final model = QueueFixture()..allTasks = true;
+      // Queue order is newest first, so both running rows sit above the
+      // waiting ones. Pausing the runners first would free a slot per stop
+      // and start a waiter the same command has not reached yet.
+      model.transferTasks = [
+        task(0, state: 'Waiting', acknowledged: 0),
+        task(1, state: 'Waiting', acknowledged: 0, upload: false),
+        task(2, state: 'Running', upload: false),
+        task(3, state: 'Running'),
+      ];
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: Desk.theme(false),
+          home: Scaffold(
+            body: SizedBox(
+              width: 540,
+              height: 560,
+              child: LiveTransferQueue(model: model),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('▾ 进行中 · 4'), findsOneWidget);
+      // A waiter offers the row pause tool and the menu's 暂停 like a runner.
+      expect(find.byTooltip('暂停任务'), findsNWidgets(4));
+      await rightClick(tester, 0);
+      expect(find.text('暂停'), findsOneWidget);
+      await tester.tap(find.text('暂停'));
+      await tester.pumpAndSettle();
+      expect(model.actions, ['task-0:pause']);
+      // 全部暂停: both waiters first, then the runners in queue order.
+      await tester.tap(find.byTooltip('全部暂停'));
+      await tester.pumpAndSettle();
+      expect(model.actions.sublist(1), [
+        'task-0:pause',
+        'task-1:pause',
+        'task-3:pause',
+        'task-2:pause',
+      ]);
+      // A paused waiter is 已暂停 like any paused task, never 进行中.
+      expect(transferGroup(task(0, state: 'Paused')), QueueGroup.paused);
+      expect(
+        transferGroup(task(0, state: 'Paused', upload: false)),
+        QueueGroup.paused,
+      );
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       model.dispose();

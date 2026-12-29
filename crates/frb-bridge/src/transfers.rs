@@ -643,6 +643,12 @@ fn launch(registry: &Registry, job: Arc<Job>, connection: Connection) {
     } else {
         registry.download.clone()
     };
+    // From here on the job is `busy` while it waits for its FIFO slot as
+    // well as while it runs: a pause or cancel of a waiter goes through the
+    // same `stop_inner` path, cancels this token, and the `Err` branch below
+    // settles it as Paused/Cancelled. The failed admission drops its ticket
+    // on the way out, so the scheduler cannot grant it later; only an
+    // explicit resume (`launch` again) queues the task anew.
     let stop = {
         let mut data = job.data.lock();
         data.busy = true;
@@ -680,6 +686,10 @@ fn launch(registry: &Registry, job: Arc<Job>, connection: Connection) {
                 .and_then(|r| r)
             }
             Err(_) => {
+                // Paused or cancelled while waiting for a slot (the only way
+                // `enter` fails). Nothing was ever opened or written; the
+                // requested state is persisted, a pause landing under
+                // 已暂停 in the queue like any other paused task.
                 let worker_job = job.clone();
                 let handle = tokio::runtime::Handle::current();
                 tokio::task::spawn_blocking(move || {
@@ -1159,6 +1169,10 @@ async fn stop_inner(
             return Ok(());
         }
         if data.busy {
+            // `busy` covers a task still waiting for its FIFO slot: its
+            // stop token is what `Admission::enter` selects on, so this one
+            // branch pauses or cancels waiters and runners alike, and the
+            // waiter's ticket goes with the failed admission.
             data.requested = Some(if cancel || data.requested == Some(State::Cancelled) {
                 State::Cancelled
             } else {

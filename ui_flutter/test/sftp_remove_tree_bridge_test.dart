@@ -118,19 +118,26 @@ void main() {
         );
 
         expect(outcome.failed, isEmpty, reason: '混合选择删除不应有失败项');
+        // One server-side `rm -rf` over the batch: the outcome names the
+        // selected roots (verified absent afterwards), not the flattened
+        // tree the old per-entry walk reported, and says which engine ran.
+        expect(
+          outcome.method,
+          'exec',
+          reason: 'a shell-capable server deletes via rm -rf',
+        );
         expect(
           outcome.succeeded,
-          containsAll([
-            loose,
-            '$root/mixed',
-            '$root/mixed/说明.txt',
-            '$root/mixed/中文目录',
-            '$root/mixed/中文目录/文件.txt',
-          ]),
+          unorderedEquals([loose, '$root/mixed']),
           reason: '文件与含中文子文件的文件夹必须整树删除成功',
         );
         expect(await File(loose).exists(), false);
         expect(await Directory('$root/mixed').exists(), false);
+        expect(
+          await File('$root/mixed/中文目录/文件.txt').exists(),
+          false,
+          reason: 'the nested content went with the folder',
+        );
       } finally {
         await c.shutdown();
         c.dispose();

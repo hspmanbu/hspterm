@@ -383,6 +383,26 @@ Widget fileKindIconWidget(BuildContext context, DemoFile f) => SizedBox(
   ),
 );
 
+/// One rubber-band gesture on the file list: the primary mouse button held
+/// on the list's blank space. Coordinates are those of the list stack; the
+/// rectangle grows from [origin] to [current] once the pointer passed the
+/// slop ([active]); until then nothing is drawn and nothing changes.
+class _RubberBand {
+  _RubberBand(this.pointer, this.origin) : current = origin;
+  final int pointer;
+  final Offset origin;
+  Offset current;
+  bool active = false;
+
+  /// How the swept rows join the selection, fixed when the band appeared:
+  /// Ctrl keeps what was selected ([additive]), Shift spans from the anchor
+  /// ([spanning]), otherwise the band replaces the selection.
+  bool additive = false, spanning = false;
+  Set<String> base = <String>{};
+  String? baseAnchor;
+  Rect get rect => Rect.fromPoints(origin, current);
+}
+
 class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
   final _fileMenu = MenuController();
   final _fileMenuAnchor = GlobalKey();
@@ -506,6 +526,272 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
         if (action != 'rename' && mounted) _touchCancelSelection();
       }
     }());
+  }
+
+  /// Desktop rubber-band selection. A primary mouse press on the list's
+  /// blank space — below the last row or right of the columns — that moves
+  /// past [_rubberBandSlop] draws a translucent rectangle in the selection
+  /// highlight colour; every row it crosses joins the selection: Ctrl adds
+  /// to the selection held when the band appeared, Shift spans from the
+  /// anchor, otherwise the band replaces it. A press on a row never starts
+  /// one (the row's press-select and drag-out keep that pointer), and the
+  /// header, column grips, both scrollbar strips, an open file menu and the
+  /// touch shell are left alone. The rectangle lives in viewport
+  /// coordinates; rows are matched against the live scroll offset, so a
+  /// wheel or the edge auto-scroll never misaligns the two.
+  static const _rubberBandSlop = 4.0;
+
+  /// The right and bottom strips under the two viewport scrollbars, where a
+  /// press belongs to the thumb rather than the list.
+  static const _scrollbarChrome = 14.0;
+
+  /// Holding the pointer this close to the list's top or bottom edge scrolls
+  /// the list by [_bandScrollStep] every [_bandScrollTick] while the band is
+  /// active, so rows keep sweeping through the rectangle.
+  static const _bandEdgeZone = 28.0;
+  static const _bandScrollStep = 14.0;
+  static const _bandScrollTick = Duration(milliseconds: 48);
+  _RubberBand? _band;
+  Timer? _bandScroll;
+  final _listKey = GlobalKey();
+
+  /// The validation error under the row being renamed: the only row taller
+  /// than [_rowHeight], so the row geometry needs its height.
+  final _renameErrorKey = GlobalKey();
+
+  RenderBox? _laid(GlobalKey key) {
+    final box = key.currentContext?.findRenderObject();
+    return box is RenderBox && box.attached && box.hasSize ? box : null;
+  }
+
+  /// The list viewport in stack coordinates — clear of the scrollbar strips,
+  /// starting under the header — with the stack and list boxes, or null
+  /// before layout.
+  ({Rect region, RenderBox stack, RenderBox list})? _bandGeometry() {
+    final stack = _laid(_listStackKey), list = _laid(_listKey);
+    if (stack == null || list == null) return null;
+    final top = stack.globalToLocal(list.localToGlobal(Offset.zero)).dy;
+    final region = Rect.fromLTWH(
+      0,
+      top,
+      stack.size.width - _scrollbarChrome,
+      stack.size.height - _scrollbarChrome - top,
+    );
+    if (region.width <= 0 || region.height <= 0) return null;
+    return (region: region, stack: stack, list: list);
+  }
+
+  double _scrollY() => _vertical.hasClients ? _vertical.position.pixels : 0.0;
+
+  /// Extra height of the renamed row while its error shows below it.
+  double _renameExtra() {
+    if (editing == null || renameError == null) return 0;
+    return _laid(_renameErrorKey)?.size.height ?? 0;
+  }
+
+  /// List slot (0 = the parent entry, 1..n the visible files) of the renamed
+  /// row, or -1.
+  int get _editingSlot =>
+      editing == null ? -1 : visible.indexWhere((f) => f.id == editing) + 1;
+
+  /// Top of list slot [slot] in list content coordinates.
+  double _rowTop(int slot) {
+    final editingSlot = _editingSlot;
+    return slot * _rowHeight +
+        (editingSlot >= 0 && slot > editingSlot ? _renameExtra() : 0);
+  }
+
+  /// The list slot at content height [y]: below the list it is
+  /// `visible.length + 1`, above it -1.
+  int _rowAt(double y) {
+    final editingSlot = _editingSlot, extra = _renameExtra();
+    if (editingSlot >= 0 && extra > 0) {
+      final bottom = (editingSlot + 1) * _rowHeight + extra;
+      if (y >= editingSlot * _rowHeight && y < bottom) return editingSlot;
+      if (y >= bottom) return ((y - extra) / _rowHeight).floor();
+    }
+    return (y / _rowHeight).floor();
+  }
+
+  /// The list slots crossing the content span [top, bottom) (inclusive), or
+  /// null when the span lies beside the rows.
+  (int, int)? _rowsIn(double top, double bottom) {
+    if (bottom <= top) return null;
+    final count = visible.length + 1;
+    var first = _rowAt(top), last = _rowAt(bottom);
+    if (last > first && _rowTop(last) >= bottom) last--;
+    if (first > last || first >= count || last < 0) return null;
+    return (first < 0 ? 0 : first, last >= count ? count - 1 : last);
+  }
+
+  void _bandDown(PointerDownEvent event) {
+    if (_touch ||
+        _band != null ||
+        _fileMenu.isOpen ||
+        event.kind != PointerDeviceKind.mouse ||
+        event.buttons != kPrimaryMouseButton) {
+      return;
+    }
+    final geometry = _bandGeometry();
+    if (geometry == null) return;
+    final at = geometry.stack.globalToLocal(event.position);
+    if (!geometry.region.contains(at)) return;
+    // On a row (inside the columns, on a row's vertical span, the parent
+    // entry included) the row keeps the press: its press-select on pointer
+    // down and its drag-out are untouched. Only blank space bands.
+    final inList = geometry.list.globalToLocal(event.position);
+    final slot = _rowAt(inList.dy + _scrollY());
+    final onRow =
+        inList.dx >= 0 &&
+        inList.dx < geometry.list.size.width &&
+        slot >= 0 &&
+        slot <= visible.length;
+    if (onRow) return;
+    _band = _RubberBand(event.pointer, at);
+  }
+
+  void _bandMove(PointerMoveEvent event) {
+    final band = _band;
+    if (band == null || event.pointer != band.pointer) return;
+    if (event.buttons != kPrimaryMouseButton) {
+      // Another button joined, or the primary one left while another was
+      // held: the band is over and keeps what it swept.
+      _bandEnd();
+      return;
+    }
+    final geometry = _bandGeometry();
+    if (geometry == null) return;
+    final at = geometry.stack.globalToLocal(event.position);
+    band.current = Offset(
+      at.dx.clamp(geometry.region.left, geometry.region.right),
+      at.dy.clamp(geometry.region.top, geometry.region.bottom),
+    );
+    if (!band.active) {
+      if ((band.current - band.origin).distance < _rubberBandSlop) return;
+      band.active = true;
+      band
+        ..additive = HardwareKeyboard.instance.isControlPressed
+        ..spanning = HardwareKeyboard.instance.isShiftPressed
+        ..base = Set.of(selected)
+        ..baseAnchor = anchor;
+      _focus.requestFocus();
+      _vertical.addListener(_bandRecompute);
+      _bandScroll = Timer.periodic(_bandScrollTick, (_) => _bandAutoScroll());
+    }
+    _bandApply(geometry);
+    setState(() {});
+  }
+
+  void _bandUp(PointerEvent event) {
+    final band = _band;
+    if (band == null || event.pointer != band.pointer) return;
+    // A cancelled pointer (the system took it) undoes the sweep.
+    if (event is PointerCancelEvent && band.active) {
+      selected
+        ..clear()
+        ..addAll(band.base);
+      anchor = band.baseAnchor;
+    }
+    _bandEnd();
+  }
+
+  void _bandEnd() {
+    _bandReset();
+    if (mounted) setState(() {});
+  }
+
+  /// Drops the gesture without a rebuild (dispose, pane change).
+  void _bandReset() {
+    _bandScroll?.cancel();
+    _bandScroll = null;
+    _vertical.removeListener(_bandRecompute);
+    _band = null;
+  }
+
+  /// Wheel scrolling under an active band moves rows through the rectangle.
+  void _bandRecompute() {
+    final band = _band;
+    final geometry = _bandGeometry();
+    if (band == null || !band.active || geometry == null) return;
+    _bandApply(geometry);
+    if (mounted) setState(() {});
+  }
+
+  /// Edge auto-scroll: the pointer parked in the top or bottom edge zone
+  /// scrolls the list step by step; the scroll notification re-applies.
+  void _bandAutoScroll() {
+    final band = _band;
+    final geometry = _bandGeometry();
+    if (band == null || !band.active || geometry == null) return;
+    if (!_vertical.hasClients) return;
+    final position = _vertical.position;
+    final double direction;
+    if (band.current.dy <= geometry.region.top + _bandEdgeZone) {
+      direction = -1;
+    } else if (band.current.dy >= geometry.region.bottom - _bandEdgeZone) {
+      direction = 1;
+    } else {
+      return;
+    }
+    final target = (position.pixels + direction * _bandScrollStep).clamp(
+      position.minScrollExtent,
+      position.maxScrollExtent,
+    );
+    if (target != position.pixels) position.jumpTo(target);
+  }
+
+  /// The rows crossing the rectangle join the selection by the band's mode.
+  void _bandApply(({Rect region, RenderBox stack, RenderBox list}) geometry) {
+    final band = _band;
+    if (band == null) return;
+    final scroll = _scrollY();
+    final range = _rowsIn(
+      band.rect.top - geometry.region.top + scroll,
+      band.rect.bottom - geometry.region.top + scroll,
+    );
+    final rows = visible, count = rows.length + 1;
+    String id(int slot) => rows[slot - 1].id;
+    // The swept file slots, 1..n: the parent entry (slot 0) is never
+    // selected, and an empty range (the band beside the rows) sweeps nothing.
+    final first = range == null || range.$2 < 1
+        ? count
+        : (range.$1 < 1 ? 1 : range.$1);
+    final last = range?.$2 ?? -1;
+    final swept = <String>{for (var i = first; i <= last; i++) id(i)};
+    if (band.spanning) {
+      final anchorSlot = rows.indexWhere((f) => f.id == anchor) + 1;
+      // Shift spans from the anchor row to the swept rows; without an anchor
+      // (or nothing swept) it is a plain replace (or keeps the selection).
+      if (anchorSlot <= 0 || range == null) {
+        selected
+          ..clear()
+          ..addAll(range == null ? band.base : swept);
+      } else {
+        selected
+          ..clear()
+          ..addAll({
+            for (
+              var i = anchorSlot < first ? anchorSlot : first;
+              i <= (anchorSlot > last ? anchorSlot : last);
+              i++
+            )
+              id(i),
+          });
+      }
+      return;
+    }
+    if (band.additive) {
+      selected
+        ..clear()
+        ..addAll(band.base)
+        ..addAll(swept);
+      anchor ??= swept.firstOrNull;
+      return;
+    }
+    selected
+      ..clear()
+      ..addAll(swept);
+    anchor = swept.firstOrNull;
   }
 
   /// Ctrl+wheel list font scale, session-only like the terminal zoom.
@@ -939,6 +1225,7 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
         _shownGeneration != p.connectionGeneration) {
       _hoverTimer?.cancel();
       hoverTarget = null;
+      _bandReset();
       _explorerOver = false;
       _folderBounds.clear();
       _folderObjects.clear();
@@ -1086,6 +1373,7 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _hoverTimer?.cancel();
+    _bandReset();
     _focus.dispose();
     _renameFocus.dispose();
     _path.dispose();
@@ -1959,6 +2247,9 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
     // root missing from `succeeded` is an item that did not go.
     final deleted = paths.where(result.succeeded.contains).toList();
     final failedItems = paths.length - deleted.length;
+    // A delete that fell back to the per-entry SFTP walk is a visible
+    // notice, not silence: it is the slow path the user just waited on.
+    final fallback = result.notice;
     AppRunLog.instance.event(
       AppLogEvent.fileDelete,
       terminal: native,
@@ -1970,6 +2261,7 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
         'failed': paths.length - deleted.length,
         'result': failedItems == 0 ? 'ok' : 'partial',
         'reason': result.failed.isEmpty ? '' : _failureClasses(result.failed),
+        'method': result.method,
       },
     );
     if (!_sameSource(model, source, generation, native) ||
@@ -1979,8 +2271,10 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
       // the new view shows as well. Never a silent "nothing happened".
       if (failedItems == 0) {
         _reportDeleteNotice(
-          '已删除 ${deleted.length} 项',
-          AppNoticeLevel.success,
+          fallback == null
+              ? '已删除 ${deleted.length} 项'
+              : '已删除 ${deleted.length} 项（$fallback）',
+          fallback == null ? AppNoticeLevel.success : AppNoticeLevel.warning,
           popup: true,
         );
       } else {
@@ -1996,13 +2290,15 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
     }
     if (failedItems == 0) {
       _reportDeleteNotice(
-        '已删除 ${deleted.length} 项',
-        AppNoticeLevel.success,
+        fallback == null
+            ? '已删除 ${deleted.length} 项'
+            : '已删除 ${deleted.length} 项（$fallback）',
+        fallback == null ? AppNoticeLevel.success : AppNoticeLevel.warning,
         popup: true,
       );
       return;
     }
-    _reportPartialDelete(deleted.length, failedItems, result.failed);
+    _reportPartialDelete(deleted.length, failedItems, result.failed, fallback);
   }
 
   /// Fixed failure classes and their counts (never paths or server text).
@@ -2053,14 +2349,17 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
 
   /// Partial completion: one warning notice plus a 查看明细 action opening the
   /// per-path failure dialog with its retry button. Counts are the selected
-  /// items; the dialog lists every refused path below them.
+  /// items; the dialog lists every refused path below them. A slow-path
+  /// fallback is appended so the user knows why the batch took long.
   void _reportPartialDelete(
     int deleted,
     int failedItems,
-    List<RemoteDeleteFailure> failures,
-  ) {
+    List<RemoteDeleteFailure> failures, [
+    String? fallback,
+  ]) {
     _deleteFailures = List.unmodifiable(failures);
-    final message = '删除了 $deleted 项，$failedItems 项失败';
+    final message =
+        '删除了 $deleted 项，$failedItems 项失败${fallback == null ? '' : '（$fallback）'}';
     if (mounted) {
       showAppNotice(
         context,
@@ -3844,529 +4143,524 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
                       ),
                     ),
                   Expanded(
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onSecondaryTapUp: (event) {
-                        final box = _fileMenuAnchor.currentContext
-                            ?.findRenderObject();
-                        if (box is RenderBox) {
-                          _fileMenu.open(
-                            position: box.globalToLocal(event.globalPosition),
-                          );
-                        }
-                      },
-                      child: Stack(
-                        key: _listStackKey,
-                        children: [
-                          // Touch shell: the reference line of a column resize
-                          // runs through the whole list at the dragged boundary.
-                          if (_touchGuideX case final guideX?)
-                            TouchColumnGuide(x: guideX),
-                          // Zero-size anchor marker at the stack origin: the
-                          // MenuAnchor's TapRegion covers only this point, so a
-                          // click ANYWHERE else (list rows, blank areas, other
-                          // panes) counts as outside and closes the menu, while
-                          // the click itself proceeds to its normal target.
-                          // open(position:) still converts via this box.
-                          Positioned(
-                            left: 0,
-                            top: 0,
-                            child: MenuAnchor(
-                              key: _fileMenuAnchor,
-                              controller: _fileMenu,
-                              style: _panelMenuStyle(context),
-                              menuChildren: _buildFileMenuChildren(),
-                              // Outside taps close the menu and are consumed,
-                              // exactly like the Windows shell: the dismissing
-                              // click never selects, opens or starts a drag.
-                              consumeOutsideTap: true,
-                              child: const SizedBox(width: 0, height: 0),
+                    // Desktop rubber band on the blank list space (see
+                    // _bandDown); raw pointer events only, so every child
+                    // gesture — rows, header, grips, scrollbars, menus —
+                    // keeps its arena exactly as before.
+                    child: Listener(
+                      behavior: HitTestBehavior.translucent,
+                      onPointerDown: _bandDown,
+                      onPointerMove: _bandMove,
+                      onPointerUp: _bandUp,
+                      onPointerCancel: _bandUp,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onSecondaryTapUp: (event) {
+                          final box = _fileMenuAnchor.currentContext
+                              ?.findRenderObject();
+                          if (box is RenderBox) {
+                            _fileMenu.open(
+                              position: box.globalToLocal(event.globalPosition),
+                            );
+                          }
+                        },
+                        child: Stack(
+                          key: _listStackKey,
+                          children: [
+                            // Touch shell: the reference line of a column resize
+                            // runs through the whole list at the dragged boundary.
+                            if (_touchGuideX case final guideX?)
+                              TouchColumnGuide(x: guideX),
+                            // Zero-size anchor marker at the stack origin: the
+                            // MenuAnchor's TapRegion covers only this point, so a
+                            // click ANYWHERE else (list rows, blank areas, other
+                            // panes) counts as outside and closes the menu, while
+                            // the click itself proceeds to its normal target.
+                            // open(position:) still converts via this box.
+                            Positioned(
+                              left: 0,
+                              top: 0,
+                              child: MenuAnchor(
+                                key: _fileMenuAnchor,
+                                controller: _fileMenu,
+                                style: _panelMenuStyle(context),
+                                menuChildren: _buildFileMenuChildren(),
+                                // Outside taps close the menu and are consumed,
+                                // exactly like the Windows shell: the dismissing
+                                // click never selects, opens or starts a drag.
+                                consumeOutsideTap: true,
+                                child: const SizedBox(width: 0, height: 0),
+                              ),
                             ),
-                          ),
-                          Positioned.fill(
-                            child: dropTarget(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  // Both rails remain outside the content. Vertical track
-                                  // excludes the header; the reserved corner prevents the
-                                  // bottom horizontal rail from crossing the thumb.
-                                  Expanded(
-                                    child: FileViewportScrollbar(
-                                      axis: Axis.vertical,
-                                      viewportChrome:
-                                          (27 * _fontScale).roundToDouble() +
-                                          15,
-                                      controller: _vertical,
-                                      thumbVisibility: true,
-                                      scrollbarOrientation:
-                                          ScrollbarOrientation.right,
-                                      // Notifications from the vertical list reach
-                                      // this scrollbar with depth 1 after bubbling
-                                      // through the horizontal scroller; the axis
-                                      // filter accepts them (the default depth==0
-                                      // predicate rejected every one, so the thumb
-                                      // never painted — pixel-verified).
-                                      notificationPredicate: (n) =>
-                                          n.metrics.axis == Axis.vertical,
-                                      // Keep the bottom 14px clear of the horizontal
-                                      // thumb so the tracks never cross.
-                                      padding: EdgeInsets.only(
-                                        top:
-                                            (27 * _fontScale).roundToDouble() +
-                                            1,
-                                        bottom: 14,
-                                      ),
+                            Positioned.fill(
+                              child: dropTarget(
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    // Both rails remain outside the content. Vertical track
+                                    // excludes the header; the reserved corner prevents the
+                                    // bottom horizontal rail from crossing the thumb.
+                                    Expanded(
                                       child: FileViewportScrollbar(
-                                        axis: Axis.horizontal,
-                                        viewportChrome: 14,
-                                        controller: _horizontal,
+                                        axis: Axis.vertical,
+                                        viewportChrome:
+                                            (27 * _fontScale).roundToDouble() +
+                                            15,
+                                        controller: _vertical,
                                         thumbVisibility: true,
                                         scrollbarOrientation:
-                                            ScrollbarOrientation.bottom,
+                                            ScrollbarOrientation.right,
+                                        // Notifications from the vertical list reach
+                                        // this scrollbar with depth 1 after bubbling
+                                        // through the horizontal scroller; the axis
+                                        // filter accepts them (the default depth==0
+                                        // predicate rejected every one, so the thumb
+                                        // never painted — pixel-verified).
                                         notificationPredicate: (n) =>
-                                            n.metrics.axis == Axis.horizontal,
-                                        padding: const EdgeInsets.only(
-                                          right: 14,
+                                            n.metrics.axis == Axis.vertical,
+                                        // Keep the bottom 14px clear of the horizontal
+                                        // thumb so the tracks never cross.
+                                        padding: EdgeInsets.only(
+                                          top:
+                                              (27 * _fontScale)
+                                                  .roundToDouble() +
+                                              1,
+                                          bottom: 14,
                                         ),
-                                        child: Padding(
+                                        child: FileViewportScrollbar(
+                                          axis: Axis.horizontal,
+                                          viewportChrome: 14,
+                                          controller: _horizontal,
+                                          thumbVisibility: true,
+                                          scrollbarOrientation:
+                                              ScrollbarOrientation.bottom,
+                                          notificationPredicate: (n) =>
+                                              n.metrics.axis == Axis.horizontal,
                                           padding: const EdgeInsets.only(
                                             right: 14,
-                                            bottom: 14,
                                           ),
-                                          child: ScrollConfiguration(
-                                            // Desktop platforms wrap scrollables in
-                                            // their own automatic Scrollbar; that
-                                            // produced the second vertical bar glued
-                                            // to the content. Only the explicit
-                                            // RawScrollbars below may draw.
-                                            behavior: ScrollConfiguration.of(
-                                              context,
-                                            ).copyWith(scrollbars: false),
-                                            child: SingleChildScrollView(
-                                              controller: _horizontal,
-                                              scrollDirection: Axis.horizontal,
-                                              child: SizedBox(
-                                                width: _columns.fold<double>(
-                                                  0,
-                                                  (sum, i) =>
-                                                      sum + (widths[i] ?? 90),
-                                                ),
-                                                child: LayoutBuilder(
-                                                  builder: (context, list) => Column(
-                                                    children: [
-                                                      // A short list area (landscape at a large interface scale,
-                                                      // under the path and tool rows) has no room for the column
-                                                      // header above the entries: the list keeps what there is.
-                                                      if (!_touch ||
-                                                          list.maxHeight >=
-                                                              touchListHeaderMinHeight) ...[
-                                                        SizedBox(
-                                                          key: _headerKey,
-                                                          height: (27 * _fontScale)
-                                                              .roundToDouble(),
-                                                          // Touch shell: the adjust
-                                                          // mode draws a handle on
-                                                          // every column boundary over
-                                                          // the row.
-                                                          child: DecoratedBox(
-                                                            decoration: BoxDecoration(
-                                                              color:
-                                                                  _touchColumns
-                                                                  ? Theme.of(
-                                                                          context,
-                                                                        )
-                                                                        .colorScheme
-                                                                        .primary
-                                                                        .withValues(
-                                                                          alpha:
-                                                                              .06,
-                                                                        )
-                                                                  : null,
-                                                            ),
-                                                            child: Stack(
-                                                              children: [
-                                                                _headerRow(
-                                                                  context,
-                                                                ),
-                                                                // The dividers
-                                                                // between the
-                                                                // cells, under the
-                                                                // handles.
-                                                                if (_touch)
-                                                                  ..._touchDividers(),
-                                                                if (_touchColumns)
-                                                                  ..._touchHandles(),
-                                                              ],
+                                          child: Padding(
+                                            padding: const EdgeInsets.only(
+                                              right: 14,
+                                              bottom: 14,
+                                            ),
+                                            child: ScrollConfiguration(
+                                              // Desktop platforms wrap scrollables in
+                                              // their own automatic Scrollbar; that
+                                              // produced the second vertical bar glued
+                                              // to the content. Only the explicit
+                                              // RawScrollbars below may draw.
+                                              behavior: ScrollConfiguration.of(
+                                                context,
+                                              ).copyWith(scrollbars: false),
+                                              child: SingleChildScrollView(
+                                                controller: _horizontal,
+                                                scrollDirection:
+                                                    Axis.horizontal,
+                                                child: SizedBox(
+                                                  width: _columns.fold<double>(
+                                                    0,
+                                                    (sum, i) =>
+                                                        sum + (widths[i] ?? 90),
+                                                  ),
+                                                  child: LayoutBuilder(
+                                                    builder: (context, list) => Column(
+                                                      children: [
+                                                        // A short list area (landscape at a large interface scale,
+                                                        // under the path and tool rows) has no room for the column
+                                                        // header above the entries: the list keeps what there is.
+                                                        if (!_touch ||
+                                                            list.maxHeight >=
+                                                                touchListHeaderMinHeight) ...[
+                                                          SizedBox(
+                                                            key: _headerKey,
+                                                            height: (27 * _fontScale)
+                                                                .roundToDouble(),
+                                                            // Touch shell: the adjust
+                                                            // mode draws a handle on
+                                                            // every column boundary over
+                                                            // the row.
+                                                            child: DecoratedBox(
+                                                              decoration: BoxDecoration(
+                                                                color:
+                                                                    _touchColumns
+                                                                    ? Theme.of(
+                                                                        context,
+                                                                      ).colorScheme.primary.withValues(
+                                                                        alpha:
+                                                                            .06,
+                                                                      )
+                                                                    : null,
+                                                              ),
+                                                              child: Stack(
+                                                                children: [
+                                                                  _headerRow(
+                                                                    context,
+                                                                  ),
+                                                                  // The dividers
+                                                                  // between the
+                                                                  // cells, under the
+                                                                  // handles.
+                                                                  if (_touch)
+                                                                    ..._touchDividers(),
+                                                                  if (_touchColumns)
+                                                                    ..._touchHandles(),
+                                                                ],
+                                                              ),
                                                             ),
                                                           ),
-                                                        ),
-                                                        Divider(
-                                                          height: 1,
-                                                          color: Theme.of(
-                                                            context,
-                                                          ).dividerColor,
-                                                        ),
-                                                      ],
-                                                      Expanded(
-                                                        child: ScrollConfiguration(
-                                                          behavior:
-                                                              ScrollConfiguration.of(
-                                                                context,
-                                                              ).copyWith(
-                                                                scrollbars:
-                                                                    false,
-                                                              ),
-                                                          child: ListView.builder(
-                                                            controller:
-                                                                _vertical,
-                                                            padding:
-                                                                EdgeInsets.zero,
-                                                            itemCount:
-                                                                visible.length +
-                                                                1,
-                                                            itemBuilder: (c, index) {
-                                                              if (index == 0) {
-                                                                // Touch: a tap enters
-                                                                // the parent (the
-                                                                // double click has no
-                                                                // touch equivalent).
-                                                                void parent() {
-                                                                  final slash = p
-                                                                      .path
-                                                                      .lastIndexOf(
-                                                                        '/',
-                                                                      );
-                                                                  navigate(
-                                                                    slash <= 0
-                                                                        ? '/'
-                                                                        : p.path.substring(
-                                                                            0,
-                                                                            slash,
+                                                          Divider(
+                                                            height: 1,
+                                                            color: Theme.of(
+                                                              context,
+                                                            ).dividerColor,
+                                                          ),
+                                                        ],
+                                                        Expanded(
+                                                          child: ScrollConfiguration(
+                                                            behavior:
+                                                                ScrollConfiguration.of(
+                                                                  context,
+                                                                ).copyWith(
+                                                                  scrollbars:
+                                                                      false,
+                                                                ),
+                                                            child: ListView.builder(
+                                                              key: _listKey,
+                                                              controller:
+                                                                  _vertical,
+                                                              padding:
+                                                                  EdgeInsets
+                                                                      .zero,
+                                                              itemCount:
+                                                                  visible
+                                                                      .length +
+                                                                  1,
+                                                              itemBuilder: (c, index) {
+                                                                if (index ==
+                                                                    0) {
+                                                                  // Touch: a tap enters
+                                                                  // the parent (the
+                                                                  // double click has no
+                                                                  // touch equivalent).
+                                                                  void
+                                                                  parent() {
+                                                                    final slash = p
+                                                                        .path
+                                                                        .lastIndexOf(
+                                                                          '/',
+                                                                        );
+                                                                    navigate(
+                                                                      slash <= 0
+                                                                          ? '/'
+                                                                          : p.path.substring(
+                                                                              0,
+                                                                              slash,
+                                                                            ),
+                                                                    );
+                                                                  }
+
+                                                                  return InkWell(
+                                                                    key:
+                                                                        const ValueKey(
+                                                                          'sftp-parent-directory',
+                                                                        ),
+                                                                    onTap:
+                                                                        _touch
+                                                                        ? parent
+                                                                        : null,
+                                                                    onDoubleTap:
+                                                                        _touch
+                                                                        ? null
+                                                                        : parent,
+                                                                    child: SizedBox(
+                                                                      height:
+                                                                          _rowHeight,
+                                                                      child: const Row(
+                                                                        children: [
+                                                                          SizedBox(
+                                                                            width:
+                                                                                10,
                                                                           ),
+                                                                          Icon(
+                                                                            Icons.drive_folder_upload_outlined,
+                                                                            size:
+                                                                                16,
+                                                                          ),
+                                                                          SizedBox(
+                                                                            width:
+                                                                                8,
+                                                                          ),
+                                                                          Text(
+                                                                            '..',
+                                                                          ),
+                                                                        ],
+                                                                      ),
+                                                                    ),
                                                                   );
                                                                 }
-
-                                                                return InkWell(
-                                                                  key:
-                                                                      const ValueKey(
-                                                                        'sftp-parent-directory',
-                                                                      ),
-                                                                  onTap: _touch
-                                                                      ? parent
+                                                                final f =
+                                                                    visible[index -
+                                                                        1];
+                                                                if (f.folder) {
+                                                                  _folderObjects[f
+                                                                          .id] =
+                                                                      f;
+                                                                }
+                                                                final content = Container(
+                                                                  key: ValueKey(
+                                                                    'file-${f.name}',
+                                                                  ),
+                                                                  // The editor row
+                                                                  // never grows: an
+                                                                  // invalid name shows
+                                                                  // below the row.
+                                                                  height:
+                                                                      _rowHeight,
+                                                                  color:
+                                                                      selected
+                                                                          .contains(
+                                                                            f.id,
+                                                                          )
+                                                                      ? Theme.of(
+                                                                          c,
+                                                                        ).colorScheme.primary.withValues(
+                                                                          alpha:
+                                                                              .12,
+                                                                        )
                                                                       : null,
-                                                                  onDoubleTap:
-                                                                      _touch
-                                                                      ? null
-                                                                      : parent,
-                                                                  child: SizedBox(
-                                                                    height:
-                                                                        _rowHeight,
-                                                                    child: const Row(
-                                                                      children: [
-                                                                        SizedBox(
-                                                                          width:
-                                                                              10,
-                                                                        ),
-                                                                        Icon(
-                                                                          Icons
-                                                                              .drive_folder_upload_outlined,
-                                                                          size:
-                                                                              16,
-                                                                        ),
-                                                                        SizedBox(
-                                                                          width:
-                                                                              8,
-                                                                        ),
-                                                                        Text(
-                                                                          '..',
-                                                                        ),
-                                                                      ],
-                                                                    ),
-                                                                  ),
-                                                                );
-                                                              }
-                                                              final f =
-                                                                  visible[index -
-                                                                      1];
-                                                              if (f.folder) {
-                                                                _folderObjects[f
-                                                                        .id] =
-                                                                    f;
-                                                              }
-                                                              final content = Container(
-                                                                key: ValueKey(
-                                                                  'file-${f.name}',
-                                                                ),
-                                                                // The editor row
-                                                                // never grows: an
-                                                                // invalid name shows
-                                                                // below the row.
-                                                                height:
-                                                                    _rowHeight,
-                                                                color:
-                                                                    selected
-                                                                        .contains(
-                                                                          f.id,
-                                                                        )
-                                                                    ? Theme.of(
-                                                                            c,
-                                                                          )
-                                                                          .colorScheme
-                                                                          .primary
-                                                                          .withValues(
-                                                                            alpha:
-                                                                                .12,
-                                                                          )
-                                                                    : null,
-                                                                // Editing keeps the row's column
-                                                                // layout: only the name cell swaps
-                                                                // to the editor so widths and the
-                                                                // horizontal scroll stay put.
-                                                                child:
-                                                                    editing ==
-                                                                        f.id
-                                                                    ? Row(
-                                                                        children: [
-                                                                          // The key lets the touch shell
-                                                                          // scroll the editor into view
-                                                                          // (see _revealRenameRow).
-                                                                          KeyedSubtree(
-                                                                            key:
-                                                                                _renameEditorKey,
-                                                                            child: _nameEditorCell(
-                                                                              c,
-                                                                              f,
-                                                                              widths['name'] ?? _columnDefaultWidths['name']!,
+                                                                  // Editing keeps the row's column
+                                                                  // layout: only the name cell swaps
+                                                                  // to the editor so widths and the
+                                                                  // horizontal scroll stay put.
+                                                                  child:
+                                                                      editing ==
+                                                                          f.id
+                                                                      ? Row(
+                                                                          children: [
+                                                                            // The key lets the touch shell
+                                                                            // scroll the editor into view
+                                                                            // (see _revealRenameRow).
+                                                                            KeyedSubtree(
+                                                                              key: _renameEditorKey,
+                                                                              child: _nameEditorCell(
+                                                                                c,
+                                                                                f,
+                                                                                widths['name'] ?? _columnDefaultWidths['name']!,
+                                                                              ),
                                                                             ),
-                                                                          ),
-                                                                          for (final id
-                                                                              in _columns)
-                                                                            if (id !=
-                                                                                'name')
-                                                                              _metaCell(
-                                                                                c,
-                                                                                f,
-                                                                                id,
-                                                                                widths[id] ?? _columnDefaultWidths[id]!,
-                                                                              ),
-                                                                        ],
-                                                                      )
-                                                                    : Row(
-                                                                        children: [
-                                                                          for (final id
-                                                                              in _columns)
-                                                                            if (id ==
-                                                                                'name')
-                                                                              _nameCell(
-                                                                                c,
-                                                                                f,
-                                                                                widths[id] ?? _columnDefaultWidths[id]!,
-                                                                              )
-                                                                            else
-                                                                              _metaCell(
-                                                                                c,
-                                                                                f,
-                                                                                id,
-                                                                                widths[id] ?? _columnDefaultWidths[id]!,
-                                                                              ),
-                                                                        ],
-                                                                      ),
-                                                              );
-                                                              // Touch shell: a tap opens, a long press multi-selects. The desktop
-                                                              // press-to-select and double click stay off the touch path, and so do
-                                                              // the drag wrappers below, so the list scrolls with the finger.
-                                                              Widget row =
-                                                                  _touch
-                                                                  ? GestureDetector(
-                                                                      behavior:
-                                                                          HitTestBehavior
-                                                                              .opaque,
-                                                                      onTap: () =>
-                                                                          _touchTap(
-                                                                            f,
-                                                                          ),
-                                                                      onLongPress: () =>
-                                                                          _touchLongPress(
-                                                                            f,
-                                                                          ),
-                                                                      child:
-                                                                          content,
-                                                                    )
-                                                                  : SelectionTarget(
-                                                                      behavior:
-                                                                          HitTestBehavior
-                                                                              .opaque,
-                                                                      // Taps land on the inline
-                                                                      // rename editor itself while
-                                                                      // it is open; taking list focus
-                                                                      // there would cancel editing.
-                                                                      onTapDown: (_) {
-                                                                        if (editing !=
-                                                                            f.id) {
-                                                                          select(
-                                                                            f,
-                                                                          );
-                                                                        }
-                                                                      },
-                                                                      onDoubleTap:
-                                                                          () => open(
-                                                                            f,
-                                                                          ),
-                                                                      // Complete the pointer sequence before pushing
-                                                                      // a modal menu/editor that can steal input.
-                                                                      onSecondaryTapUp:
-                                                                          (
-                                                                            d,
-                                                                          ) => _openFileMenu(
-                                                                            d.globalPosition,
-                                                                            f,
-                                                                          ),
-                                                                      child:
-                                                                          content,
-                                                                    );
-                                                              // Inline rename editing owns
-                                                              // this row: none of the three
-                                                              // drag wrappers may sit above
-                                                              // the name editor. The row's
-                                                              // immediate multi-drag accepts
-                                                              // at 1.0 px and would beat the
-                                                              // text field's 2.0 px pan slop
-                                                              // during slow drag-selects,
-                                                              // and an outer handoff could
-                                                              // cancel the pointer into a
-                                                              // native drag at the window
-                                                              // edge. Never toggle the
-                                                              // Draggable properties at
-                                                              // runtime instead: the SDK's
-                                                              // _DraggableState does not
-                                                              // resync them in
-                                                              // didUpdateWidget.
-                                                              Widget item;
-                                                              if (editing ==
-                                                                      f.id ||
-                                                                  _touch) {
-                                                                item = row;
-                                                              } else {
-                                                                row = Draggable<RemoteDrag>(
-                                                                  // Secondary clicks belong to the file menu;
-                                                                  // never enter a drag arena for that button.
-                                                                  allowedButtonsFilter:
-                                                                      (
-                                                                        buttons,
-                                                                      ) =>
-                                                                          buttons ==
-                                                                          kPrimaryMouseButton,
-                                                                  data: RemoteDrag(
-                                                                    p.id,
-                                                                    p.path,
-                                                                    selected.contains(
-                                                                          f.id,
+                                                                            for (final id
+                                                                                in _columns)
+                                                                              if (id != 'name')
+                                                                                _metaCell(c, f, id, widths[id] ?? _columnDefaultWidths[id]!),
+                                                                          ],
                                                                         )
-                                                                        ? visible
-                                                                              .where((f) => selected.contains(f.id))
-                                                                              .toList()
-                                                                        : [f],
-                                                                    generation:
-                                                                        p.connectionGeneration,
-                                                                  ),
-                                                                  feedback:
-                                                                      const SizedBox.shrink(),
-                                                                  child: row,
+                                                                      : Row(
+                                                                          children: [
+                                                                            for (final id
+                                                                                in _columns)
+                                                                              if (id == 'name')
+                                                                                _nameCell(c, f, widths[id] ?? _columnDefaultWidths[id]!)
+                                                                              else
+                                                                                _metaCell(c, f, id, widths[id] ?? _columnDefaultWidths[id]!),
+                                                                          ],
+                                                                        ),
                                                                 );
-                                                                final live = m;
-                                                                if (live
-                                                                        is LiveWorkbenchModel &&
-                                                                    p is LiveTerminalSession) {
-                                                                  row = ExplorerExportDrag(
-                                                                    model: live,
-                                                                    source:
-                                                                        p as LiveTerminalSession,
-                                                                    selection: () =>
-                                                                        selected
-                                                                            .contains(
-                                                                              f.id,
-                                                                            )
-                                                                        ? visible
-                                                                              .where((entry) => selected.contains(entry.id))
-                                                                              .toList()
-                                                                        : [f],
-                                                                    // Belt and braces with the
-                                                                    // wrap skip above: a
-                                                                    // captured lease for an
-                                                                    // editing row is declined,
-                                                                    // so no native handoff can
-                                                                    // cancel its pointer.
-                                                                    canCapture: () =>
-                                                                        editing !=
-                                                                        f.id,
+                                                                // Touch shell: a tap opens, a long press multi-selects. The desktop
+                                                                // press-to-select and double click stay off the touch path, and so do
+                                                                // the drag wrappers below, so the list scrolls with the finger.
+                                                                Widget row =
+                                                                    _touch
+                                                                    ? GestureDetector(
+                                                                        behavior:
+                                                                            HitTestBehavior.opaque,
+                                                                        onTap: () =>
+                                                                            _touchTap(
+                                                                              f,
+                                                                            ),
+                                                                        onLongPress: () =>
+                                                                            _touchLongPress(
+                                                                              f,
+                                                                            ),
+                                                                        child:
+                                                                            content,
+                                                                      )
+                                                                    : SelectionTarget(
+                                                                        behavior:
+                                                                            HitTestBehavior.opaque,
+                                                                        // Taps land on the inline
+                                                                        // rename editor itself while
+                                                                        // it is open; taking list focus
+                                                                        // there would cancel editing.
+                                                                        onTapDown: (_) {
+                                                                          if (editing !=
+                                                                              f.id) {
+                                                                            select(
+                                                                              f,
+                                                                            );
+                                                                          }
+                                                                        },
+                                                                        onDoubleTap: () =>
+                                                                            open(
+                                                                              f,
+                                                                            ),
+                                                                        // Complete the pointer sequence before pushing
+                                                                        // a modal menu/editor that can steal input.
+                                                                        onSecondaryTapUp:
+                                                                            (
+                                                                              d,
+                                                                            ) => _openFileMenu(
+                                                                              d.globalPosition,
+                                                                              f,
+                                                                            ),
+                                                                        child:
+                                                                            content,
+                                                                      );
+                                                                // Inline rename editing owns
+                                                                // this row: none of the three
+                                                                // drag wrappers may sit above
+                                                                // the name editor. The row's
+                                                                // immediate multi-drag accepts
+                                                                // at 1.0 px and would beat the
+                                                                // text field's 2.0 px pan slop
+                                                                // during slow drag-selects,
+                                                                // and an outer handoff could
+                                                                // cancel the pointer into a
+                                                                // native drag at the window
+                                                                // edge. Never toggle the
+                                                                // Draggable properties at
+                                                                // runtime instead: the SDK's
+                                                                // _DraggableState does not
+                                                                // resync them in
+                                                                // didUpdateWidget.
+                                                                Widget item;
+                                                                if (editing ==
+                                                                        f.id ||
+                                                                    _touch) {
+                                                                  item = row;
+                                                                } else {
+                                                                  row = Draggable<RemoteDrag>(
+                                                                    // Secondary clicks belong to the file menu;
+                                                                    // never enter a drag arena for that button.
+                                                                    allowedButtonsFilter:
+                                                                        (
+                                                                          buttons,
+                                                                        ) =>
+                                                                            buttons ==
+                                                                            kPrimaryMouseButton,
+                                                                    data: RemoteDrag(
+                                                                      p.id,
+                                                                      p.path,
+                                                                      selected.contains(
+                                                                            f.id,
+                                                                          )
+                                                                          ? visible.where((f) => selected.contains(f.id)).toList()
+                                                                          : [f],
+                                                                      generation:
+                                                                          p.connectionGeneration,
+                                                                    ),
+                                                                    feedback:
+                                                                        const SizedBox.shrink(),
                                                                     child: row,
                                                                   );
-                                                                }
-                                                                item = f.folder
-                                                                    ? KeyedSubtree(
-                                                                        key: _folderBounds.putIfAbsent(
+                                                                  final live =
+                                                                      m;
+                                                                  if (live
+                                                                          is LiveWorkbenchModel &&
+                                                                      p is LiveTerminalSession) {
+                                                                    row = ExplorerExportDrag(
+                                                                      model:
+                                                                          live,
+                                                                      source:
+                                                                          p as LiveTerminalSession,
+                                                                      selection: () =>
+                                                                          selected.contains(
+                                                                            f.id,
+                                                                          )
+                                                                          ? visible.where((entry) => selected.contains(entry.id)).toList()
+                                                                          : [f],
+                                                                      // Belt and braces with the
+                                                                      // wrap skip above: a
+                                                                      // captured lease for an
+                                                                      // editing row is declined,
+                                                                      // so no native handoff can
+                                                                      // cancel its pointer.
+                                                                      canCapture: () =>
+                                                                          editing !=
                                                                           f.id,
-                                                                          GlobalKey
-                                                                              .new,
-                                                                        ),
-                                                                        child: dropTarget(
-                                                                          folder:
-                                                                              f,
-                                                                          child:
-                                                                              row,
-                                                                        ),
-                                                                      )
-                                                                    : row;
-                                                              }
-                                                              // Validation errors render
-                                                              // below the row so the
-                                                              // editor box height is
-                                                              // independent of the
-                                                              // error text.
-                                                              if (editing ==
-                                                                      f.id &&
-                                                                  renameError !=
-                                                                      null) {
-                                                                item = Column(
-                                                                  mainAxisSize:
-                                                                      MainAxisSize
-                                                                          .min,
-                                                                  crossAxisAlignment:
-                                                                      CrossAxisAlignment
-                                                                          .stretch,
-                                                                  children: [
-                                                                    item,
-                                                                    Padding(
-                                                                      padding: const EdgeInsets.only(
-                                                                        left:
-                                                                            34,
-                                                                        top: 2,
-                                                                      ),
-                                                                      child: Text(
+                                                                      child:
+                                                                          row,
+                                                                    );
+                                                                  }
+                                                                  item =
+                                                                      f.folder
+                                                                      ? KeyedSubtree(
+                                                                          key: _folderBounds.putIfAbsent(
+                                                                            f.id,
+                                                                            GlobalKey.new,
+                                                                          ),
+                                                                          child: dropTarget(
+                                                                            folder:
+                                                                                f,
+                                                                            child:
+                                                                                row,
+                                                                          ),
+                                                                        )
+                                                                      : row;
+                                                                }
+                                                                // Validation errors render
+                                                                // below the row so the
+                                                                // editor box height is
+                                                                // independent of the
+                                                                // error text.
+                                                                if (editing ==
+                                                                        f.id &&
+                                                                    renameError !=
+                                                                        null) {
+                                                                  item = Column(
+                                                                    mainAxisSize:
+                                                                        MainAxisSize
+                                                                            .min,
+                                                                    crossAxisAlignment:
+                                                                        CrossAxisAlignment
+                                                                            .stretch,
+                                                                    children: [
+                                                                      item,
+                                                                      Padding(
                                                                         key:
-                                                                            const ValueKey(
-                                                                              'inline-rename-error',
-                                                                            ),
-                                                                        renameError!,
-                                                                        style: TextStyle(
-                                                                          fontSize:
-                                                                              11,
-                                                                          color: Theme.of(
-                                                                            c,
-                                                                          ).colorScheme.error,
+                                                                            _renameErrorKey,
+                                                                        padding: const EdgeInsets.only(
+                                                                          left:
+                                                                              34,
+                                                                          top:
+                                                                              2,
+                                                                        ),
+                                                                        child: Text(
+                                                                          key:
+                                                                              const ValueKey(
+                                                                                'inline-rename-error',
+                                                                              ),
+                                                                          renameError!,
+                                                                          style: TextStyle(
+                                                                            fontSize:
+                                                                                11,
+                                                                            color: Theme.of(
+                                                                              c,
+                                                                            ).colorScheme.error,
+                                                                          ),
                                                                         ),
                                                                       ),
-                                                                    ),
-                                                                  ],
-                                                                );
-                                                              }
-                                                              return item;
-                                                            },
+                                                                    ],
+                                                                  );
+                                                                }
+                                                                return item;
+                                                              },
+                                                            ),
                                                           ),
                                                         ),
-                                                      ),
-                                                    ],
+                                                      ],
+                                                    ),
                                                   ),
                                                 ),
                                               ),
@@ -4375,78 +4669,102 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
                                         ),
                                       ),
                                     ),
-                                  ),
-                                ],
+                                  ],
+                                ),
                               ),
                             ),
-                          ),
-                          // Touch shell adjust mode: the explicit way out besides
-                          // tapping outside the header.
-                          if (_touchColumns)
-                            Positioned(
-                              top: 6,
-                              right: 18,
-                              child: FilledButton.tonal(
-                                key: const ValueKey('touch-column-done'),
-                                onPressed: () =>
-                                    setState(() => _touchColumns = false),
-                                child: const Text('完成'),
-                              ),
-                            ),
-                          if (_explorerOver)
-                            IgnorePointer(
-                              child: Stack(
-                                children: [
-                                  if (_explorerHotZone)
-                                    Positioned(
-                                      top: 0,
-                                      right: 0,
-                                      bottom: 0,
-                                      width: _explorerHotZoneWidth,
-                                      child: ColoredBox(
+                            // Rubber band (desktop mouse on blank space): the
+                            // rows' own selection highlight, over the rows,
+                            // never hit-tested.
+                            if (_band case final band? when band.active)
+                              Positioned.fromRect(
+                                rect: band.rect,
+                                child: IgnorePointer(
+                                  child: DecoratedBox(
+                                    key: const ValueKey('sftp-rubber-band'),
+                                    decoration: BoxDecoration(
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .primary
+                                          .withValues(alpha: .12),
+                                      border: Border.all(
                                         color: Theme.of(context)
                                             .colorScheme
                                             .primary
-                                            .withValues(alpha: .16),
-                                      ),
-                                    ),
-                                  Positioned(
-                                    top: 8,
-                                    left: 0,
-                                    right: 0,
-                                    child: Center(
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 12,
-                                          vertical: 5,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: Theme.of(context)
-                                              .colorScheme
-                                              .primary
-                                              .withValues(alpha: .9),
-                                          borderRadius: BorderRadius.circular(
-                                            12,
-                                          ),
-                                        ),
-                                        child: Text(
-                                          _explorerHotZone
-                                              ? '松开上传到当前目录（右侧热区）'
-                                              : hoverTarget != null
-                                              ? '松开上传到文件夹「${_folderObjects[hoverTarget]?.name ?? ''}」'
-                                              : '松开上传到当前目录',
-                                          style: const TextStyle(
-                                            fontSize: 11,
-                                            color: Colors.white,
-                                          ),
-                                        ),
+                                            .withValues(alpha: .55),
                                       ),
                                     ),
                                   ),
-                                ],
+                                ),
                               ),
-                            ),
-                        ],
+                            // Touch shell adjust mode: the explicit way out besides
+                            // tapping outside the header.
+                            if (_touchColumns)
+                              Positioned(
+                                top: 6,
+                                right: 18,
+                                child: FilledButton.tonal(
+                                  key: const ValueKey('touch-column-done'),
+                                  onPressed: () =>
+                                      setState(() => _touchColumns = false),
+                                  child: const Text('完成'),
+                                ),
+                              ),
+                            if (_explorerOver)
+                              IgnorePointer(
+                                child: Stack(
+                                  children: [
+                                    if (_explorerHotZone)
+                                      Positioned(
+                                        top: 0,
+                                        right: 0,
+                                        bottom: 0,
+                                        width: _explorerHotZoneWidth,
+                                        child: ColoredBox(
+                                          color: Theme.of(context)
+                                              .colorScheme
+                                              .primary
+                                              .withValues(alpha: .16),
+                                        ),
+                                      ),
+                                    Positioned(
+                                      top: 8,
+                                      left: 0,
+                                      right: 0,
+                                      child: Center(
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                            vertical: 5,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: Theme.of(context)
+                                                .colorScheme
+                                                .primary
+                                                .withValues(alpha: .9),
+                                            borderRadius: BorderRadius.circular(
+                                              12,
+                                            ),
+                                          ),
+                                          child: Text(
+                                            _explorerHotZone
+                                                ? '松开上传到当前目录（右侧热区）'
+                                                : hoverTarget != null
+                                                ? '松开上传到文件夹「${_folderObjects[hoverTarget]?.name ?? ''}」'
+                                                : '松开上传到当前目录',
+                                            style: const TextStyle(
+                                              fontSize: 11,
+                                              color: Colors.white,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
                     ),
                   ),

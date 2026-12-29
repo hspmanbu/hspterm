@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstring>
 #include <cwchar>
 #include <memory>
@@ -14,6 +15,15 @@
 
 namespace hspterm {
 namespace {
+// STGMEDIUM carries its payload in ONE union: hBitmap/hGlobal/pstm/pstg share
+// the same storage. "Clearing the other member" after handing over the real
+// one therefore nulls the payload the shell receives —GetData returned S_OK
+// with a NULL FILEDESCRIPTORW HGLOBAL and a NULL FILECONTENTS IStream, which
+// Explorer took as a failed copy ("cancelled, 0 B", nothing ever pulled).
+// The compile-time alias check keeps that mistake from coming back.
+static_assert(offsetof(STGMEDIUM, hGlobal) == offsetof(STGMEDIUM, pstm),
+              "STGMEDIUM payload members alias; never assign a second member");
+
 // Equivalent of wcsncpy without the MSVC deprecation warning: copies at
 // most count wide characters and zero-fills the remainder of dst.
 void copy_wide(wchar_t* dst, const wchar_t* src, size_t count) {
@@ -53,6 +63,17 @@ UINT LogicalPerformedEffectFormat() {
   return format;
 }
 
+// Fixed word for a clipboard format in the diagnostics (no names, no
+// paths): the four this object answers, or "other" with the raw id.
+enum class FormatKind : uint8_t { Descriptors, Contents, Performed, LogicalPerformed, Other };
+FormatKind KindOf(UINT format) {
+  if (format == DescriptorFormat()) return FormatKind::Descriptors;
+  if (format == ContentsFormat()) return FormatKind::Contents;
+  if (format == PerformedEffectFormat()) return FormatKind::Performed;
+  if (format == LogicalPerformedEffectFormat()) return FormatKind::LogicalPerformed;
+  return FormatKind::Other;
+}
+
 class DataObject;
 
 // State of one drag shared by the data object and every stream it handed out.
@@ -87,6 +108,9 @@ struct Shared final : std::enable_shared_from_this<Shared>, VirtualDelivery {
   std::atomic<DWORD> drop_effect{DROPEFFECT_NONE};
   std::atomic<DWORD> performed_effect{DROPEFFECT_NONE};
   std::atomic<bool> performed_set{false};
+  // The shell accepted the drop and then reported DROPEFFECT_NONE: it
+  // aborted its own copy and reads nothing more.
+  std::atomic<bool> shell_aborted{false};
   std::atomic<bool> dropped{false};
   std::atomic<DWORD> started_at{0};
   std::atomic<DWORD> returned_at{0};
@@ -171,6 +195,9 @@ struct Shared final : std::enable_shared_from_this<Shared>, VirtualDelivery {
     facts.drag_returned = drag_returned.load();
     facts.end_operation = end_operation.load();
     facts.cancel_requested = cancel.load() || (cancel_requested && cancel_requested());
+    facts.shell_aborted = shell_aborted.load();
+    facts.all_delivered = AllDelivered();
+    facts.performed_reported = performed_set.load();
     facts.live_streams = live_streams.load();
     facts.active_reads = active_reads.load();
     facts.external_refs = ExternalRefs();
@@ -282,6 +309,10 @@ class StreamReader final : public IStream {
     if (shared_->close) shared_->close(stream_, static_cast<uint32_t>(index_));
     shared_->live_streams.fetch_sub(1);
     const uint64_t bytes = shared_->delivered[index_].load();
+    // Every release is traced: the order of stream releases against
+    // EndOperation and the performed effect is what tells how the shell
+    // finished (the partial note alone did not show a complete release).
+    shared_->Note("stream_released", static_cast<int32_t>(index_), stream_, S_OK, bytes);
     if (bytes < size_) shared_->Note("stream_partial", static_cast<int32_t>(index_), stream_, S_OK, bytes);
     shared_->Touch();
     shared_->RequestCheck();
@@ -383,11 +414,48 @@ class StreamReader final : public IStream {
     }
     shared_->Touch();
     if (read) *read = static_cast<ULONG>(bytes.size());
-    return bytes.size() == capacity ? S_OK : S_FALSE;
+    // S_FALSE means "the end of the stream has been reached", not "fewer
+    // bytes than asked": a short read at the 64 KiB chunk boundary with a
+    // larger buffer is NOT the end, and a copy engine that stops on S_FALSE
+    // would truncate the file at the first chunk. S_FALSE only once this read
+    // ran into EOF; the next Read then reports 0 bytes with S_FALSE.
+    return position_ >= size_ ? S_FALSE : S_OK;
   }
   HRESULT STDMETHODCALLTYPE Write(const void*, ULONG, ULONG* written) override {
     if (written) *written = 0;
     return STG_E_ACCESSDENIED;  // A drag-out never modifies the source.
+  }
+  // The shell's copy engine may copy a FILECONTENTS stream through
+  // CopyTo rather than its own Read/Write loop; E_NOTIMPL here failed such
+  // copies. Implemented as bounded Read/Write chunks; S_FALSE when the
+  // stream ended before `count` bytes (count 0 = copy to EOF).
+  HRESULT STDMETHODCALLTYPE CopyTo(IStream* destination, ULARGE_INTEGER count, ULARGE_INTEGER* read,
+                                   ULARGE_INTEGER* written) override {
+    if (!destination) return STG_E_INVALIDPOINTER;
+    if (read) read->QuadPart = 0;
+    if (written) written->QuadPart = 0;
+    if (dead_ || shared_->done.load()) return E_FAIL;
+    std::vector<unsigned char> buffer(kChunk);
+    uint64_t total = 0;
+    for (;;) {
+      const uint64_t wanted =
+          count.QuadPart != 0 ? (std::min)(static_cast<uint64_t>(kChunk), count.QuadPart - total)
+                              : kChunk;
+      ULONG got = 0;
+      const HRESULT pulled = Read(buffer.data(), static_cast<ULONG>(wanted), &got);
+      if (FAILED(pulled)) return pulled;
+      if (got == 0) break;  // EOF
+      ULONG put = 0;
+      const HRESULT stored = destination->Write(buffer.data(), got, &put);
+      if (FAILED(stored)) return stored;
+      total += put;
+      if (read) read->QuadPart = total;
+      if (written) written->QuadPart = total;
+      if (put < got) return STG_E_MEDIUMFULL;
+      if (count.QuadPart != 0 && total >= count.QuadPart) return S_OK;
+    }
+    // Ran into EOF: complete only when everything asked for was copied.
+    return count.QuadPart != 0 && total < count.QuadPart ? S_FALSE : S_OK;
   }
   HRESULT STDMETHODCALLTYPE Seek(LARGE_INTEGER distance, DWORD origin, ULARGE_INTEGER* position) override {
     uint64_t base;
@@ -419,9 +487,6 @@ class StreamReader final : public IStream {
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE SetSize(ULARGE_INTEGER) override { return STG_E_ACCESSDENIED; }
-  HRESULT STDMETHODCALLTYPE CopyTo(IStream*, ULARGE_INTEGER, ULARGE_INTEGER*, ULARGE_INTEGER*) override {
-    return E_NOTIMPL;
-  }
   HRESULT STDMETHODCALLTYPE Commit(DWORD) override { return S_OK; }
   HRESULT STDMETHODCALLTYPE Revert() override { return S_OK; }
   HRESULT STDMETHODCALLTYPE LockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override {
@@ -467,6 +532,10 @@ class DataObject final : public IDataObject, public IDropSource, public IDataObj
     } else if (IsEqualIID(iid, IID_IDropSource)) {
       *value = static_cast<IDropSource*>(this);
     } else if (IsEqualIID(iid, IID_IDataObjectAsyncCapability)) {
+      // The target asking for this is what decides whether it pulls after
+      // Drop returned; traced so a log shows whether Explorer negotiated
+      // the asynchronous protocol at all.
+      if (!async_queried_.exchange(true)) shared_->Note("async_queried");
       *value = static_cast<IDataObjectAsyncCapability*>(this);
     } else {
       return E_NOINTERFACE;
@@ -489,17 +558,30 @@ class DataObject final : public IDataObject, public IDropSource, public IDataObj
   // IDataObject
   HRESULT STDMETHODCALLTYPE GetData(FORMATETC* format, STGMEDIUM* medium) override {
     if (!format || !medium) return E_POINTER;
-    if (format->cfFormat == DescriptorFormat()) {
-      if (!(format->tymed & TYMED_HGLOBAL)) return DV_E_TYMED;
+    const FormatKind kind = KindOf(format->cfFormat);
+    if (kind == FormatKind::Descriptors) {
+      if (!(format->tymed & TYMED_HGLOBAL)) {
+        shared_->Note("get_rejected", -1, 0, DV_E_TYMED, format->tymed, 0, format->cfFormat);
+        return DV_E_TYMED;
+      }
       if (!descriptors_served_.exchange(true)) {
         shared_->Note("descriptors_served", -1, 0, S_OK, 0, 0, static_cast<uint32_t>(shared_->files.size()));
       }
       shared_->Touch();
+      // Every call is traced: the order of the shell's descriptor reads
+      // against the gesture (hover, drop, copy thread) is diagnostic.
+      shared_->Note("get_descriptors", -1, 0, S_OK, 0, 0, static_cast<uint32_t>(shared_->files.size()));
       return Descriptors(format, medium);
     }
-    if (format->cfFormat == ContentsFormat()) {
-      if (format->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
-      if (!(format->tymed & TYMED_ISTREAM)) return DV_E_TYMED;
+    if (kind == FormatKind::Contents) {
+      if (format->dwAspect != DVASPECT_CONTENT) {
+        shared_->Note("get_rejected", format->lindex, 0, DV_E_DVASPECT, format->tymed, 0, format->cfFormat);
+        return DV_E_DVASPECT;
+      }
+      if (!(format->tymed & TYMED_ISTREAM)) {
+        shared_->Note("get_rejected", format->lindex, 0, DV_E_TYMED, format->tymed, 0, format->cfFormat);
+        return DV_E_TYMED;
+      }
       if (format->lindex < 0 || static_cast<size_t>(format->lindex) >= shared_->files.size())
         return DV_E_LINDEX;
       if (shared_->done.load()) return E_FAIL;  // the delivery is final; nothing is served any more
@@ -513,10 +595,14 @@ class DataObject final : public IDataObject, public IDropSource, public IDataObj
       shared_->Touch();
       shared_->Note("stream_handled", static_cast<int32_t>(index), stream);
       medium->tymed = TYMED_ISTREAM;
-      medium->pstm = reader;  // ReleaseStgMedium releases it; that is the end signal.
+      // ReleaseStgMedium releases it; that is the end signal. pstm is the
+      // STGMEDIUM union payload: nothing else may be assigned after it.
+      medium->pstm = reader;
       medium->pUnkForRelease = nullptr;
-      medium->hGlobal = nullptr;
       return S_OK;
+    }
+    if (!rejected_other_.exchange(true)) {
+      shared_->Note("get_rejected", format->lindex, 0, DV_E_FORMATETC, format->tymed, 0, format->cfFormat);
     }
     return DV_E_FORMATETC;
   }
@@ -525,13 +611,28 @@ class DataObject final : public IDataObject, public IDropSource, public IDataObj
   }
   HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* format) override {
     if (!format) return E_POINTER;
-    if (format->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
+    const FormatKind kind = KindOf(format->cfFormat);
+    // The first query per format is what places the shell's interest on the
+    // timeline (before the first GiveFeedback, after the drop, ...); later
+    // ones repeat every DragOver and are not traced.
+    switch (kind) {
+      case FormatKind::Descriptors:
+        if (!queried_descriptors_.exchange(true)) shared_->Note("query_descriptors", -1, 0, S_OK, format->tymed);
+        break;
+      case FormatKind::Contents:
+        if (!queried_contents_.exchange(true)) shared_->Note("query_contents", format->lindex, 0, S_OK, format->tymed);
+        break;
+      default:
+        if (!queried_other_.exchange(true)) shared_->Note("query_other", format->lindex, 0, S_OK, format->tymed, 0, format->cfFormat);
+        break;
+    }
     if (!queried_.exchange(true)) shared_->Note("first_query");
-    if (format->cfFormat == DescriptorFormat()) {
+    if (format->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
+    if (kind == FormatKind::Descriptors) {
       if (format->lindex != -1) return DV_E_LINDEX;
       return (format->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_TYMED;
     }
-    if (format->cfFormat == ContentsFormat()) {
+    if (kind == FormatKind::Contents) {
       if (format->lindex != -1 &&
           (format->lindex < 0 || static_cast<size_t>(format->lindex) >= shared_->files.size()))
         return DV_E_LINDEX;
@@ -544,19 +645,41 @@ class DataObject final : public IDataObject, public IDropSource, public IDataObj
   }
   HRESULT STDMETHODCALLTYPE SetData(FORMATETC* format, STGMEDIUM* medium, BOOL release) override {
     if (!format || !medium) return E_POINTER;
-    const bool performed = format->cfFormat == PerformedEffectFormat();
-    if (!performed && format->cfFormat != LogicalPerformedEffectFormat()) return E_NOTIMPL;
+    const FormatKind kind = KindOf(format->cfFormat);
+    if (kind != FormatKind::Performed && kind != FormatKind::LogicalPerformed) {
+      // The shell may push its own formats (drag image bits, paste result);
+      // the first one is traced, repeats are not.
+      if (!set_other_.exchange(true)) {
+        shared_->Note("set_other", -1, 0, E_NOTIMPL, 0, 0, format->cfFormat);
+      }
+      return E_NOTIMPL;
+    }
     // Explorer reports what it really did here (NONE when the user cancels its
-    // copy dialog). Both formats carry one DWORD in an HGLOBAL.
-    if (format->tymed != TYMED_HGLOBAL || !medium->hGlobal) return DV_E_TYMED;
+    // copy dialog or the copy fails). Both formats carry one DWORD in an HGLOBAL.
+    if (format->tymed != TYMED_HGLOBAL || !medium->hGlobal) {
+      shared_->Note("set_rejected", -1, 0, DV_E_TYMED, format->tymed, 0, format->cfFormat);
+      return DV_E_TYMED;
+    }
     const auto* effect = static_cast<const DWORD*>(GlobalLock(medium->hGlobal));
     if (!effect) return E_FAIL;
     const DWORD value = *effect;
     GlobalUnlock(medium->hGlobal);
-    if (performed) {
+    if (kind == FormatKind::Performed) {
       shared_->performed_effect = value;
       shared_->performed_set = true;
       shared_->Note("performed_effect", -1, 0, S_OK, 0, 0, 0, value);
+      // An accepted drop followed by "performed NONE" is the shell's explicit
+      // abort of its own copy (its dialog cancelled, or the copy failed):
+      // nothing more is read, so the delivery is final once the Read being
+      // served has returned instead of waiting for a release that may be
+      // late or never come.
+      if (value == DROPEFFECT_NONE && shared_->dropped.load() && !shared_->end_operation.load()) {
+        shared_->shell_aborted = true;
+        shared_->Note("shell_aborted");
+        shared_->RequestCheck();
+      }
+    } else {
+      shared_->Note("logical_performed_effect", -1, 0, S_OK, 0, 0, 0, value);
     }
     if (release) ReleaseStgMedium(medium);
     return S_OK;
@@ -624,7 +747,11 @@ class DataObject final : public IDataObject, public IDropSource, public IDataObj
   }
   HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD effect) override {
     // OLE passes the effect the target returned from DragOver: the first
-    // non-NONE value is the moment the hover turned into "copy".
+    // non-NONE value is the moment the hover turned into "copy". The very
+    // first call (whatever the effect) marks when OLE's loop took over.
+    if (!feedback_seen_.exchange(true)) {
+      shared_->Note("feedback_first", -1, 0, S_OK, 0, 0, 0, effect);
+    }
     if (effect != DROPEFFECT_NONE && shared_->first_accept_at.load() == 0) {
       shared_->first_accept_at = GetTickCount();
       shared_->Note("target_accepts", -1, 0, S_OK, 0, 0, 0, effect);
@@ -705,15 +832,24 @@ class DataObject final : public IDataObject, public IDropSource, public IDataObj
     }
     GlobalUnlock(memory);
     medium->tymed = TYMED_HGLOBAL;
-    medium->hGlobal = memory;  // The caller owns and frees it.
+    // The caller owns and frees it. hGlobal is the STGMEDIUM union payload:
+    // nothing else may be assigned after it (a trailing `pstm = nullptr`
+    // handed Explorer a NULL descriptor block with S_OK).
+    medium->hGlobal = memory;
     medium->pUnkForRelease = nullptr;
-    medium->pstm = nullptr;
     return S_OK;
   }
 
   std::atomic<ULONG> references_{1};
   std::atomic<bool> descriptors_served_{false};
   std::atomic<bool> queried_{false};
+  std::atomic<bool> queried_descriptors_{false};
+  std::atomic<bool> queried_contents_{false};
+  std::atomic<bool> queried_other_{false};
+  std::atomic<bool> rejected_other_{false};
+  std::atomic<bool> set_other_{false};
+  std::atomic<bool> async_queried_{false};
+  std::atomic<bool> feedback_seen_{false};
   std::shared_ptr<Shared> shared_;
 };
 

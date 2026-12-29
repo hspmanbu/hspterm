@@ -10,6 +10,7 @@ import 'package:hspterm/workbench/explorer_export.dart';
 class FakeBackend implements ExplorerExportBackend {
   final begins = <({String path, String name, bool folder})>[];
   final inventories = <String, List<ExplorerExportEntry>>{};
+  final inventoryCalls = <String>[];
   final delivered = <String>[];
   final opened = <(String, int)>[];
   final reads = <(String, int, int)>[];
@@ -35,8 +36,10 @@ class FakeBackend implements ExplorerExportBackend {
   }
 
   @override
-  Future<List<ExplorerExportEntry>> inventory(String task) async =>
-      inventories[task] ??= [];
+  Future<List<ExplorerExportEntry>> inventory(String task) async {
+    inventoryCalls.add(task);
+    return inventories[task] ??= [];
+  }
 
   @override
   Future<void> deliver(String task) async => delivered.add(task);
@@ -491,6 +494,262 @@ void main() {
     });
   });
 
+  group('fast hand-off (plain files with a known size)', () {
+    late FakeBackend backend;
+    late List<ExplorerVirtualFile> offered;
+    late ExplorerDragSource offeredSource;
+    late Completer<ExplorerDragReport> report;
+    late List<String> log;
+    late ExplorerExportDelivery delivery;
+
+    /// One plain file, known size: the gesture must be able to start before
+    /// the engine answered anything beyond `begin`.
+    Future<void> prepared({int bytes = 5, bool inventoryReady = true}) async {
+      backend = FakeBackend();
+      offered = [];
+      report = Completer();
+      log = [];
+      delivery = ExplorerExportDelivery(
+        backend,
+        startDrag: ({required files, required source}) async {
+          offered = files;
+          offeredSource = source;
+          log.add('startDrag');
+          return ExplorerDragSession(report.future);
+        },
+      );
+      backend.data['rust-1'] = Uint8List.fromList([1, 2, 3, 4, 5]);
+      await delivery.add(
+        id: 7,
+        generation: 3,
+        path: '/srv/a.bin',
+        name: 'a.bin',
+        folder: false,
+        bytes: 5,
+      );
+      // The scan is still running on the engine: nobody has told it to wait.
+      if (inventoryReady) {
+        backend.inventories['task-1'] = [entry(0, 'a.bin', bytes: bytes)];
+      }
+      await delivery.prepare();
+    }
+
+    test('the gesture starts without the remote scan; inventory, delivery and open happen on the first pull', () async {
+      await prepared();
+      expect(delivery.lazy, true);
+      expect(
+        backend.inventoryCalls,
+        isEmpty,
+        reason: 'prepare did not ask the engine',
+      );
+      expect(
+        backend.delivered,
+        isEmpty,
+        reason: 'no delivery phase before the pull',
+      );
+      expect(offered, isEmpty);
+      final session = await delivery.start();
+      expect(log, ['startDrag'], reason: 'DoDragDrop could run right away');
+      expect(offered.map((f) => (f.name, f.bytes, f.directory)), [
+        ('a.bin', 5, false),
+      ]);
+      expect(backend.delivered, isEmpty);
+      // Explorer's copy thread pulls only now: one bounded native Read.
+      await offeredSource.open(0, 31);
+      expect(backend.inventoryCalls, ['task-1']);
+      expect(backend.delivered, ['task-1']);
+      expect(backend.opened, [
+        ('task-1', 0),
+      ], reason: 'the plan node comes from the engine');
+      expect((await offeredSource.read(31, 0, 5)).length, 5);
+      report.complete(
+        const ExplorerDragReport(
+          dropped: true,
+          effect: 1,
+          errors: 0,
+          delivered: [5],
+          end: ExplorerDragEnd.explorerDone,
+          streams: 1,
+          readCalls: 1,
+        ),
+      );
+      await session.finished;
+      await delivery.end(
+        const ExplorerDragReport(
+          dropped: true,
+          effect: 1,
+          errors: 0,
+          delivered: [5],
+          end: ExplorerDragEnd.explorerDone,
+        ),
+      );
+      expect(backend.finished.map((f) => f.$2), ['complete']);
+      expect(backend.delivered, ['task-1'], reason: 'delivered once');
+    });
+
+    test('a concurrent second pull of the same file shares the resolution and opens its own stream', () async {
+      await prepared();
+      await delivery.start();
+      final results = await Future.wait([
+        offeredSource.open(0, 1),
+        offeredSource.open(0, 2),
+      ]);
+      expect(results, [null, null]);
+      expect(backend.opened, [('task-1', 0), ('task-1', 0)]);
+      expect(backend.delivered, ['task-1']);
+    });
+
+    test('a file that changed since the listing is refused at the pull, never served truncated', () async {
+      await prepared(bytes: 9);
+      await delivery.start();
+      await expectLater(offeredSource.open(0, 1), throwsStateError);
+      expect(backend.opened, isEmpty);
+      expect(
+        backend.delivered,
+        isEmpty,
+        reason: 'the delivery phase never began',
+      );
+      await delivery.end(
+        const ExplorerDragReport(
+          dropped: true,
+          effect: 1,
+          errors: 1,
+          delivered: [0],
+          end: ExplorerDragEnd.explorerDone,
+        ),
+      );
+      expect(backend.finished.single.$2, 'failed');
+    });
+
+    test('a type change at the pull is refused', () async {
+      await prepared();
+      backend.inventories['task-1'] = [entry(0, 'a.bin', directory: true)];
+      await delivery.start();
+      await expectLater(offeredSource.open(0, 1), throwsStateError);
+      expect(backend.opened, isEmpty);
+    });
+
+    test('dropped but never pulled: the task is registered before finishing so the engine records it unread', () async {
+      await prepared();
+      await delivery.start();
+      await delivery.end(
+        const ExplorerDragReport(
+          dropped: true,
+          effect: 1,
+          errors: 0,
+          delivered: [0],
+          end: ExplorerDragEnd.noPullTimeout,
+        ),
+      );
+      expect(backend.delivered, [
+        'task-1',
+      ], reason: 'the engine saw a delivery phase');
+      expect(
+        backend.finished.single.$2,
+        'complete',
+        reason: 'the engine downgrades it to Cancelled/未请求数据流 from bytes',
+      );
+      expect(backend.cancelled, isEmpty);
+    });
+
+    test('a gesture the user cancelled never registers the delivery', () async {
+      await prepared();
+      await delivery.start();
+      await delivery.end(
+        const ExplorerDragReport(
+          dropped: false,
+          effect: 0,
+          errors: 0,
+          delivered: [0],
+          end: ExplorerDragEnd.notYet,
+        ),
+      );
+      expect(backend.delivered, isEmpty);
+      expect(backend.finished.single.$2, 'cancelled');
+    });
+
+    test('an unknown size or a folder keeps the scanned hand-off', () async {
+      await prepared();
+      final unknown = ExplorerExportDelivery(
+        backend,
+        startDrag: ({required files, required source}) async =>
+            ExplorerDragSession(report.future),
+      );
+      await unknown.add(
+        id: 7,
+        generation: 3,
+        path: '/srv/b.bin',
+        name: 'b.bin',
+        folder: false,
+      );
+      backend.inventories['task-2'] = [entry(0, 'b.bin', bytes: 7)];
+      final scanned = unknown.prepare();
+      expect(unknown.lazy, false);
+      await scanned;
+      expect(unknown.files.single.bytes, 7);
+      expect(backend.delivered, isEmpty);
+      await unknown.start();
+      expect(backend.delivered, [
+        'task-2',
+      ], reason: 'scanned trees deliver before the gesture');
+    });
+
+    test('the end stage names what the shell did and what the app did', () {
+      ExplorerDragReport end(
+        ExplorerDragEnd kind, {
+        bool dropped = true,
+        int errors = 0,
+      }) => ExplorerDragReport(
+        dropped: dropped,
+        effect: 1,
+        errors: errors,
+        delivered: const [],
+        end: kind,
+      );
+      expect(
+        ExplorerExportDelivery.endStage(end(ExplorerDragEnd.explorerDone)),
+        (stage: 'end_explorer_done', failed: false),
+      );
+      expect(
+        ExplorerExportDelivery.endStage(end(ExplorerDragEnd.explorerReleased)),
+        (stage: 'end_released', failed: false),
+      );
+      expect(
+        ExplorerExportDelivery.endStage(end(ExplorerDragEnd.explorerAborted)),
+        (stage: 'end_aborted', failed: true),
+      );
+      expect(
+        ExplorerExportDelivery.endStage(end(ExplorerDragEnd.noPullTimeout)),
+        (stage: 'end_no_pull', failed: true),
+      );
+      expect(
+        ExplorerExportDelivery.endStage(end(ExplorerDragEnd.idleTimeout)),
+        (stage: 'end_idle', failed: true),
+      );
+      expect(
+        ExplorerExportDelivery.endStage(
+          end(ExplorerDragEnd.cancelled, dropped: false),
+        ),
+        (stage: 'end_not_dropped', failed: false),
+      );
+      expect(ExplorerExportDelivery.endStage(end(ExplorerDragEnd.cancelled)), (
+        stage: 'end_cancelled',
+        failed: false,
+      ));
+      expect(
+        ExplorerExportDelivery.endStage(
+          end(ExplorerDragEnd.explorerDone, errors: 2),
+        ),
+        (stage: 'end_read_failed', failed: true),
+      );
+      expect(
+        ExplorerDragEnd.parse('ExplorerAborted'),
+        ExplorerDragEnd.explorerAborted,
+      );
+      expect(ExplorerDragEnd.parse('ExplorerAborted').timedOut, false);
+    });
+  });
+
   group('ExplorerDragHost', () {
     const channel = ExplorerDragHost.channel;
     final messenger =
@@ -522,6 +781,9 @@ void main() {
     setUp(() {
       sent = [];
       reply = Completer();
+      // Dart stages are not mirrored to the runner here: the mock would
+      // record them as channel calls and the tests count exact call lists.
+      ExplorerDragHost.mirrorToRunner = false;
       messenger.setMockMethodCallHandler(channel, (call) async {
         sent.add(call);
         if (call.method != 'startDrag') return null;
@@ -543,6 +805,7 @@ void main() {
         );
       } catch (_) {}
       messenger.setMockMethodCallHandler(channel, null);
+      ExplorerDragHost.mirrorToRunner = false;
     });
 
     test(
@@ -787,6 +1050,99 @@ void main() {
       expect(ExplorerDragEnd.parse('NoPullTimeout').timedOut, true);
       expect(ExplorerDragEnd.parse('something-else'), ExplorerDragEnd.notYet);
     });
+
+    test(
+      'the gesture reply is traced: duration, dropped and copy effect',
+      () async {
+        final traces = <ExplorerDragTrace>[];
+        ExplorerDragHost.onTrace = traces.add;
+        addTearDown(
+          () =>
+              ExplorerDragHost.onTrace = (trace) =>
+                  ExplorerDragHost.logTraceToRunLog(AppRunLog.instance, trace),
+        );
+        source = _Source();
+        final start = ExplorerDragHost.start(
+          files: const [ExplorerVirtualFile(name: 'a', bytes: 3)],
+          source: source,
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          traces.where((t) => t.stage == 'gesture_returned'),
+          isEmpty,
+          reason: 'nothing before DoDragDrop returned',
+        );
+        reply.complete({'dropped': true, 'copied': true});
+        await start;
+        final returned = traces.singleWhere(
+          (t) => t.stage == 'gesture_returned',
+        );
+        expect(returned.count, 1);
+        expect(returned.bytes, 1, reason: 'dropped');
+        expect(returned.effect, 1, reason: 'copied');
+        expect(returned.failed, false);
+        // The shell lets go; a start that fails before the gesture is a traced
+        // failure.
+        await native(
+          const MethodCall('finished', {
+            'dropped': true,
+            'effect': 1,
+            'errors': 0,
+            'delivered': [3],
+          }),
+        );
+        failStart = true;
+        await expectLater(
+          ExplorerDragHost.start(
+            files: const [ExplorerVirtualFile(name: 'a', bytes: 3)],
+            source: source,
+          ),
+          throwsA(isA<PlatformException>()),
+        );
+        expect(traces.last.stage, 'gesture_failed');
+        expect(traces.last.failed, true);
+        final log = AppRunLog();
+        for (final trace in traces) {
+          ExplorerDragHost.logTraceToRunLog(log, trace);
+        }
+        expect(
+          log.export(''),
+          contains(
+            'ui.transferEnqueued kind=explorer_export result=gesture_returned',
+          ),
+        );
+        expect(
+          log.export(''),
+          contains(
+            'ui.transferStateFailed kind=explorer_export result=gesture_failed',
+          ),
+        );
+      },
+    );
+
+    test(
+      'Dart stages are mirrored to the runner as a `trace` call when enabled',
+      () async {
+        ExplorerDragHost.mirrorToRunner = true;
+        ExplorerDragHost.trace(
+          const ExplorerDragTrace(stage: 'handoff', count: 3, bytes: 1),
+        );
+        await Future<void>.delayed(Duration.zero);
+        final mirrored = sent.where((call) => call.method == 'trace');
+        expect(mirrored, hasLength(1));
+        expect(mirrored.single.arguments, {
+          'stage': 'handoff',
+          'index': -1,
+          'stream': 0,
+          'hr': 0,
+          'ms': 0,
+          'durationMs': 0,
+          'bytes': 1,
+          'count': 3,
+          'effect': 0,
+        });
+      },
+    );
 
     test('native diagnostics reach the trace sink as numbers and the run log as'
         ' one allowlisted line each', () async {

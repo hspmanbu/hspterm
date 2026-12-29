@@ -220,6 +220,25 @@ pub(crate) fn failure(
         ),
     );
 }
+/// Structured, address-free trace of one batched remote delete: fixed stage
+/// and outcome words, the batch count and elapsed milliseconds. Never a
+/// path, a command, server text or a channel id — the user's log from the
+/// "deleting 5 items forever" report had no delete line at all, so every
+/// stage the batch passes through is recorded here.
+pub(crate) fn remote_delete(
+    stage: &'static str,
+    batch: usize,
+    elapsed_ms: u64,
+    detail: &str,
+    id: u32,
+    generation: u64,
+) {
+    log().lock().push(
+        "INFO",
+        "remote_delete",
+        &format!("stage={stage} batch={batch} elapsedMs={elapsed_ms}{detail} terminal={id} generation={generation}"),
+    );
+}
 /// Structured, address-free diagnostics of a directory listing that failed
 /// for a real reason (a withdrawn request never reaches this): fixed step,
 /// stage and class words, the directory request count on the terminal and
