@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hspterm/prototype/app.dart';
+import 'package:hspterm/prototype/files.dart';
 import 'package:hspterm/prototype/model.dart';
 
 Future<void> mount(
@@ -139,20 +140,34 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('collapse-sftp')));
       await tester.pumpAndSettle();
       expect(m.sidebar, false);
+      // Collapsed: the icon rail stays at the window's left edge, no panel,
+      // nothing lit; the terminal takes the rest.
+      final rail = find.byKey(const ValueKey('side-rail'));
+      expect(rail, findsOneWidget);
+      expect(tester.getRect(rail).left, 0);
+      expect(find.byKey(const ValueKey('sidebar-grip')), findsNothing);
+      expect(find.byType(SftpSidebar), findsNothing);
       final width = m.sidebarWidth;
       m.selectTab(m.tabs.last.id);
       await tester.pumpAndSettle();
       expect(m.sidebarWidth, width);
       expect(m.sidebar, false);
-      await tester.tap(find.byKey(const ValueKey('expand-sftp')));
+      // The rail's SFTP entry is the old strip's "展开 SFTP": it opens the
+      // panel that was last in front.
+      await tester.tap(find.byKey(const ValueKey('side-rail-sftp')));
       await tester.pumpAndSettle();
       expect(m.sidebar, true);
+      expect(find.byType(SftpSidebar), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('maximize-files')));
       await tester.pumpAndSettle();
+      // Maximized, the file list still starts beside the rail (the rail is
+      // never covered), with no dead margin of its own.
       expect(
-        tester.getRect(find.byKey(const ValueKey('file-README.md'))).left,
+        tester.getRect(find.byKey(const ValueKey('file-README.md'))).left -
+            tester.getRect(rail).right,
         lessThan(15),
       );
+      expect(find.byKey(const ValueKey('sidebar-grip')), findsNothing);
       await tester.tap(find.byKey(const ValueKey('maximize-files')));
       await tester.pumpAndSettle();
       await mount(tester, m, size: const Size(720, 540));

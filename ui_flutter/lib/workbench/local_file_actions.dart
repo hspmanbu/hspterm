@@ -47,6 +47,28 @@ Future<bool> openLocalUri(Uri uri, {bool? directory}) async {
 /// A `Uri.directory` keeps its trailing slash; a plain file URI has none.
 bool _looksLikeDirectory(Uri uri) => uri.path.endsWith('/');
 
+/// 打开所在位置 of a local file: Windows selects it in Explorer through the
+/// runner's Unicode `reveal` (a filesystem path, never a file:/// URL);
+/// elsewhere the system opens its folder — the best a desktop file manager
+/// offers there. The platform ([windows]) is a parameter like
+/// [normalizeLocalPath]'s, for the tests.
+Future<bool> revealLocalFile(String path, {bool? windows}) async {
+  final win = windows ?? Platform.isWindows;
+  final normalized = normalizeLocalPath(path, windows: win);
+  // A file that vanished since the listing has nowhere to be revealed.
+  if (!File(normalized).existsSync()) return false;
+  if (win) {
+    await const MethodChannel('hspterm/prototype_window')
+        .invokeMethod<void>('reveal', {'path': normalized});
+    return true;
+  }
+  final context = p.Context(style: win ? p.Style.windows : p.Style.posix);
+  return openLocalUri(
+    Uri.directory(context.dirname(normalized), windows: win),
+    directory: true,
+  );
+}
+
 /// Shows the system's "打开方式" picker for a local file whose type has no
 /// association the app can trust (an unknown suffix): Windows opens its
 /// shell picker for the path; elsewhere there is no picker to summon, so the

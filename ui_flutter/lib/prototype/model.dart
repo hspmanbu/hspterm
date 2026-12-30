@@ -6,9 +6,10 @@ import '../workbench/local_files_model.dart';
 
 enum WorkPage { workspace, hosts, settings }
 
-/// Touch shell: the three contents of the side panel in landscape — the
-/// SFTP list, the transfer queue (a panel of its own, like the two file
-/// lists) and 本地文件. Desktop never reads this.
+/// The three contents of the side panel: the SFTP list, the transfer queue
+/// (a panel of its own, like the two file lists) and 本地文件. The touch
+/// shell's landscape rail and the desktop's fixed icon rail both switch
+/// between them (see [WorkbenchModel.toggleTouchPanel]).
 enum WorkbenchPanel { sftp, queue, local }
 
 enum TransferState {
@@ -915,15 +916,21 @@ class WorkbenchModel extends ChangeNotifier {
     changed();
   }
 
-  /// Touch shell: the content the open side panel shows. The queue page
-  /// wins over the file lists, then the 本地文件 choice; otherwise SFTP.
+  /// The content the open side panel shows: the queue page wins over the
+  /// file lists, then the 本地文件 choice; otherwise SFTP. The touch shell's
+  /// landscape rail and the desktop's icon rail read it alike.
   WorkbenchPanel get touchPanel => queueMaximized
       ? WorkbenchPanel.queue
       : localFiles
       ? WorkbenchPanel.local
       : WorkbenchPanel.sftp;
 
-  /// Touch shell: shows [panel] in the side panel (opening it if needed).
+  /// Whether the SFTP list itself is in front: the panel open with neither
+  /// the queue page nor 本地文件 over it. A directory follow or a refresh
+  /// after a mutation is only worth a listing then.
+  bool get sftpListInFront => sidebar && !queueMaximized && !localFiles;
+
+  /// Shows [panel] in the side panel (opening it if needed).
   void openTouchPanel(WorkbenchPanel panel) {
     sidebar = true;
     queueMaximized = panel == WorkbenchPanel.queue;
@@ -932,9 +939,10 @@ class WorkbenchModel extends ChangeNotifier {
     changed();
   }
 
-  /// Touch shell rail: a tap on the entry already in front collapses the
-  /// panel (the terminal gets the whole width); any other tap shows that
-  /// panel's content.
+  /// The panel rail (the touch shell's landscape rail and the desktop's
+  /// icon rail): a tap on the entry already in front collapses the panel
+  /// (the terminal gets the whole width); any other tap shows that panel's
+  /// content in its place.
   void toggleTouchPanel(WorkbenchPanel panel) {
     if (sidebar && touchPanel == panel) {
       sidebar = false;
@@ -946,13 +954,26 @@ class WorkbenchModel extends ChangeNotifier {
     openTouchPanel(panel);
   }
 
-  /// Touch shell rail on the quick-connect page (landscape): SFTP and the
-  /// queue belong to the workbench, so the page makes way for it — the
-  /// phone's pane-tab rule — and the tapped panel opens. Never the collapse
-  /// a second tap means on the workbench: no panel was in front of the page.
+  /// The rail beside the quick-connect page: SFTP and the queue belong to
+  /// the workbench, so the page makes way for it — the phone's pane-tab
+  /// rule — and the tapped panel opens. Never the collapse a second tap
+  /// means on the workbench: no panel was in front of the page.
   void leaveStartPageForTouchPanel(WorkbenchPanel panel) {
     startPage = false;
     openTouchPanel(panel);
+  }
+
+  /// Shows the SFTP list in the side panel where another panel was in
+  /// front — the rail's SFTP entry without its collapse toggle. A terminal
+  /// path location ends here: the file it selected must be seen, so the
+  /// queue page and 本地文件 give way. A maximized SFTP panel stays
+  /// maximized.
+  void revealSftpPanel() {
+    if (sftpListInFront) return;
+    sidebar = true;
+    queueMaximized = false;
+    localFiles = false;
+    changed();
   }
 
   void queueToggle() {

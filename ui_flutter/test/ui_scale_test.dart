@@ -50,6 +50,15 @@ void main() {
     final scaleOnly = parseUiLayoutPrefs('{"version":1,"uiScaleStep":0}')!;
     expect(scaleOnly.uiScale, 1.0);
     expect(scaleOnly.sidePanelWidth, isNull);
+    expect(scaleOnly.sidePanel, isNull, reason: 'a file from before the rail');
+    expect(scaleOnly.sidePanelOpen, isNull);
+    // The desktop icon rail's state rides along: which panel, whether open.
+    final rail = parseUiLayoutPrefs(
+      '{"version":1,"uiScaleStep":0,"sidePanelWidth":412,'
+      '"sidePanel":"local","sidePanelOpen":false}',
+    )!;
+    expect(rail.sidePanel, WorkbenchPanel.local);
+    expect(rail.sidePanelOpen, isFalse);
     for (final bad in [
       'not json',
       '{"version":2,"uiScaleStep":1}',
@@ -58,6 +67,9 @@ void main() {
       '{"version":1,"uiScaleStep":1,"sidePanelWidth":"wide"}',
       '{"version":1,"uiScaleStep":1,"sidePanelWidth":-5}',
       '{"version":1,"uiScaleStep":1,"sidePanelWidth":1e9}',
+      '{"version":1,"uiScaleStep":1,"sidePanel":"terminal"}',
+      '{"version":1,"uiScaleStep":1,"sidePanel":2}',
+      '{"version":1,"uiScaleStep":1,"sidePanelOpen":"yes"}',
     ]) {
       expect(parseUiLayoutPrefs(bad), isNull, reason: bad);
     }
@@ -86,11 +98,23 @@ void main() {
     final back = await gateway.load();
     expect(back.uiScale, 1.5);
     expect(back.sidePanelWidth, 412.5, reason: 'half-dp precision');
+    // The desktop panel state round-trips with it; the panel is stored by
+    // name, so a later build can tell what it was.
+    await gateway.save(
+      back.copyWith(sidePanel: WorkbenchPanel.queue, sidePanelOpen: true),
+    );
+    expect(file.readAsStringSync(), contains('"sidePanel":"queue"'));
+    expect(file.readAsStringSync(), contains('"sidePanelOpen":true'));
+    final state = await gateway.load();
+    expect(state.sidePanel, WorkbenchPanel.queue);
+    expect(state.sidePanelOpen, isTrue);
+    expect(state.sidePanelWidth, 412.5, reason: 'the width survived the write');
     // A damaged or future file reads as the defaults instead of throwing.
     file.writeAsStringSync('{broken');
     final damaged = await gateway.load();
     expect(damaged.uiScale, 1.0);
     expect(damaged.sidePanelWidth, isNull);
+    expect(damaged.sidePanel, isNull);
     file.writeAsStringSync('{"version":7}');
     expect((await gateway.load()).uiScale, 1.0);
   });
@@ -123,6 +147,39 @@ void main() {
     expect(gateway.saves.last.uiScale, 1.5);
     expect(controller.sidePanelWidth, 360);
     expect(controller.error, isNull);
+  });
+
+  test('controller: the desktop panel state saves at once with the rest, loads back, and a failed save keeps it for this run', () async {
+    final gateway = MemoryGateway();
+    final controller = UiLayoutPreferenceController(gateway: gateway);
+    addTearDown(controller.dispose);
+    expect(controller.sidePanel, isNull);
+    expect(controller.sidePanelOpen, isNull);
+    await controller.load();
+    controller.setSidePanel(open: true, panel: WorkbenchPanel.queue);
+    expect(controller.sidePanel, WorkbenchPanel.queue);
+    expect(controller.sidePanelOpen, isTrue);
+    expect(gateway.saves.single.sidePanel, WorkbenchPanel.queue);
+    expect(gateway.saves.single.sidePanelOpen, isTrue);
+    // A later scale change carries the panel state along.
+    await controller.setUiScale(1.3);
+    expect(gateway.saves.last.sidePanel, WorkbenchPanel.queue);
+    expect(gateway.saves.last.sidePanelOpen, isTrue);
+    expect(gateway.saves.last.uiScale, 1.3);
+    // The next start reads back what was stored.
+    final again = UiLayoutPreferenceController(gateway: gateway);
+    addTearDown(again.dispose);
+    await again.load();
+    expect(again.sidePanel, WorkbenchPanel.queue);
+    expect(again.sidePanelOpen, isTrue);
+    expect(again.uiScale, 1.3);
+    // A failed write keeps the state in effect for this run and says so.
+    gateway.failSave = true;
+    again.setSidePanel(open: false, panel: WorkbenchPanel.local);
+    expect(again.sidePanelOpen, isFalse);
+    expect(again.sidePanel, WorkbenchPanel.local);
+    await Future<void>.delayed(Duration.zero);
+    expect(again.error, contains('保存侧面板状态失败'));
   });
 
   test(

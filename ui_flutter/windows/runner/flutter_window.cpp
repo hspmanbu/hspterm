@@ -14,6 +14,7 @@
 #include <flutter/standard_method_codec.h>
 #include "utils.h"
 #include "secure_unlock.h"
+#include "desktop_places.h"
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -367,6 +368,11 @@ bool FlutterWindow::OnCreate() {
       } else if (!RevealInExplorer(wide)) {
         result->Error("reveal_failed", "Windows未能定位并选中文件"); return;
       }
+    } else if (method == "desktopPlaces") {
+      // The 本地文件 panel's desktop roots: known folders by the shell
+      // (OneDrive redirection included) and the mounted drive letters,
+      // typed without touching the media. Nothing here opens a dialog.
+      result->Success(flutter::EncodableValue(DesktopPlacesReply()));
     } else if (method == "ensureDialogVisible") {
       // A Flutter dialog is clipped to this window's client area. When the
       // window hangs off the monitor a centered dialog can end up (partly)

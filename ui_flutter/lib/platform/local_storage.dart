@@ -8,15 +8,29 @@ import '../workbench/file_kinds.dart';
 import '../workbench/file_size.dart';
 import '../workbench/local_file_actions.dart';
 import 'android_file.dart';
+import 'desktop_places.dart';
 
-/// Where the "本地文件" panel may browse on Android: the app's own storage,
+/// Where the "本地文件" panel may browse: on Android the app's own storage,
 /// the whole shared storage (Android 11+ "所有文件访问权限", read by path),
 /// a removable volume (a USB / OTG drive or an SD card, `/storage/XXXX-XXXX`,
-/// read by path under the same grant), plus the directories the user
+/// read by path under the same grant), and the directories the user
 /// authorized through the Storage Access Framework
 /// (`ACTION_OPEN_DOCUMENT_TREE`, persisted grants) — the fallback when that
-/// permission is not granted, and the only way on Android 10 and below.
-enum LocalRootKind { app, storage, tree, volume }
+/// permission is not granted, and the only way on Android 10 and below. On
+/// a desktop the shell's well-known folders — [home] (主目录), [downloads],
+/// [desktop], [documents] — and every mounted drive letter ([drive]; a U 盘
+/// among them), beside the app's own data directory ([app]).
+enum LocalRootKind {
+  app,
+  storage,
+  tree,
+  volume,
+  home,
+  downloads,
+  desktop,
+  documents,
+  drive,
+}
 
 class LocalRoot {
   const LocalRoot({
@@ -25,6 +39,7 @@ class LocalRoot {
     required this.kind,
     this.uri,
     this.path,
+    this.removable = false,
   });
   final String id, name;
   final LocalRootKind kind;
@@ -34,8 +49,12 @@ class LocalRoot {
 
   /// Filesystem path: always for the app root, the shared-storage root and a
   /// removable volume; for a tree only when the provider exposes its volume
-  /// by path (internal/shared storage).
+  /// by path (internal/shared storage). A drive root spells its letter
+  /// (`C:`); [LocalDirectory.path] completes it.
   final String? path;
+
+  /// A [LocalRootKind.drive] on removable media (a USB stick, an SD card).
+  final bool removable;
 }
 
 /// Android 11+ "所有文件访问权限" as far as the panel is concerned.
@@ -109,14 +128,23 @@ class LocalDirectory {
   /// Document URI of this directory inside the tree (null at the tree root).
   final String? parentUri;
 
-  /// Breadcrumb path: `/<root name>/<relative>`.
-  String get displayPath =>
-      relative.isEmpty ? '/${root.name}' : '/${root.name}/$relative';
+  /// Breadcrumb path: `/<root name>/<relative>`; a drive reads the way the
+  /// system spells it (`C:/Users`).
+  String get displayPath {
+    if (root.kind == LocalRootKind.drive) {
+      return relative.isEmpty ? '${root.name}/' : '${root.name}/$relative';
+    }
+    return relative.isEmpty ? '/${root.name}' : '/${root.name}/$relative';
+  }
 
-  /// Filesystem path, when the whole chain maps to one.
+  /// Filesystem path, when the whole chain maps to one. A drive root is a
+  /// letter (`C:`), which on its own would name the drive's current
+  /// directory rather than its root: the root is `C:/`.
   String? get path {
     final base = root.path;
-    return base == null ? null : '$base${relative.isEmpty ? '' : '/$relative'}';
+    if (base == null) return null;
+    if (relative.isNotEmpty) return '$base/$relative';
+    return base.endsWith(':') ? '$base/' : base;
   }
 }
 
@@ -183,6 +211,12 @@ abstract class LocalStorageBackend {
   /// Opens a file with the system; a directory in the system file manager.
   /// False when the folder could not be shown anywhere.
   Future<bool> open(LocalEntry entry, {List<String>? mimes});
+
+  /// 打开所在位置: shows the entry where it lives — a file selected in the
+  /// system file manager where the platform can (Windows Explorer), else
+  /// its folder; a folder in the file manager. False when the entry has no
+  /// filesystem path or nothing opened.
+  Future<bool> reveal(LocalEntry entry);
 
   /// Streams a local file into a new document through the system picker
   /// ("保存到…"). False when cancelled.
@@ -382,6 +416,8 @@ class MemoryLocalStorage implements LocalStorageBackend {
   @override
   Future<bool> open(LocalEntry entry, {List<String>? mimes}) async => true;
   @override
+  Future<bool> reveal(LocalEntry entry) async => true;
+  @override
   Future<bool> saveAs(LocalEntry entry) async => false;
 }
 
@@ -390,10 +426,14 @@ class MemoryLocalStorage implements LocalStorageBackend {
 /// (the root and its first-level folders, which the SAF picker refuses to
 /// grant), and authorized trees through the Storage Access Framework.
 class PlatformLocalStorage implements LocalStorageBackend {
-  PlatformLocalStorage();
+  PlatformLocalStorage({this.places = const PlatformDesktopPlaces()});
   LocalRoot? _appRoot;
   @override
   LocalRoot get appRoot => _appRoot ?? (throw StateError('本地存储尚未初始化'));
+
+  /// The desktop's well-known folders and drive letters (see
+  /// [DesktopPlaces]); never asked on Android.
+  final DesktopPlaces places;
 
   /// `<app support>/HSPTerm`: where "下载到本地文件" lands and what the
   /// app root shows. Created by [prepare].
@@ -441,7 +481,10 @@ class PlatformLocalStorage implements LocalStorageBackend {
       ..createSync(recursive: true);
     _appRoot = LocalRoot(
       id: 'app',
-      name: '应用内部存储',
+      // Android calls the app's own storage 应用内部存储 (beside 手机内部
+      // 存储 and the U 盘); a desktop has nothing else to tell it apart
+      // from, and it is the app's data directory there.
+      name: androidSafSupported ? '应用内部存储' : '应用数据目录',
       kind: LocalRootKind.app,
       path: directory.path,
     );
@@ -492,7 +535,7 @@ class PlatformLocalStorage implements LocalStorageBackend {
   @override
   Future<List<LocalRoot>> roots() async {
     if (_appRoot == null) await prepare();
-    if (!androidSafSupported) return [appRoot];
+    if (!androidSafSupported) return _desktopRoots();
     final access = await allFilesAccess();
     final result = <LocalRoot>[appRoot];
     if (access.granted) {
@@ -512,6 +555,50 @@ class PlatformLocalStorage implements LocalStorageBackend {
     }
     return result;
   }
+
+  /// Desktop: the shell's well-known folders (主目录, 下载, 桌面, 文档) and
+  /// every mounted drive letter — a U 盘 among them, marked [LocalRoot.removable]
+  /// — then the app's own data directory last. Enumerated afresh on every
+  /// call: a drive plugged in or pulled out shows up at the next refresh. A
+  /// failed enumeration leaves the app root alone.
+  Future<List<LocalRoot>> _desktopRoots() async {
+    final result = <LocalRoot>[];
+    try {
+      for (final place in await places.places()) {
+        result.add(
+          LocalRoot(
+            id: place.id,
+            name: place.name,
+            kind: switch (place.id) {
+              'home' => LocalRootKind.home,
+              'downloads' => LocalRootKind.downloads,
+              'desktop' => LocalRootKind.desktop,
+              _ => LocalRootKind.documents,
+            },
+            path: place.path,
+          ),
+        );
+      }
+      for (final drive in await places.drives()) {
+        result.add(
+          LocalRoot(
+            id: '$driveRootIdPrefix${drive.path}',
+            name: drive.path,
+            kind: LocalRootKind.drive,
+            path: drive.path,
+            removable: drive.removable,
+          ),
+        );
+      }
+    } on Object {
+      // The shell's enumeration is a convenience; the app root remains.
+    }
+    result.add(appRoot);
+    return result;
+  }
+
+  /// Root id prefix of a desktop drive letter (`drive:C:`).
+  static const driveRootIdPrefix = 'drive:';
 
   @override
   Future<LocalRoot?> pickRoot() async {
@@ -886,6 +973,23 @@ class PlatformLocalStorage implements LocalStorageBackend {
       if (uri == null) return false;
       await copyAndroidDocument(uri, path);
       return true;
+    } on PlatformException catch (error) {
+      throw StateError(androidFileError(error));
+    }
+  }
+
+  @override
+  Future<bool> reveal(LocalEntry entry) async {
+    // A folder is shown the way 打开 shows it.
+    if (entry.directory) return open(entry);
+    final path = entry.path;
+    if (path == null) return false;
+    if (!androidSafSupported) return revealLocalFile(path);
+    // Android: no file manager selects a file; its folder on the shared
+    // storage is the nearest (an app-private one is invisible to every
+    // file manager, and the panel reports that).
+    try {
+      return await viewAndroidDirectory(File(path).parent.path);
     } on PlatformException catch (error) {
       throw StateError(androidFileError(error));
     }

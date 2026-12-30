@@ -19,6 +19,8 @@ import 'dart:io';
 import 'design.dart';
 import '../workbench/file_kinds.dart';
 import '../workbench/file_preview.dart' show openAsMimes;
+import '../workbench/local_files_model.dart';
+import '../workbench/panel_transfer.dart';
 import '../src/rust/api.dart' as rust;
 import '../run_log.dart';
 import 'model.dart';
@@ -30,6 +32,7 @@ import 'local_directory_picker.dart';
 import 'file_columns_touch.dart';
 import 'touch_downloads.dart';
 import '../platform/explorer_drop.dart';
+import '../platform/local_storage.dart' show LocalEntry;
 import '../platform/touch_shell.dart';
 import '../app_notice.dart';
 
@@ -1855,6 +1858,13 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
     }
   }
 
+  /// "下载至本地面板当前目录" (desktop context menu): the selection downloads
+  /// into the directory the 本地文件 panel shows now through the usual
+  /// transfer queue (see [downloadToLocalPanel], which the icon rail's drop
+  /// target and the local panel's 粘贴 share).
+  Future<void> _downloadToLocalPanel(List<DemoFile> files) =>
+      downloadToLocalPanel(context, m, p, files, touch: _touch);
+
   Future<void> download(List<DemoFile> files) async {
     if (files.isEmpty) return;
     final target = p;
@@ -2506,6 +2516,15 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
       onPressed: () => _dispatchFileAction('download'),
       child: const Text('下载'),
     ),
+    // Desktop: into the directory the 本地文件 panel shows, no picker (see
+    // _downloadToLocalPanel). The touch shell keeps 发送到本地文件 below.
+    if (!_touch)
+      MenuItemButton(
+        style: _menuItemStyle(context),
+        key: const ValueKey('file-menu-download-local-current'),
+        onPressed: () => _dispatchFileAction('download-local-current'),
+        child: const Text('下载至本地面板当前目录'),
+      ),
     if (_touch)
       MenuItemButton(
         style: _menuItemStyle(context),
@@ -2798,6 +2817,8 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
         await _moveWithinHost(files);
       case 'download-local':
         await _downloadToLocalFiles(files);
+      case 'download-local-current':
+        await _downloadToLocalPanel(files);
       case 'edit':
         final editor = widget.onEditFile;
         if (editor != null && row != null) run(editor(context, p, row));
@@ -2818,6 +2839,19 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
       case 'cut':
         final copied =
             '已${action == 'cut' ? '剪切' : '复制'} ${files.length} 项，可粘贴';
+        // The 本地文件 panel's 粘贴 takes these as a download (desktop): the
+        // row model frozen with the session, so the two panels share one
+        // clipboard — the last copy wins.
+        if (!_touch) {
+          m.localStore.setRemoteClipboard(
+            RemotePanelClipboard(
+              sessionId: p.id,
+              sourcePath: p.path,
+              generation: p.connectionGeneration,
+              files: files,
+            ),
+          );
+        }
         if (!m.isMock) {
           try {
             m.copyRemoteFileClipboard(p, files, cut: action == 'cut');
@@ -2890,7 +2924,69 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
     }
   }
 
+  /// 粘贴 with local entries on the clipboard (desktop): they upload into
+  /// the current remote directory after a confirmation, the way a remote
+  /// paste confirms — through the queue, so the task list shows them like
+  /// any upload. A cut uploads a copy: the local sources stay (the queue
+  /// runs on its own; nothing here deletes a file after the fact), which
+  /// the confirmation says. The local clipboard keeps its entries.
+  Future<void> _pasteLocalUpload() async {
+    final store = m.localStore;
+    final source = p, generation = p.connectionGeneration;
+    final revision = store.clipboardRevision;
+    final entries = List<LocalEntry>.unmodifiable(store.clipboard);
+    final cutting = store.clipboardIsCut;
+    if (_disconnected) {
+      notice(
+        context,
+        '没有已连接且已打开 SFTP 的会话；不会自动连接',
+        level: AppNoticeLevel.warning,
+      );
+      return;
+    }
+    final kind = cutting ? '剪切' : '复制';
+    final where = store.directory?.displayPath ?? '—';
+    final description = '$kind · ${entries.length} 项 · 本地文件 › $where';
+    final accepted = await confirm(
+      context,
+      '上传到当前远端目录？',
+      '$description\n目标：${source.host.name}\n${source.path}\n\n'
+          '通过传输队列上传；同名目标不覆盖。'
+          '${cutting ? '\n剪切的项目以复制方式上传，本地源文件保留。' : ''}',
+      accept: '上传',
+    );
+    if (!accepted || !mounted) return;
+    if (!identical(p, source) || generation != p.connectionGeneration) {
+      notice(context, '目录或会话已改变，未上传', level: AppNoticeLevel.warning);
+      return;
+    }
+    if (store.clipboardRevision != revision) {
+      notice(context, '剪贴板已改变，未上传', level: AppNoticeLevel.warning);
+      return;
+    }
+    await reportTransferSubmission(
+      context,
+      () => uploadLocalEntries(
+        context,
+        m,
+        store,
+        entries,
+        session: p,
+        touch: _touch,
+      ),
+      reason: '上传未全部入队',
+    );
+  }
+
   Future<void> pasteClipboard() async {
+    // Desktop: local entries copied in the 本地文件 panel upload into the
+    // current remote directory (a copy; a cut uploads a copy too — the
+    // local sources stay, the queue runs on its own and nothing here
+    // deletes a file after the fact). The most recent copy wins.
+    if (!_touch && m.localStore.hasClipboard) {
+      await _pasteLocalUpload();
+      return;
+    }
     if (!m.isMock) {
       final description = m.remoteFileClipboardDescription;
       if (description == null) {
@@ -3023,6 +3119,16 @@ class _FilesPanelState extends State<FilesPanel> with WidgetsBindingObserver {
       case 'copy':
       case 'cut':
         final files = p.files.where((f) => selected.contains(f.id)).toList();
+        if (!_touch) {
+          m.localStore.setRemoteClipboard(
+            RemotePanelClipboard(
+              sessionId: p.id,
+              sourcePath: p.path,
+              generation: p.connectionGeneration,
+              files: files,
+            ),
+          );
+        }
         if (!m.isMock) {
           m.copyRemoteFileClipboard(p, files, cut: chosen == 'cut');
         } else {

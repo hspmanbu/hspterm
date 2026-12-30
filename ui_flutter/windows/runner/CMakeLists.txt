@@ -12,6 +12,7 @@ add_executable(${BINARY_NAME} WIN32
   "explorer_drop.cpp"
   "explorer_export.cpp"
   "explorer_export_data.cpp"
+  "desktop_places.cpp"
   "main.cpp"
   "utils.cpp"
   "win32_window.cpp"

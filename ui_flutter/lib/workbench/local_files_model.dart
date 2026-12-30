@@ -2,16 +2,29 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart' show SnackBarAction;
 
+import '../app_notice.dart';
 import '../platform/android_file.dart' show androidSafSupported;
+import 'local_file_actions.dart';
 import '../platform/local_storage.dart';
+import '../platform/touch_shell.dart' show touchShell;
 import '../prototype/model.dart';
 import '../run_log.dart';
+import '../src/rust/transfers.dart' as jobs;
+import 'local_directory_memory.dart';
 import 'local_location_memory.dart';
 
 /// Identity of a transfer task once it stopped running, for the upload cache
 /// cleanup: [finished] tasks never read their local source again.
 typedef TransferEnded = ({String id, bool finished});
+
+/// Opens a local directory with the system (the injectable of a download
+/// watch; the product passes [openLocalUri]).
+typedef LocalDirectoryOpener = Future<bool> Function(
+  Uri uri, {
+  bool? directory,
+});
 
 /// Outcome of a local paste: how many entries landed, which names the
 /// directory already had (skipped, never overwritten) and which failed.
@@ -32,19 +45,43 @@ class LocalPasteFailure implements Exception {
   String toString() => message;
 }
 
-/// Browsing state of the "本地文件" panel: roots (the app's own storage, the
-/// shared storage under Android 11+ "所有文件访问权限", and the SAF directory
-/// grants), the current directory and its listing, the navigation history,
+/// What the SFTP list copied (or cut), for the 本地文件 panel's 粘贴: the
+/// remote files by the row model, frozen with the session and generation
+/// they were read under. Pasting downloads them into the local directory
+/// shown — a cut downloads a copy like a paste does; nothing on the server
+/// is removed. The most recent copy wins: [LocalFilesController.copyEntries]
+/// drops it, [LocalFilesController.setRemoteClipboard] drops the local one.
+class RemotePanelClipboard {
+  RemotePanelClipboard({
+    required this.sessionId,
+    required this.sourcePath,
+    required this.generation,
+    required List<DemoFile> files,
+  }) : files = List.unmodifiable(files);
+  final String sessionId, sourcePath;
+  final int generation;
+  final List<DemoFile> files;
+}
+
+/// Browsing state of the "本地文件" panel: on a desktop the shell's
+/// well-known folders and drive letters plus the app's own directory, on
+/// Android the app's own storage, the shared storage under Android 11+
+/// "所有文件访问权限" and the SAF directory grants; the current directory
+/// and its listing, the navigation history, the directories opened lately,
 /// and the cache copies uploads of URI-only documents go through. The panel
 /// renders it with the SFTP list's own row model.
 ///
 /// Nothing here connects anything or touches a remote; the panel feeds the
-/// resolved local paths to the workbench's transfer queue.
+/// resolved local paths to the workbench's transfer queue, and watches the
+/// download tasks the SFTP list queued into a local directory for their
+/// completion notice (see [watchDownloads]).
 class LocalFilesController extends ChangeNotifier {
   LocalFilesController({
     required this.backend,
     this.prepare = true,
     this.locationMemory,
+    this.recentMemory,
+    this.sendTargetMemory,
   });
   final LocalStorageBackend backend;
 
@@ -53,6 +90,14 @@ class LocalFilesController extends ChangeNotifier {
   /// own). [start] opens the remembered place when it still exists and
   /// falls back to the app root with [fallbackNotice] when it does not.
   final LocalLocationMemory? locationMemory;
+
+  /// The directories opened lately (desktop), kept across runs; null keeps
+  /// none — the download-location picker's second controller and the
+  /// prototype.
+  final LocalRecentMemory? recentMemory;
+
+  /// Where "发送到 SFTP…" last sent to, per host; null remembers nothing.
+  final LocalSendTargetMemory? sendTargetMemory;
 
   /// Whether [start] runs the backend's [LocalStorageBackend.prepare]. A
   /// second controller over the same backend (the download-location picker)
@@ -104,11 +149,99 @@ class LocalFilesController extends ChangeNotifier {
   Future<void> start({String? openPath}) async {
     await _ensurePrepared();
     await refreshRoots();
+    await _loadRecents();
     if (openPath != null && await revealPath(openPath)) return;
     if (directory != null) return;
     if (!await _restoreLocation() && directory?.root.id != backend.appRoot.id) {
       await navigate(LocalDirectory(backend.appRoot, ''));
     }
+  }
+
+  /// The directories opened lately (desktop, see [recentMemory]): newest
+  /// first, only those whose root the device has now — a U 盘 pulled out
+  /// takes its directories out of the list until it is back.
+  List<RememberedLocalLocation> get recentLocations => [
+    for (final recent in recents)
+      if (roots.any((root) => root.id == recent.rootId)) recent,
+  ];
+
+  List<RememberedLocalLocation> recents = const [];
+
+  Future<void> _loadRecents() async {
+    final memory = recentMemory;
+    if (memory == null) return;
+    try {
+      recents = List.unmodifiable(await memory.load());
+    } on Object {
+      // Convenience only.
+    }
+  }
+
+  /// Every directory shown this run on a desktop goes to the front of the
+  /// list, once; a place that is already a root of the menu (the well-known
+  /// folders, a drive) is not repeated there.
+  void _recordRecent(LocalDirectory shown) {
+    if (recentMemory == null || androidSafSupported || shown.relative.isEmpty) {
+      return;
+    }
+    final next = <RememberedLocalLocation>[
+      RememberedLocalLocation(
+        rootId: shown.root.id,
+        name: shown.root.name,
+        relative: shown.relative,
+      ),
+      for (final recent in recents)
+        if (recent.rootId != shown.root.id || recent.relative != shown.relative)
+          recent,
+    ];
+    if (next.length > LocalRecentMemory.limit) {
+      next.removeRange(LocalRecentMemory.limit, next.length);
+    }
+    if (_sameRecents(next, recents)) return;
+    recents = List.unmodifiable(next);
+    unawaited(recentMemory!.save(recents).catchError((Object _) {}));
+    _notify();
+  }
+
+  static bool _sameRecents(
+    List<RememberedLocalLocation> a,
+    List<RememberedLocalLocation> b,
+  ) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  /// Opens a directory from the 最近打开 list; false when its root is gone
+  /// (the listing itself reports a deleted folder through the error banner).
+  Future<bool> openRecent(RememberedLocalLocation recent) async {
+    LocalRoot? root;
+    for (final candidate in roots) {
+      if (candidate.id == recent.rootId) root = candidate;
+    }
+    if (root == null) return false;
+    return navigate(LocalDirectory(root, recent.relative));
+  }
+
+  /// Where "发送到 SFTP…" last sent to on [hostId], if remembered.
+  Future<String?> rememberedSendTarget(String hostId) async {
+    final memory = sendTargetMemory;
+    if (memory == null) return null;
+    try {
+      return await memory.load(hostId);
+    } on Object {
+      return null;
+    }
+  }
+
+  /// Remembers [directory] as the next picker's start for [hostId]; a
+  /// failed write loses the convenience and nothing else.
+  void rememberSendTarget(String hostId, String directory) {
+    final memory = sendTargetMemory;
+    if (memory == null) return;
+    unawaited(memory.save(hostId, directory).catchError((Object _) {}));
   }
 
   /// Opens the location remembered on this device. False when nothing was
@@ -136,7 +269,7 @@ class LocalFilesController extends ChangeNotifier {
     // A volume without the grant is listed by the device but not
     // browsable; restoring onto it would only hit the authorization.
     if (root == null || needsStorageAccess(root)) {
-      fallbackNotice = '上次的位置「${target.name}」已不可用，已回到应用内部存储';
+      fallbackNotice = '上次的位置「${target.name}」已不可用，已回到${backend.appRoot.name}';
       return false;
     }
     // Inside an authorized tree a sub-directory lists through its own
@@ -155,7 +288,7 @@ class LocalFilesController extends ChangeNotifier {
           return true;
         }
         error = null;
-        fallbackNotice = '上次的位置「${target.name}」已不可用，已回到应用内部存储';
+        fallbackNotice = '上次的位置「${target.name}」已不可用，已回到${backend.appRoot.name}';
         return false;
       }
     }
@@ -169,7 +302,7 @@ class LocalFilesController extends ChangeNotifier {
         (shown.root.id != target.rootId || shown.relative != target.relative) &&
         shown.root.id == backend.appRoot.id &&
         shown.relative.isEmpty) {
-      fallbackNotice = '上次的位置「${target.name}」已不可用，已回到应用内部存储';
+      fallbackNotice = '上次的位置「${target.name}」已不可用，已回到${backend.appRoot.name}';
       return false;
     }
     if (target.relative.isNotEmpty &&
@@ -178,7 +311,7 @@ class LocalFilesController extends ChangeNotifier {
       return true;
     }
     error = null;
-    fallbackNotice = '上次的位置「${target.name}」已不可用，已回到应用内部存储';
+    fallbackNotice = '上次的位置「${target.name}」已不可用，已回到${backend.appRoot.name}';
     return false;
   }
 
@@ -297,6 +430,13 @@ class LocalFilesController extends ChangeNotifier {
   /// volumes.
   Future<void> resumed() async {
     if (!ready) return;
+    if (!androidSafSupported) {
+      // Desktop: a U 盘 may have been plugged in or pulled out while the
+      // app was in the background — the roots are read again, and a panel
+      // standing on a drive that left returns to the app root.
+      await _refreshDesktopRoots();
+      return;
+    }
     await syncVolumes();
     if (!access.supported) return;
     final current = await backend.allFilesAccess();
@@ -306,6 +446,20 @@ class LocalFilesController extends ChangeNotifier {
       final storage = storageRoot;
       if (storage != null) await navigate(LocalDirectory(storage, ''));
     } else if (needsStorageAccess(directory?.root)) {
+      await navigate(LocalDirectory(backend.appRoot, ''), remember: false);
+    }
+  }
+
+  /// Desktop: the roots afresh (the well-known folders never change, the
+  /// drive letters do) and a panel standing on a drive that left back in the
+  /// app root, told once.
+  Future<void> _refreshDesktopRoots() async {
+    await refreshRoots();
+    final current = directory?.root;
+    if (current != null &&
+        current.kind == LocalRootKind.drive &&
+        !roots.any((r) => r.id == current.id)) {
+      fallbackNotice = '可移动磁盘「${current.name}」已拔出，已回到${backend.appRoot.name}';
       await navigate(LocalDirectory(backend.appRoot, ''), remember: false);
     }
   }
@@ -350,12 +504,14 @@ class LocalFilesController extends ChangeNotifier {
   /// the panel shows first); the store is prepared on first use.
   Future<String> downloadDirectory() async {
     await _ensurePrepared();
-    return backend.appRoot.path ?? '/应用内部存储';
+    return backend.appRoot.path ?? '/${backend.appRoot.name}';
   }
 
   /// Shows a filesystem path (a file's own folder counts) in whatever root
-  /// contains it — the app root or a shared-storage tree. False when no
-  /// root contains the path (the caller keeps whatever is shown).
+  /// contains it — the app root, a well-known folder, a drive, a
+  /// shared-storage tree. False when no root contains the path (the caller
+  /// keeps whatever is shown). Both sides compare with one separator: the
+  /// roots come spelled the way the system spells them.
   Future<bool> revealPath(String path) async {
     await _ensurePrepared();
     if (roots.isEmpty) await refreshRoots();
@@ -371,21 +527,26 @@ class LocalFilesController extends ChangeNotifier {
         : normalized.substring(0, normalized.lastIndexOf('/'));
     LocalRoot? best;
     for (final root in roots) {
-      final base = root.path;
-      if (base == null) continue;
-      final inside = folder == base
+      final raw = root.path;
+      if (raw == null) continue;
+      final base = raw.replaceAll('\\', '/');
+      final drive = base.endsWith(':') ? '$base/' : base;
+      final inside = folder == drive || folder == base
           ? ''
-          : folder.startsWith('$base/')
-          ? folder.substring(base.length + 1)
+          : folder.startsWith('$drive/')
+          ? folder.substring(drive.length + 1)
           : null;
       if (inside != null &&
-          (best == null || (best.path?.length ?? 0) < base.length)) {
+          (best == null || (best.path?.length ?? 0) < raw.length)) {
         best = root;
       }
     }
     if (best == null) return false;
-    final base = best.path!;
-    final inside = folder == base ? '' : folder.substring(base.length + 1);
+    final base = best.path!.replaceAll('\\', '/');
+    final drive = base.endsWith(':') ? '$base/' : base;
+    final inside = folder == base || folder == drive
+        ? ''
+        : folder.substring(drive.length + 1);
     await navigate(LocalDirectory(best, inside));
     return true;
   }
@@ -445,6 +606,7 @@ class LocalFilesController extends ChangeNotifier {
       }
     }
     _rememberLocation(target);
+    _recordRecent(target);
     return true;
   }
 
@@ -525,6 +687,15 @@ class LocalFilesController extends ChangeNotifier {
     if (!shown) throw StateError('系统文件管理器无法打开此文件夹');
   }
 
+  /// 打开所在位置 (desktop context menu): the backend shows the entry where
+  /// it lives — a file selected in the system file manager, a folder in it;
+  /// false from it is reported, never silent.
+  Future<void> revealEntry(LocalEntry entry) async {
+    await _ensurePrepared();
+    final shown = await backend.reveal(entry);
+    if (!shown) throw StateError('系统文件管理器无法显示此位置');
+  }
+
   Future<void> up() async {
     final current = directory;
     if (current == null || current.relative.isEmpty) return;
@@ -559,6 +730,12 @@ class LocalFilesController extends ChangeNotifier {
     // path, and a new drive should be in the menu.
     if (await syncVolumes() && directory?.root.id != current.root.id) {
       return;
+    }
+    if (!androidSafSupported) {
+      // Desktop: the same for a U 盘 — the roots are read again, and a
+      // panel standing on a drive that left goes back to the app root.
+      await _refreshDesktopRoots();
+      if (directory?.root.id != current.root.id) return;
     }
     await navigate(current, remember: false);
   }
@@ -633,14 +810,41 @@ class LocalFilesController extends ChangeNotifier {
   int clipboardRevision = 0;
   bool get hasClipboard => clipboard.isNotEmpty;
 
+  /// What the SFTP list copied last (see [RemotePanelClipboard]); pasted
+  /// into the local directory as a download. One clipboard wins at a time.
+  RemotePanelClipboard? remoteClipboard;
+  bool get hasRemoteClipboard => remoteClipboard != null;
+
+  /// Takes over the clipboard for the SFTP list's copy: the local entries
+  /// (if any) step aside, so the next 粘贴 in either panel acts on what was
+  /// copied last.
+  void setRemoteClipboard(RemotePanelClipboard? clipboard) {
+    remoteClipboard = clipboard;
+    this.clipboard = const [];
+    clipboardIsCut = false;
+    clipboardRevision++;
+    _notify();
+  }
+
+  /// Empties the local clipboard (a remote copy took over).
+  void clearClipboard() {
+    if (clipboard.isEmpty && !clipboardIsCut) return;
+    clipboard = const [];
+    clipboardIsCut = false;
+    clipboardRevision++;
+    _notify();
+  }
+
   /// Copies (or cuts with [cut]) [entries]: a cut consumes its entries at
-  /// the first successful paste, a copy may be pasted again and again.
+  /// the first successful paste, a copy may be pasted again and again. A
+  /// remote copy on the clipboard is replaced.
   void copyEntries(Iterable<LocalEntry> entries, {required bool cut}) {
     final taken = List<LocalEntry>.unmodifiable(entries);
     if (taken.isEmpty) return;
     clipboard = taken;
     clipboardIsCut = cut;
     clipboardRevision++;
+    remoteClipboard = null;
     _notify();
   }
 
@@ -813,6 +1017,148 @@ class LocalFilesController extends ChangeNotifier {
     }
   }
 
+  // --- downloads into a local directory -------------------------------------
+
+  /// Download batches queued into a local directory this run and not settled
+  /// yet (see [watchDownloads]).
+  final _downloadBatches = <_DownloadBatch>[];
+
+  /// The model the pending batches are listened on, with the reader of its
+  /// task list; both go once the last batch settled (or with this
+  /// controller).
+  ChangeNotifier? _downloadModel;
+  List<jobs.TransferTaskView> Function()? _downloadTasks;
+  bool _disposed = false;
+
+  /// Batches still waiting for their tasks (tests).
+  @visibleForTesting
+  int get pendingDownloadBatches => _downloadBatches.length;
+
+  /// Waits for the download tasks [ids], queued into [directory]: once every
+  /// one of them settled (finished, failed or cancelled — a paused task
+  /// waits for the user to resume it), a quiet notice names the outcome and
+  /// offers 打开所在位置 for [directory], and a panel standing in that
+  /// directory lists what arrived. The watch lives on this controller, so it
+  /// outlives the SFTP panel that queued the tasks; it only listens —
+  /// [model] notifies whenever its task list changed, nothing is polled —
+  /// reading the list through [tasks]. [reveal] shows the directory in the
+  /// 本地文件 panel where the system launcher ([open], the product's
+  /// [openLocalUri]) did not open it.
+  void watchDownloads(
+    ChangeNotifier model, {
+    required List<String> ids,
+    required String directory,
+    required String label,
+    required List<jobs.TransferTaskView> Function() tasks,
+    void Function(String directory)? reveal,
+    LocalDirectoryOpener? open,
+  }) {
+    if (_disposed || ids.isEmpty) return;
+    _downloadBatches.add(
+      _DownloadBatch(
+        List<String>.unmodifiable(ids),
+        directory,
+        label,
+        reveal: reveal,
+        open: open,
+      ),
+    );
+    _downloadTasks = tasks;
+    final owner = _downloadModel;
+    if (owner == null) {
+      _downloadModel = model..addListener(_downloadsChanged);
+    } else if (!identical(owner, model)) {
+      owner.removeListener(_downloadsChanged);
+      _downloadModel = model..addListener(_downloadsChanged);
+    }
+    _downloadsChanged();
+  }
+
+  /// Every batch whose tasks all settled reports itself and leaves; the
+  /// listener goes with the last one.
+  void _downloadsChanged() {
+    if (_disposed) return;
+    final tasks = _downloadTasks?.call();
+    if (tasks == null) return;
+    final byId = {for (final task in tasks) task.id: task};
+    for (final batch in List.of(_downloadBatches)) {
+      if (!batch.settled(byId)) continue;
+      _downloadBatches.remove(batch);
+      _announce(batch);
+    }
+    if (_downloadBatches.isEmpty) _detachDownloads();
+  }
+
+  /// A settled batch: a notice with 打开所在位置 for what landed (cancelled
+  /// tasks and tasks the queue never listed have nothing to report), and a
+  /// refresh where the panel shows that very directory.
+  void _announce(_DownloadBatch batch) {
+    final tasks = batch.seen.values.toList();
+    final completed = tasks.where(batch.succeeded).toList();
+    final failed = tasks.where(batch.failed).toList();
+    if (completed.isEmpty && failed.isEmpty) return;
+    final all = completed.length == tasks.length;
+    final what = all && completed.length == 1
+        ? completed.single.name
+        : '${completed.length} 项';
+    final message = all
+        ? '下载完成：$what → ${batch.label}'
+        : '下载未全部完成：${failed.length} 项失败或部分完成'
+              '${completed.isEmpty ? '' : '，已完成 $what'}（见传输队列）→ ${batch.label}';
+    quietNoticeNotifier.value = QuietNotice(
+      message,
+      all ? AppNoticeLevel.success : AppNoticeLevel.warning,
+      DateTime.now(),
+      SnackBarAction(
+        label: '打开所在位置',
+        onPressed: () => unawaited(_openDownloadDirectory(batch)),
+      ),
+    );
+    final shown = directory;
+    if (!loading && shown != null && _samePath(shown.path, batch.directory)) {
+      unawaited(refresh());
+    }
+  }
+
+  /// 打开所在位置: the system file manager on the directory; the 本地文件
+  /// panel on the touch shell, and wherever the launcher did not open it.
+  Future<void> _openDownloadDirectory(_DownloadBatch batch) async {
+    if (!touchShell) {
+      var opened = false;
+      try {
+        opened = await (batch.open ?? openLocalUri)(
+          localFileUri(batch.directory, directory: true),
+          directory: true,
+        );
+      } on Object {
+        // The panel shows it instead.
+      }
+      if (opened) return;
+    }
+    batch.reveal?.call(batch.directory);
+  }
+
+  void _detachDownloads() {
+    _downloadModel?.removeListener(_downloadsChanged);
+    _downloadModel = null;
+    _downloadTasks = null;
+  }
+
+  /// Two filesystem paths naming one directory, whichever separator each
+  /// uses (the panel's path keeps the root's spelling, a download target is
+  /// normalized).
+  static bool _samePath(String? a, String? b) =>
+      a != null &&
+      b != null &&
+      a.replaceAll('\\', '/') == b.replaceAll('\\', '/');
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _detachDownloads();
+    super.dispose();
+  }
+
   void _fail(String message) {
     error = message;
     loading = false;
@@ -825,4 +1171,60 @@ class LocalFilesController extends ChangeNotifier {
 
   static String describe(Object error) =>
       error is StateError ? error.message : '$error';
+}
+
+/// One "下载至本地面板当前目录" submission: the task ids the queue took,
+/// where they land and how the completion notice names it. [seen] holds each
+/// task's latest snapshot; an id the queue has not listed yet survives two
+/// notifications before it is given up on (the queue refreshed right after
+/// the submission, so a task still missing after that is no record).
+class _DownloadBatch {
+  _DownloadBatch(
+    this.ids,
+    this.directory,
+    this.label, {
+    this.reveal,
+    this.open,
+  });
+  final List<String> ids;
+  final String directory, label;
+  final void Function(String directory)? reveal;
+  final LocalDirectoryOpener? open;
+  final seen = <String, jobs.TransferTaskView>{};
+  final _unlisted = <String, int>{};
+
+  /// The states that end a task for good; a paused one waits.
+  static const _ended = {
+    'Complete',
+    'CompleteWithSkips',
+    'Failed',
+    'Partial',
+    'Cancelled',
+  };
+
+  bool succeeded(jobs.TransferTaskView task) =>
+      task.state == 'Complete' || task.state == 'CompleteWithSkips';
+
+  bool failed(jobs.TransferTaskView task) =>
+      task.state == 'Failed' || task.state == 'Partial';
+
+  /// True once every task settled (or was given up on).
+  bool settled(Map<String, jobs.TransferTaskView> byId) {
+    var done = true;
+    for (final id in ids) {
+      final task = byId[id];
+      if (task != null) {
+        seen[id] = task;
+        if (task.busy || !_ended.contains(task.state)) done = false;
+        continue;
+      }
+      // Listed before, gone now: its record was removed; what it last was
+      // is no business of the notice.
+      if (seen.remove(id) != null) continue;
+      final misses = (_unlisted[id] ?? 0) + 1;
+      _unlisted[id] = misses;
+      if (misses < 2) done = false;
+    }
+    return done;
+  }
 }

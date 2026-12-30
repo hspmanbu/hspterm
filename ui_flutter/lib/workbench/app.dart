@@ -40,7 +40,7 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../prototype/app.dart';
-import '../prototype/model.dart' show DemoHost, WorkPage;
+import '../prototype/model.dart' show DemoHost, WorkPage, WorkbenchPanel;
 import '../prototype/design.dart';
 import '../prototype/files.dart';
 import '../prototype/local_files.dart';
@@ -180,9 +180,11 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
   /// Android touch shell: whether the key strip hides with the soft keyboard.
   final _touchKeybarPreference = TouchKeybarPreferenceController();
 
-  /// Android touch shell: the interface scale and the side panel width,
-  /// both device-local. Created on the touch shell only; desktop never
-  /// touches the store.
+  /// The device-local layout preferences: the touch shell's interface scale
+  /// and the side panel width, plus — desktop — the side panel's content and
+  /// whether it is in front. Both shells read the store (the plain file
+  /// beside the vault); desktop applies neither the scale nor its settings
+  /// entry, only the panel memory.
   UiLayoutPreferenceController? _uiLayout;
 
   /// Desktop: the quick-command area under the terminal — its list (the
@@ -276,11 +278,13 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
         enabled: () => systemNoticesAllowed(m),
         activate: _activateSystemNotice,
       );
-      // Interface scale and panel width: a plain file beside the vault,
-      // readable before it opens, so the lock screen is scaled as well.
-      _uiLayout = UiLayoutPreferenceController(gateway: widget.uiLayoutGateway);
-      unawaited(_loadUiLayout());
     }
+    // Layout preferences: a plain file beside the vault, readable before it
+    // opens, so the touch shell's lock screen is already scaled. Desktop
+    // reads the same store for its side panel memory (width, content, open).
+    _uiLayout = UiLayoutPreferenceController(gateway: widget.uiLayoutGateway);
+    unawaited(_loadUiLayout());
+    m.addListener(_rememberSidePanel);
     _noticeHub = TerminalNoticeHub(
       inline: (notice, activate) {
         final context = _navigator.currentContext;
@@ -861,6 +865,7 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     _diagnostics.stop();
     m.configurationSync.removeListener(_syncChanged);
     m.removeListener(_bindNotices);
+    m.removeListener(_rememberSidePanel);
     m.removeListener(_paletteChanged);
     m.removeListener(_bindForwardingMonitors);
     // Keep the original shutdown hook until the actual OS worker has ended,
@@ -1051,19 +1056,55 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
     }
   }
 
-  /// Touch shell layout preferences. The scale drives the root as soon as it
-  /// arrives (the lock screen included); the remembered panel width lands
-  /// on the workbench model.
+  /// Layout preferences. On the touch shell the scale drives the root as
+  /// soon as it arrives (the lock screen included); the remembered panel
+  /// width lands on the workbench model — on both shells. Desktop also
+  /// restores the side panel's content and whether it was in front (the
+  /// icon rail's state), and seeds the memory from what is then in effect:
+  /// nothing is written back until the user changes it.
   Future<void> _loadUiLayout() async {
     final prefs = _uiLayout;
     if (prefs == null) return;
     await prefs.load();
     if (!mounted || !identical(prefs, _uiLayout)) return;
     final width = prefs.sidePanelWidth;
-    if (width != null) {
-      m.sidebarWidth = width;
-      if (_unlocked) m.changed();
+    if (width != null) m.sidebarWidth = width;
+    var restored = false;
+    if (!touchShell) {
+      final open = prefs.sidePanelOpen, panel = prefs.sidePanel;
+      if (open != null) {
+        m.sidebar = open;
+        restored = true;
+      }
+      if (panel != null) {
+        m.queueMaximized = panel == WorkbenchPanel.queue;
+        m.localFiles = panel == WorkbenchPanel.local;
+        restored = true;
+      }
     }
+    _sidePanelOpen = m.sidebar;
+    _sidePanelPanel = m.touchPanel;
+    _sidePanelSeeded = true;
+    if ((width != null || restored) && _unlocked) m.changed();
+  }
+
+  /// Desktop: the side panel's content and whether it is in front are this
+  /// device's own memory, never synced. Every change of the pair through the
+  /// model — the icon rail, a panel header's collapse button, the command
+  /// palette, a located terminal path — lands here and is written at once.
+  /// Seeded by [_loadUiLayout]; the touch shell keeps no such memory.
+  WorkbenchPanel? _sidePanelPanel;
+  bool? _sidePanelOpen;
+  bool _sidePanelSeeded = false;
+
+  void _rememberSidePanel() {
+    final prefs = _uiLayout;
+    if (!_sidePanelSeeded || touchShell || prefs == null) return;
+    final open = m.sidebar, panel = m.touchPanel;
+    if (open == _sidePanelOpen && panel == _sidePanelPanel) return;
+    _sidePanelOpen = open;
+    _sidePanelPanel = panel;
+    prefs.setSidePanel(open: open, panel: panel);
   }
 
   /// Android soft-keyboard key strip for the focused terminal. Keys take the
@@ -1126,12 +1167,14 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
             _touchKeybar(context, keyboardOpen),
         touchKeybarSettingsBuilder: (_) =>
             TouchKeybarSettingsPanel(controller: _touchKeybarPreference),
-        // Touch shell: the interface scale (device-local) and the queue as a
-        // panel of its own in landscape; the panel width is remembered once
-        // a drag settled.
-        uiScale: _uiLayout?.scale,
-        uiScaleSettingsBuilder: (_) =>
-            UiScaleSettingsPanel(controller: _uiLayout!),
+        // Touch shell: the interface scale (device-local; desktop never
+        // applies it) and the queue as a panel of its own beside the rail;
+        // the panel width is remembered once a drag settled, on both shells
+        // (the desktop also remembers the open panel, see _rememberSidePanel).
+        uiScale: touchShell ? _uiLayout?.scale : null,
+        uiScaleSettingsBuilder: touchShell
+            ? (_) => UiScaleSettingsPanel(controller: _uiLayout!)
+            : null,
         panelQueueBuilder: (_) => LiveTransferQueue(model: m),
         onPanelWidthSettled: _uiLayout?.setSidePanelWidth,
         // Desktop: the quick-command area and its settings entry.
@@ -1456,8 +1499,9 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
 
     // Touch shell: the lock screen follows the interface scale too (the
     // preference file is readable before the vault opens), so the first
-    // frame after unlock does not jump from one scale to another.
-    final scale = _uiLayout?.scale;
+    // frame after unlock does not jump from one scale to another. Desktop
+    // reads the same file for its panel memory only and stays unscaled.
+    final scale = touchShell ? _uiLayout?.scale : null;
     return MaterialApp(
       navigatorKey: _lockNavigator,
       title: 'HSPTerm',

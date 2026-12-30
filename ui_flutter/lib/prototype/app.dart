@@ -24,6 +24,7 @@ import 'workspace.dart';
 import 'tabs.dart';
 import 'window_chrome.dart';
 import '../workbench/ui_layout_prefs.dart' show UiScale;
+import '../workbench/panel_transfer.dart';
 
 const prototypeWindow = MethodChannel('hspterm/prototype_window');
 
@@ -121,12 +122,13 @@ class PrototypeApp extends StatefulWidget {
   /// [UiScale]); null or 1 leaves the shell exactly as it was.
   final ValueListenable<double>? uiScale;
 
-  /// Android touch shell landscape: the transfer queue as a panel content of
-  /// its own (the rail's 传输队列 entry); defaults to the prototype queue.
+  /// The transfer queue as a panel content of its own (the panel rail's
+  /// 传输队列 entry, on the touch shell in landscape and on the desktop);
+  /// defaults to the prototype queue.
   final WidgetBuilder? panelQueueBuilder;
 
-  /// Android touch shell landscape: the side panel width once a drag of its
-  /// boundary settled, for the device-local memory.
+  /// The side panel width once a drag of its boundary settled, for the
+  /// device-local memory (both shells).
   final ValueChanged<double>? onPanelWidthSettled;
 
   /// Desktop: the quick-command area, built under the terminal column —
@@ -231,9 +233,10 @@ class PrototypeAppState extends State<PrototypeApp> {
 
   /// The workspace page: the quick-connect page or the workbench. On a
   /// phone (one pane at a time) 本地文件 is the one pane that shows without
-  /// a host: no start page in front of it. Landscape has a terminal area
-  /// beside the rail that no session fills yet — there the start page stays
-  /// in it (see [_WorkbenchBody.startPage]), with 本地文件 in the panel.
+  /// a host: no start page in front of it. Landscape and the desktop keep
+  /// the panel rail beside the quick-connect page, with a terminal area
+  /// that no session fills yet — there the start page stays in it (see
+  /// [_WorkbenchBody.startPage]), with 本地文件 in the panel.
   Widget _workspace({required bool narrow, required bool keyboardOpen}) {
     final start = StartPage(
       model: m,
@@ -262,11 +265,14 @@ class PrototypeAppState extends State<PrototypeApp> {
       quickCommandsAbove: widget.quickCommandsAbove,
     );
     final hostless = m.root == null;
-    if (!(touchShell && !narrow)) {
+    if (touchShell && narrow) {
       return m.startPage || (hostless && !m.localFiles) ? start : body(null);
     }
-    // Landscape: the + strip's new tab, or no session at all — the page
-    // fills the terminal area, whatever pane the panel selected.
+    // Landscape and the desktop: the panel rail stands beside the
+    // quick-connect page too — the + strip's new tab, or no session at all
+    // — and the page fills the terminal area, whatever pane the panel
+    // selected. On the desktop that keeps the icon rail at the window's
+    // left edge in every workbench state.
     return body(m.startPage || hostless ? (_) => start : null);
   }
 
@@ -470,18 +476,20 @@ class PrototypeAppState extends State<PrototypeApp> {
           if (await leave()) m.newTab();
         }),
         if (m.focus != null) ...[
+          // The same as the icon rail's entries: a tap on the panel in
+          // front collapses it, any other opens or switches to it.
           AppCommand(
             'sftp',
-            '打开或收起 SFTP',
-            m.toggleSidebar,
+            '打开或收起 SFTP 面板',
+            () => m.toggleTouchPanel(WorkbenchPanel.sftp),
             available: () => m.focus != null,
           ),
-          AppCommand('queue', '打开传输任务队列', () {
-            m.sidebar = true;
-            m.queueMaximized = true;
-            m.filesMaximized = false;
-            m.changed();
-          }, available: () => m.focus != null),
+          AppCommand(
+            'queue',
+            '打开或切换到传输队列面板',
+            () => m.openTouchPanel(WorkbenchPanel.queue),
+            available: () => m.focus != null,
+          ),
         ],
         for (final t in m.tabs)
           AppCommand(
@@ -1226,6 +1234,211 @@ class _TouchPanelRail extends StatelessWidget {
   }
 }
 
+/// Fixed icon rail at the far left of the desktop workbench: SFTP /
+/// 传输队列 / 本地文件 — the touch shell's landscape rail ([_TouchPanelRail])
+/// in its look: the entries stacked from the top, an icon over a small
+/// caption, the open panel's entry alone lit, the queue's badge on failed
+/// transfers. 48 wide, and every entry carries a tooltip. A tap shows that
+/// panel beside the rail at the remembered width; tapping the entry already
+/// in front collapses the panel, leaving the terminal the whole width; any
+/// other tap switches the content. The queue is a panel of its own here,
+/// like the two file lists — not a page inside the SFTP panel. The rail
+/// stands beside the quick-connect page as well (see
+/// [_WorkbenchBody.startPage]): there only 本地文件 opens a panel, SFTP and
+/// the queue make the page give way to the workbench, and without any
+/// session those two wait greyed (the tooltip says why) — nothing is lit
+/// while the page is up alone.
+class _SidePanelRail extends StatelessWidget {
+  const _SidePanelRail({required this.model, this.onStartPage = false});
+  final WorkbenchModel model;
+
+  /// The quick-connect page is in front of the terminal area.
+  final bool onStartPage;
+
+  static const width = 48.0;
+  static const entryHeight = 50.0;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    key: const ValueKey('side-rail'),
+    width: width,
+    color: Theme.of(context).colorScheme.surface,
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SizedBox(height: 6),
+        entry(
+          context,
+          'sftp',
+          WorkbenchPanel.sftp,
+          Icons.folder_open_outlined,
+          'SFTP',
+        ),
+        entry(context, 'queue', WorkbenchPanel.queue, Icons.swap_vert, '传输队列'),
+        entry(
+          context,
+          'local',
+          WorkbenchPanel.local,
+          Icons.computer_outlined,
+          '本地文件',
+        ),
+      ],
+    ),
+  );
+
+  Widget entry(
+    BuildContext context,
+    String id,
+    WorkbenchPanel kind,
+    IconData icon,
+    String label,
+  ) {
+    final m = model, scheme = Theme.of(context).colorScheme;
+    // Beside the start page the only panel that can be in front is 本地文件
+    // (SFTP and the queue need the workbench's session).
+    final panel = !m.sidebar
+        ? null
+        : onStartPage
+        ? (m.localFiles ? WorkbenchPanel.local : null)
+        : m.touchPanel;
+    final active = panel == kind;
+    // Without a session there is no SFTP to list and nothing to queue; the
+    // desktop has no touch notice, so the tooltip carries the reason.
+    final locked = m.sessions.isEmpty && kind != WorkbenchPanel.local;
+    final color = active
+        ? scheme.primary
+        : (locked
+              ? scheme.onSurfaceVariant.withValues(alpha: .35)
+              : scheme.onSurfaceVariant);
+    final child = Tooltip(
+      message: locked ? '$label · 请先连接主机' : label,
+      child: Semantics(
+        button: true,
+        selected: active,
+        enabled: !locked,
+        child: InkWell(
+          key: ValueKey('side-rail-$id'),
+          onTap: locked
+              ? null
+              : onStartPage && kind != WorkbenchPanel.local
+              ? () => m.leaveStartPageForTouchPanel(kind)
+              : () => m.toggleTouchPanel(kind),
+          child: Container(
+            width: width,
+            height: entryHeight,
+            color: active ? scheme.primary.withValues(alpha: .14) : null,
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Badge(
+                  isLabelVisible: id == 'queue' && m.hasTransferErrors,
+                  backgroundColor: Desk.warning,
+                  child: Icon(icon, size: 20, color: color),
+                ),
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 9, color: color),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    // The two file lists never show at once (one panel slot): a file goes
+    // between them by dragging it onto the other list's rail entry — a
+    // drop downloads into the 本地文件 panel's directory or uploads into the
+    // current SFTP directory. A drag that stays inside the window is a
+    // Flutter drag; the SFTP list's OLE hand-off to Explorer starts only
+    // when the pointer leaves the window, so the two never meet.
+    return switch (kind) {
+      WorkbenchPanel.local => _dropTarget<RemoteDrag>(
+        context,
+        id,
+        child,
+        hint: '松手：下载到本地文件当前目录',
+        willAccept: (drag) => m.sessions.any((s) => s.id == drag.sessionId),
+        onDrop: (drag) => _dropDownload(context, drag),
+      ),
+      WorkbenchPanel.sftp => _dropTarget<LocalDrag>(
+        context,
+        id,
+        child,
+        hint: '松手：上传到当前 SFTP 目录',
+        willAccept: (_) => true,
+        onDrop: (drag) => _dropUpload(context, drag),
+      ),
+      _ => child,
+    };
+  }
+
+  /// A rail entry as a drop target: lit while a drag of its kind hovers it
+  /// (the tooltip then says what a drop does), the entry's own tap and
+  /// layout untouched.
+  Widget _dropTarget<T extends Object>(
+    BuildContext context,
+    String id,
+    Widget child, {
+    required String hint,
+    required bool Function(T) willAccept,
+    required void Function(T) onDrop,
+  }) => DragTarget<T>(
+    key: ValueKey('side-rail-$id-drop'),
+    onWillAcceptWithDetails: (details) => willAccept(details.data),
+    onAcceptWithDetails: (details) => onDrop(details.data),
+    builder: (context, candidates, _) {
+      final over = candidates.isNotEmpty;
+      return ColoredBox(
+        key: ValueKey('side-rail-$id-drop-highlight'),
+        color: over
+            ? Theme.of(context).colorScheme.primary.withValues(alpha: .30)
+            : const Color(0x00000000),
+        child: over ? Tooltip(message: hint, child: child) : child,
+      );
+    },
+  );
+
+  /// A drop on 本地文件: the SFTP rows download into the directory the panel
+  /// shows (its default when it never opened this run) through the queue.
+  /// A session gone since the drag started is refused with a notice.
+  Future<void> _dropDownload(BuildContext context, RemoteDrag drag) async {
+    final m = model;
+    final session = m.sessions.where((s) => s.id == drag.sessionId).firstOrNull;
+    if (session == null || !sftpSessionReady(session)) {
+      notice(
+        context,
+        '没有已连接且已打开 SFTP 的会话；不会自动连接',
+        level: AppNoticeLevel.warning,
+      );
+      return;
+    }
+    await reportTransferSubmission(
+      context,
+      () => downloadToLocalPanel(
+        context,
+        m,
+        session,
+        drag.files,
+        generation: drag.generation,
+      ),
+      reason: '下载未入队',
+    );
+  }
+
+  /// A drop on SFTP: the 本地文件 rows upload into the current directory of
+  /// the focused session through the queue; without a connection the
+  /// submission refuses and says so.
+  Future<void> _dropUpload(BuildContext context, LocalDrag drag) =>
+      reportTransferSubmission(
+        context,
+        () =>
+            uploadLocalEntries(context, model, model.localStore, drag.entries),
+        reason: '上传未全部入队',
+      );
+}
+
 class _WorkbenchBody extends StatelessWidget {
   const _WorkbenchBody({
     required this.model,
@@ -1251,7 +1464,8 @@ class _WorkbenchBody extends StatelessWidget {
   /// narrow shell's bottom bar has the same entry).
   final Future<void> Function() exit;
 
-  /// Touch shell landscape: the transfer queue as a panel of its own.
+  /// The transfer queue as a panel of its own (the touch shell in
+  /// landscape and the desktop rail's 传输队列 entry).
   final WidgetBuilder? panelQueueBuilder;
 
   /// Touch shell: the soft-keyboard key strip, built under the terminal
@@ -1261,18 +1475,19 @@ class _WorkbenchBody extends StatelessWidget {
   touchKeybarBuilder;
   final bool keyboardOpen;
 
-  /// Touch shell landscape: the side panel width after a drag settled.
+  /// The side panel width after a drag settled (both shells).
   final ValueChanged<double>? onPanelWidthSettled;
 
   /// Touch shell below the breakpoint: the SFTP panel (or 本地文件) and the
   /// terminal are never side by side; whichever is open takes the full width.
   final bool narrow;
 
-  /// Touch shell landscape: the quick-connect page in front of the terminal
-  /// area — the + strip's new tab with a session behind it, or no session at
-  /// all. The rail stays beside it; only 本地文件 opens a panel there (SFTP
-  /// and the queue belong to the workbench, see [_TouchPanelRail]), and no
-  /// key strip shows: there is no terminal.
+  /// The quick-connect page in front of the terminal area (the touch shell
+  /// in landscape and the desktop) — the + strip's new tab with a session
+  /// behind it, or no session at all. The rail stays beside it; only
+  /// 本地文件 opens a panel there (SFTP and the queue belong to the
+  /// workbench, see [_SidePanelRail]), and no key strip shows: there is no
+  /// terminal.
   final WidgetBuilder? startPage;
 
   /// Desktop: the quick-command area under the terminal (above it while
@@ -1379,44 +1594,33 @@ class _WorkbenchBody extends StatelessWidget {
           ],
         );
       }
+      // Desktop: the fixed icon rail, the open panel at its remembered
+      // width (the queue as a panel of its own, exactly like the two file
+      // lists), and the terminal — or the quick-connect page — in the
+      // remaining width. The terminal keeps at least 245 of the room beside
+      // the rail.
+      final room = b.maxWidth - _SidePanelRail.width;
+      final upper = (room - 245).clamp(276.0, 660.0);
       final width = m.filesMaximized
-          ? b.maxWidth
-          : m.sidebarWidth
-                .clamp(276, (b.maxWidth - 245).clamp(276, 660))
-                .toDouble();
+          ? room
+          : m.sidebarWidth.clamp(276.0, upper).toDouble();
+      // Beside the start page only 本地文件 has content of its own: the
+      // panel that was open for the terminal does not open over the page.
+      final open = m.sidebar && (startPage == null || m.localFiles);
+      final content = startPage != null
+          ? local()
+          : switch (m.touchPanel) {
+              WorkbenchPanel.queue =>
+                panelQueueBuilder?.call(context) ?? TransferQueue(model: m),
+              _ => files(),
+            };
       return Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (m.sidebar)
-            SizedBox(width: width, child: files())
-          else
-            Container(
-              width: 42,
-              color: Theme.of(context).colorScheme.surface,
-              child: Column(
-                children: [
-                  const SizedBox(height: 4),
-                  Tool(
-                    Icons.folder_open_outlined,
-                    '展开 SFTP',
-                    m.toggleSidebar,
-                    key: const ValueKey('expand-sftp'),
-                  ),
-                  Tool(Icons.swap_vert, '打开传输队列', m.queueToggle),
-                  if (m.hasTransferErrors)
-                    const Padding(
-                      padding: EdgeInsets.only(top: 5),
-                      child: Icon(
-                        Icons.error_outline,
-                        size: 14,
-                        color: Desk.warning,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          if (!m.filesMaximized || !m.sidebar) ...[
-            if (m.sidebar)
+          _SidePanelRail(model: m, onStartPage: startPage != null),
+          if (open) ...[
+            SizedBox(width: width, child: content),
+            if (!m.filesMaximized)
               ResizeGrip(
                 key: const ValueKey('sidebar-grip'),
                 horizontal: true,
@@ -1425,21 +1629,21 @@ class _WorkbenchBody extends StatelessWidget {
                   // loses pan deltas that arrive between rebuilds (visible
                   // as the grip lagging behind the pointer at high input
                   // rates / display scaling).
-                  // Upper bound: never stretch far past the SFTP panel's
+                  // Upper bound: never stretch far past the file panel's
                   // real column content into dead space. The window bound
                   // still applies, and the minimum wins when the content
                   // is narrower than it.
-                  final windowBound = (b.maxWidth - 245).clamp(276.0, 660.0);
-                  final content = m.sftpContentBound;
-                  final upper = content <= 0
-                      ? windowBound
-                      : content.clamp(276.0, windowBound);
-                  m.sidebarWidth = (m.sidebarWidth + d).clamp(276, upper);
+                  final bound = m.sftpContentBound;
+                  final cap = bound <= 0 ? upper : bound.clamp(276.0, upper);
+                  m.sidebarWidth = (m.sidebarWidth + d).clamp(276, cap);
                   m.changed();
                 },
+                // The settled width is what the device-local memory keeps.
+                onEnd: () => onPanelWidthSettled?.call(m.sidebarWidth),
               ),
-            Expanded(child: desktopTerminal()),
           ],
+          if (!m.filesMaximized || !open)
+            Expanded(child: startPage?.call(context) ?? desktopTerminal()),
         ],
       );
     },

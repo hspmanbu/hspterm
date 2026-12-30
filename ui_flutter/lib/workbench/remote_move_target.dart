@@ -9,12 +9,19 @@ import '../prototype/model.dart';
 /// model's independent directory read, or the prototype's memory).
 ///
 /// Nothing moves here: the chosen path is returned to the caller, which
-/// then submits the move against the frozen selection.
+/// then submits the move against the frozen selection. The 本地文件 panel's
+/// "发送到 SFTP…" reuses the walker for an upload target: [initialPath] is
+/// where it opens (the directory chosen last on that host), [title] and
+/// [note] say what the choice is for.
 Future<String?> showRemoteMoveTarget(
   BuildContext context, {
   required String hostLabel,
   required int count,
   required Future<List<DemoFile>> Function(String path) listFolders,
+  String? initialPath,
+  String? title,
+  String? note,
+  String? confirmLabel,
 }) => showAppDialog<String>(
   context: context,
   barrierDismissible: true,
@@ -22,6 +29,10 @@ Future<String?> showRemoteMoveTarget(
     hostLabel: hostLabel,
     count: count,
     listFolders: listFolders,
+    initialPath: initialPath,
+    title: title,
+    note: note,
+    confirmLabel: confirmLabel,
   ),
 );
 
@@ -31,10 +42,21 @@ class RemoteMoveTargetDialog extends StatefulWidget {
     required this.hostLabel,
     required this.count,
     required this.listFolders,
+    this.initialPath,
+    this.title,
+    this.note,
+    this.confirmLabel,
   });
   final String hostLabel;
   final int count;
   final Future<List<DemoFile>> Function(String path) listFolders;
+
+  /// Where the walker opens; the remote root when null or gone.
+  final String? initialPath;
+
+  /// The title, the line under it and the confirm button's label; the
+  /// move's wording when null.
+  final String? title, note, confirmLabel;
 
   @override
   State<RemoteMoveTargetDialog> createState() => _RemoteMoveTargetDialogState();
@@ -50,7 +72,12 @@ class _RemoteMoveTargetDialogState extends State<RemoteMoveTargetDialog> {
   @override
   void initState() {
     super.initState();
-    _open('/');
+    _open(_startPath);
+  }
+
+  String get _startPath {
+    final initial = widget.initialPath;
+    return initial != null && initial.startsWith('/') ? initial : '/';
   }
 
   Future<void> _open(String path) async {
@@ -71,6 +98,12 @@ class _RemoteMoveTargetDialogState extends State<RemoteMoveTargetDialog> {
       });
     } catch (error) {
       if (!mounted || request != _request) return;
+      // A remembered start that is gone (a directory deleted since) opens
+      // the root instead of showing an error the user did not cause.
+      if (path != '/' && path == widget.initialPath) {
+        _open('/');
+        return;
+      }
       setState(() {
         _loading = false;
         _error = error is StateError ? error.message : '$error';
@@ -92,7 +125,7 @@ class _RemoteMoveTargetDialogState extends State<RemoteMoveTargetDialog> {
       child: AlertDialog(
         scrollable: true,
         title: Text(
-          '移动 ${widget.count} 项到…',
+          widget.title ?? '移动 ${widget.count} 项到…',
           style: const TextStyle(fontSize: 17),
         ),
         content: SizedBox(
@@ -102,7 +135,7 @@ class _RemoteMoveTargetDialogState extends State<RemoteMoveTargetDialog> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                '在 ${widget.hostLabel} 本机移动；同名目标不覆盖。',
+                widget.note ?? '在 ${widget.hostLabel} 本机移动；同名目标不覆盖。',
                 key: const ValueKey('remote-move-target-host'),
                 style: TextStyle(
                   fontSize: 11,
@@ -215,7 +248,7 @@ class _RemoteMoveTargetDialogState extends State<RemoteMoveTargetDialog> {
           FilledButton(
             key: const ValueKey('remote-move-target-confirm'),
             onPressed: _loading ? null : () => Navigator.pop(context, _path),
-            child: const Text('移动到此处'),
+            child: Text(widget.confirmLabel ?? '移动到此处'),
           ),
         ],
       ),

@@ -3,6 +3,7 @@ import '../src/rust/network_settings.dart';
 import '../app_notice.dart';
 import '../platform/local_storage.dart';
 import '../run_log.dart';
+import 'local_directory_memory.dart';
 import 'local_files_model.dart';
 import 'local_location_memory.dart';
 import 'staging_cleanup_port.dart';
@@ -468,7 +469,9 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
       _shutdown == null &&
       sessions.contains(s) &&
       identical(focus, s) &&
-      sidebar &&
+      // Only while the SFTP list itself is in front: the queue page or
+      // 本地文件 over it hides what the follow would publish.
+      sftpListInFront &&
       page == WorkPage.workspace &&
       !startPage &&
       s.sftpEnabled &&
@@ -577,10 +580,14 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
        backendFactory =
            backendFactory ?? (() => const NativeTerminalBackend()) {
     // 本地文件 reopens on this device where it last stood: the place is
-    // kept in a device-local file (see FileLocalLocationMemory).
+    // kept in a device-local file (see FileLocalLocationMemory), the
+    // directories opened lately and the last "发送到 SFTP…" target per host
+    // likewise.
     localStore = LocalFilesController(
       backend: PlatformLocalStorage(),
       locationMemory: FileLocalLocationMemory(),
+      recentMemory: FileLocalRecentMemory(),
+      sendTargetMemory: FileLocalSendTargetMemory(),
     );
     hosts.clear();
     typography.addListener(_typographyChanged);
@@ -1683,8 +1690,7 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
         final parent = slash == 0 ? '/' : review.path.substring(0, slash);
         target.directoryCache.remove(parent);
         if (identical(focus, target) &&
-            sidebar &&
-            !queueMaximized &&
+            sftpListInFront &&
             target.sftpEnabled &&
             target.path == parent) {
           // Cleanup already succeeded. A subsequent listing error is a separate
@@ -2862,7 +2868,9 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
     }
 
     check(); // Cached UI-only selection obeys the same connection/shutdown guard.
-    if (identical(focus, s)) sidebar = true;
+    // The SFTP list must be what the side panel shows, whatever panel the
+    // rail had in front: the selection is published into it.
+    if (identical(focus, s)) revealSftpPanel();
     if (text.startsWith('/') &&
         s.sftpEnabled &&
         !s.loadingDirectory &&
@@ -2918,7 +2926,7 @@ class LiveWorkbenchModel extends WorkbenchModel implements StagingCleanupPort {
             folder ? null : entry.path,
             generation,
           );
-          if (identical(focus, s)) sidebar = true;
+          if (identical(focus, s)) revealSftpPanel();
           changed();
           return;
         }
