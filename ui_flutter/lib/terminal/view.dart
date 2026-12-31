@@ -216,6 +216,15 @@ class TerminalViewState extends State<TerminalView>
   int _flushedDirectMs = 0;
   int _inputSeq = 0;
   static const _flushStripWindowMs = 400;
+
+  /// When the last non-printing key (End/Home/arrows/PgUp/PgDn/F-keys) went
+  /// out, null when none is recent. Windows can turn such a key's WM_CHAR into
+  /// a text commit on the IME connection after the handled key event — End
+  /// arriving as a typed U+00FF — so [updateEditingValue] strips a lone
+  /// character committed within [_nonPrintingEchoWindowMs] of it, with no
+  /// printable key pending and nothing composing (see [_key]).
+  int? _nonPrintingKeyMs;
+  static const _nonPrintingEchoWindowMs = 400;
   @visibleForTesting
   static Duration pendingFlushDelay = const Duration(milliseconds: 150);
 
@@ -280,6 +289,7 @@ class TerminalViewState extends State<TerminalView>
     _pendingTextTimer?.cancel();
     _pendingTextTimer = null;
     _flushedDirectText = null;
+    _nonPrintingKeyMs = null;
   }
 
   TerminalTypography get _typography =>
@@ -816,6 +826,9 @@ class TerminalViewState extends State<TerminalView>
       return KeyEventResult.ignored;
     }
     if (special == null && mods & 14 == 0 && down) {
+      // A printable key owns the next text commit itself; any echo window
+      // of an earlier navigation key is over.
+      _nonPrintingKeyMs = null;
       _pendingTextKey = rust.KeyboardInput(
         key: label,
         text: event.character ?? (key == LogicalKeyboardKey.space ? ' ' : null),
@@ -851,19 +864,30 @@ class TerminalViewState extends State<TerminalView>
     // The main key path snaps for real input only: no key-up (kind 2) and
     // no bare modifier press/release.
     if (event is! KeyUpEvent && !_isModifier(key)) _snapToBottomForInput();
+    final printing = special == null;
+    if (!printing && event is! KeyUpEvent && !_isModifier(key)) {
+      _nonPrintingKeyMs = debugNowMs();
+    }
+    // A non-printing key carries no text. The Windows embedder attaches a
+    // WM_CHAR character to navigation keys (End arrives as U+00FF), and it
+    // must never travel as typed input: only the key's own sequence
+    // (\x1b[F, \x1bOF, ...) does. The encoder ignores text for these keys
+    // except under kitty's associated-text reporting, where the bogus
+    // character would be relayed verbatim.
+    final text = printing ? event.character : null;
     _run(
       c.key(
         rust.KeyboardInput(
           key: special ?? label,
-          text: event.character,
+          text: text,
           modifiers: mods,
           kind: event is KeyUpEvent
               ? 2
               : event is KeyRepeatEvent
               ? 1
               : 0,
-          shifted: event.character,
-          base: label.runes.length == 1 ? label : null,
+          shifted: text,
+          base: printing && label.runes.length == 1 ? label : null,
         ),
       ),
     );
@@ -2519,6 +2543,30 @@ class TerminalViewState extends State<TerminalView>
     // A deletion or committed edit is real input at the prompt: snap a
     // scrolled-back view down before the bytes go out.
     if (change.erase > 0 || text.isNotEmpty) _snapToBottomForInput();
+    // Windows can commit a navigation key's WM_CHAR through the text path
+    // right after the handled key event (End arriving as a typed U+00FF).
+    // A lone character committed that soon after a non-printing key, with
+    // no printable key pending and nothing composing, is that echo, not
+    // typing: it is dropped. The window is one-shot: the first edit or
+    // composition after the navigation key closes it.
+    final composing = _ime.composing;
+    final lastNavigation = _nonPrintingKeyMs;
+    final echo =
+        lastNavigation != null &&
+        debugNowMs() - lastNavigation <= _nonPrintingEchoWindowMs;
+    final loneEcho =
+        text.runes.length == 1 &&
+        change.erase == 0 &&
+        pending == null &&
+        !composing &&
+        echo;
+    if (loneEcho) {
+      _traceInput('strip-nonprinting');
+      text = '';
+    }
+    if (loneEcho || text.isNotEmpty || change.erase > 0 || composing) {
+      _nonPrintingKeyMs = null;
+    }
     for (var i = 0; i < change.erase; i++) {
       _run(c.key(rust.KeyboardInput(key: 'Backspace', modifiers: 0, kind: 0)));
     }

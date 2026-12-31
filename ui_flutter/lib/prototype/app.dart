@@ -1520,6 +1520,27 @@ class _WorkbenchBody extends StatelessWidget {
       Widget local() =>
           localFilesBuilder?.call(context) ?? LocalFilesSidebar(model: m);
       Widget files() => m.localFiles ? local() : sftp();
+      Widget queue() =>
+          panelQueueBuilder?.call(context) ?? TransferQueue(model: m);
+      // One element per panel for the workbench's whole life: a rail tap
+      // only changes which slot is on stage, so a list keeps its scroll
+      // offset, selection and filter across SFTP ↔ 本地文件 ↔ 传输队列 and
+      // across a collapse/reopen of the panel. Offstage slots keep their
+      // state without layout, paint or hit tests, and give up focus so a
+      // hidden list never takes Delete / F2 meant for the one in front.
+      // Nothing is persisted: a restart starts every list at the top.
+      Widget slot(WorkbenchPanel kind, Widget panel, bool open, double width) {
+        final offstage = !open || m.touchPanel != kind;
+        return Offstage(
+          key: ValueKey('panel-slot-${kind.name}'),
+          offstage: offstage,
+          child: ExcludeFocus(
+            excluding: offstage,
+            child: SizedBox(width: width, child: panel),
+          ),
+        );
+      }
+
       // Desktop: the terminal column with the quick-command area on the
       // side its preference names. The area listens to its own controller;
       // this wrapper only re-orders the two when the side changes.
@@ -1579,13 +1600,6 @@ class _WorkbenchBody extends StatelessWidget {
         // Beside the start page only 本地文件 has content of its own: the
         // panel that was open for the terminal does not open over the page.
         final open = m.sidebar && (startPage == null || m.localFiles);
-        final content = startPage != null
-            ? local()
-            : switch (m.touchPanel) {
-                WorkbenchPanel.queue =>
-                  panelQueueBuilder?.call(context) ?? TransferQueue(model: m),
-                _ => files(),
-              };
         return Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -1594,8 +1608,14 @@ class _WorkbenchBody extends StatelessWidget {
               exit: exit,
               onStartPage: startPage != null,
             ),
+            if (startPage != null)
+              slot(WorkbenchPanel.local, local(), open, width)
+            else ...[
+              slot(WorkbenchPanel.sftp, sftp(), open, width),
+              slot(WorkbenchPanel.local, local(), open, width),
+              slot(WorkbenchPanel.queue, queue(), open, width),
+            ],
             if (open) ...[
-              SizedBox(width: width, child: content),
               ResizeGrip(
                 key: const ValueKey('sidebar-grip'),
                 horizontal: true,
@@ -1629,41 +1649,38 @@ class _WorkbenchBody extends StatelessWidget {
       // Beside the start page only 本地文件 has content of its own: the
       // panel that was open for the terminal does not open over the page.
       final open = m.sidebar && (startPage == null || m.localFiles);
-      final content = startPage != null
-          ? local()
-          : switch (m.touchPanel) {
-              WorkbenchPanel.queue =>
-                panelQueueBuilder?.call(context) ?? TransferQueue(model: m),
-              _ => files(),
-            };
       return Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           _SidePanelRail(model: m, onStartPage: startPage != null),
-          if (open) ...[
-            SizedBox(width: width, child: content),
-            if (!m.filesMaximized)
-              ResizeGrip(
-                key: const ValueKey('sidebar-grip'),
-                horizontal: true,
-                onDelta: (d) {
-                  // Accumulate against the live value: a build-time base
-                  // loses pan deltas that arrive between rebuilds (visible
-                  // as the grip lagging behind the pointer at high input
-                  // rates / display scaling).
-                  // Upper bound: never stretch far past the file panel's
-                  // real column content into dead space. The window bound
-                  // still applies, and the minimum wins when the content
-                  // is narrower than it.
-                  final bound = m.sftpContentBound;
-                  final cap = bound <= 0 ? upper : bound.clamp(276.0, upper);
-                  m.sidebarWidth = (m.sidebarWidth + d).clamp(276, cap);
-                  m.changed();
-                },
-                // The settled width is what the device-local memory keeps.
-                onEnd: () => onPanelWidthSettled?.call(m.sidebarWidth),
-              ),
+          if (startPage != null)
+            slot(WorkbenchPanel.local, local(), open, width)
+          else ...[
+            slot(WorkbenchPanel.sftp, sftp(), open, width),
+            slot(WorkbenchPanel.local, local(), open, width),
+            slot(WorkbenchPanel.queue, queue(), open, width),
           ],
+          if (open && !m.filesMaximized)
+            ResizeGrip(
+              key: const ValueKey('sidebar-grip'),
+              horizontal: true,
+              onDelta: (d) {
+                // Accumulate against the live value: a build-time base
+                // loses pan deltas that arrive between rebuilds (visible
+                // as the grip lagging behind the pointer at high input
+                // rates / display scaling).
+                // Upper bound: never stretch far past the file panel's
+                // real column content into dead space. The window bound
+                // still applies, and the minimum wins when the content
+                // is narrower than it.
+                final bound = m.sftpContentBound;
+                final cap = bound <= 0 ? upper : bound.clamp(276.0, upper);
+                m.sidebarWidth = (m.sidebarWidth + d).clamp(276, cap);
+                m.changed();
+              },
+              // The settled width is what the device-local memory keeps.
+              onEnd: () => onPanelWidthSettled?.call(m.sidebarWidth),
+            ),
           if (!m.filesMaximized || !open)
             Expanded(child: startPage?.call(context) ?? desktopTerminal()),
         ],

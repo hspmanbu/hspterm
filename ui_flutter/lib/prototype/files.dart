@@ -129,18 +129,32 @@ class SftpSidebar extends StatelessWidget {
               onEditorDrafts: onEditorDrafts,
               onOpenFileAs: onOpenFileAs,
             );
+      // The list keeps its element while the queue page is up (the rail's
+      // 传输队列 entry, the header's sftp-queue): zero flex and offstage,
+      // back with its scroll offset after. The queue page replaces it.
+      final queue = model.queueMaximized;
       return Material(
         color: Theme.of(context).colorScheme.surface,
-        child: model.queueMaximized
-            ? queueBuilder?.call(context) ?? TransferQueue(model: model)
+        child: Column(
+          children: [
+            Expanded(
+              flex: queue ? 0 : 1,
+              child: Offstage(
+                offstage: queue,
+                child: ExcludeFocus(excluding: queue, child: files),
+              ),
+            ),
             // Under the file list alone: a footer naming the downloads in
             // progress with their speed and the way to the queue.
-            : Column(
-                children: [
-                  Expanded(child: files),
-                  TouchDownloadLine(model: model),
-                ],
-              ),
+            if (queue)
+              Expanded(
+                child:
+                    queueBuilder?.call(context) ?? TransferQueue(model: model),
+              )
+            else
+              TouchDownloadLine(model: model),
+          ],
+        ),
       );
     }
     return LayoutBuilder(
@@ -153,23 +167,32 @@ class SftpSidebar extends StatelessWidget {
           color: Theme.of(context).colorScheme.surface,
           child: Column(
             children: [
-              if (!model.queueMaximized)
-                Expanded(
-                  child: model.focus == null
-                      ? const Center(child: Text('选择 SSH 会话后打开 SFTP'))
-                      : FilesPanel(
-                          key: ValueKey(model.focus!.id),
-                          model: model,
-                          pane: model.focus!,
-                          onOpenFile: onOpenFile,
-                          onEditFile: onEditFile,
-                          onEditFileWithEncoding: onEditFileWithEncoding,
-                          onSearchFiles: onSearchFiles,
-                          onTransferTo: onTransferTo,
-                          onEditorDrafts: onEditorDrafts,
-                          onOpenFileAs: onOpenFileAs,
-                        ),
+              // The list keeps its element while the queue page is maximized
+              // (the rail's 传输队列 entry): zero flex and offstage, back
+              // with its scroll offset after.
+              Expanded(
+                flex: model.queueMaximized ? 0 : 1,
+                child: Offstage(
+                  offstage: model.queueMaximized,
+                  child: ExcludeFocus(
+                    excluding: model.queueMaximized,
+                    child: model.focus == null
+                        ? const Center(child: Text('选择 SSH 会话后打开 SFTP'))
+                        : FilesPanel(
+                            key: ValueKey(model.focus!.id),
+                            model: model,
+                            pane: model.focus!,
+                            onOpenFile: onOpenFile,
+                            onEditFile: onEditFile,
+                            onEditFileWithEncoding: onEditFileWithEncoding,
+                            onSearchFiles: onSearchFiles,
+                            onTransferTo: onTransferTo,
+                            onEditorDrafts: onEditorDrafts,
+                            onOpenFileAs: onOpenFileAs,
+                          ),
+                  ),
                 ),
+              ),
               if (!model.queueMaximized)
                 ColoredBox(
                   color: Theme.of(context).colorScheme.primary

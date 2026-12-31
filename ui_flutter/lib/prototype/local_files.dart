@@ -1718,9 +1718,26 @@ class _LocalFilesPanelState extends State<LocalFilesPanel>
         checked: filtering,
         child: const Text('筛选当前目录'),
       ),
-      DeskCheckedMenuItem(value: 'folders-first', child: Text('目录优先')),
-      DeskCheckedMenuItem(value: 'hidden', child: Text('显示隐藏文件')),
-      DeskCheckedMenuItem(value: 'compact', child: Text('紧凑列表')),
+      // Every toggle binds its own state: the menu is rebuilt on each open
+      // from the current flags, so the check marks follow the clicks.
+      DeskCheckedMenuItem(
+        value: 'folders-first',
+        key: const ValueKey('local-menu-folders-first'),
+        checked: foldersFirst,
+        child: const Text('目录优先'),
+      ),
+      DeskCheckedMenuItem(
+        value: 'hidden',
+        key: const ValueKey('local-menu-hidden'),
+        checked: hidden,
+        child: const Text('显示隐藏文件'),
+      ),
+      DeskCheckedMenuItem(
+        value: 'compact',
+        key: const ValueKey('local-menu-compact'),
+        checked: compact,
+        child: const Text('紧凑列表'),
+      ),
     ],
   );
 
