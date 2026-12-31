@@ -25,13 +25,36 @@ pub(super) fn history(item: &Item) -> Result<&[u8]> {
         .map(Vec::as_slice)
         .ok_or(SyncError::Invalid)
 }
+/// `NewerDataset` with the fixed reason word of the failure detail: the run
+/// log then tells an unknown unit from an unknown record key without naming
+/// either (an unknown id may be anything, so it is never recorded).
+pub(super) fn unknown_unit() -> SyncError {
+    diag::set(|notes| notes.reason = Some("validate.unknown_unit"));
+    SyncError::NewerDataset
+}
+fn unknown_record() -> SyncError {
+    diag::set(|notes| notes.reason = Some("validate.unknown_record"));
+    SyncError::NewerDataset
+}
+
 pub(super) fn validate_unit(id: &str, bundle: &Bundle) -> Result<()> {
     use super::super::{GLOBALS, host_keys, proxy_key};
-    if !allowed_id(id) || bundle.records.len() > 5 {
+    // A unit id or a record key this version has no entry for means a NEWER
+    // HSPTerm wrote the dataset: the data is intact (authenticated), just not
+    // readable here. Reported as `NewerDataset`, never as the generic
+    // `Invalid` the driver presents as a password or data version mismatch.
+    // Everything else below is a genuine format or reference error.
+    if !allowed_id(id) {
+        return Err(unknown_unit());
+    }
+    if bundle.records.len() > 5 {
         return Err(SyncError::Invalid);
     }
     let keys: BTreeSet<_> = bundle.records.keys().map(String::as_str).collect();
     if id == "catalog-order" {
+        if keys.contains(&"__order") && keys != BTreeSet::from(["__order"]) {
+            return Err(unknown_record());
+        }
         if keys != BTreeSet::from(["__order"]) {
             return Err(SyncError::Invalid);
         }
@@ -49,6 +72,9 @@ pub(super) fn validate_unit(id: &str, bundle: &Bundle) -> Result<()> {
             return Err(SyncError::Invalid);
         }
     } else if id.starts_with("group-") {
+        if keys.contains(&"__group") && keys != BTreeSet::from(["__group"]) {
+            return Err(unknown_record());
+        }
         if keys != BTreeSet::from(["__group"]) {
             return Err(SyncError::Invalid);
         }
@@ -75,8 +101,10 @@ pub(super) fn validate_unit(id: &str, bundle: &Bundle) -> Result<()> {
             return Err(SyncError::Invalid);
         }
         let allowed = host_keys(&host).into_iter().collect::<BTreeSet<_>>();
+        if bundle.records.keys().any(|k| !allowed.contains(k)) {
+            return Err(unknown_record());
+        }
         if !bundle.records.contains_key(id)
-            || !bundle.records.keys().all(|k| allowed.contains(k))
             || host
                 .credential_id
                 .as_ref()
@@ -87,11 +115,14 @@ pub(super) fn validate_unit(id: &str, bundle: &Bundle) -> Result<()> {
             return Err(SyncError::Invalid);
         }
     } else if GLOBALS.contains(&id) {
+        if keys.contains(&id) && keys != BTreeSet::from([id]) {
+            return Err(unknown_record());
+        }
         if keys != BTreeSet::from([id]) {
             return Err(SyncError::Invalid);
         }
     } else {
-        return Err(SyncError::Invalid);
+        return Err(unknown_unit());
     }
     for (key, bytes) in &bundle.records {
         if bytes.len() > super::super::limit(key) {
@@ -208,7 +239,8 @@ impl Projection {
             .keys()
             .any(|k| k.starts_with("config-") && !GLOBALS.contains(&k.as_str()))
         {
-            return Err(SyncError::Invalid);
+            // A configuration record this version has no entry for.
+            return Err(unknown_record());
         }
         records.insert(CATALOG.into(), json(&catalog).map_err(backup_error)?);
         let snapshot = Snapshot {

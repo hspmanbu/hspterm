@@ -21,6 +21,7 @@ import '../prototype/command_palette.dart';
 import '../terminal/application_keys.dart' show PaletteBinding;
 import '../terminal/touch_keybar.dart';
 import 'touch_keybar_settings.dart';
+import 'touch_quick_commands.dart';
 import 'history_controls.dart';
 import '../src/rust/tmux.dart' as tmx;
 import 'tmux_choice.dart';
@@ -187,10 +188,10 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
   /// entry, only the panel memory.
   UiLayoutPreferenceController? _uiLayout;
 
-  /// Desktop: the quick-command area under the terminal — its list (the
-  /// vault, read once the vault is open) and its display preferences
-  /// (device-local). Desktop only: the touch shell never builds the area
-  /// nor reads either store.
+  /// The quick commands — the desktop's area under the terminal and, on the
+  /// Android touch shell, the sheet behind the strip's 快 key and the
+  /// landscape area: its list (the vault, read once the vault is open) and
+  /// its display preferences (device-local).
   late final _quickCommands = QuickCommandsController(
     gateway: widget.quickCommandsGateway,
     store: widget.quickCommandsStore,
@@ -939,12 +940,12 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
         _quickCommands.prefs.value.position == QuickCommandsPosition.above;
   }
 
-  /// Desktop: the quick commands live in the vault, so they are read once
-  /// it is open (never from the lock screen). A pre-vault file's commands
-  /// imported by this start are reported where the user sees them; a
-  /// refused import shows through the controller's own error instead.
+  /// The quick commands live in the vault, so they are read once it is open
+  /// (never from the lock screen) — on both shells: the desktop area and
+  /// the touch shell's sheet share this controller. A pre-vault file's
+  /// commands imported by this start are reported where the user sees them;
+  /// a refused import shows through the controller's own error instead.
   void _loadQuickCommands() {
-    if (touchShell) return;
     unawaited(() async {
       await _quickCommands.load();
       final migrated = _quickCommands.migrated;
@@ -987,16 +988,11 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
   /// no connected terminal is focused.
   Widget _quickCommandsArea(BuildContext context) {
     final source = m.focus as LiveTerminalSession?;
-    final live =
-        source != null &&
-        m.sessions.contains(source) &&
-        source.controller.connected &&
-        !m.isClosing;
     return QuickCommandsBar(
       controller: _quickCommands,
       hostId: m.focus?.host.id,
       variables: _quickCommandVariables(source),
-      canSend: live,
+      canSend: _quickCommandLive(source),
       hosts: _quickCommandHosts,
       onSend: (command, text) =>
           unawaited(_sendQuickCommand(source, command, text)),
@@ -1007,20 +1003,27 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
   /// path — the text as typed text, Enter as the Enter key — never to a
   /// local shell. Multi-line commands go line by line with Enter between
   /// the lines; the entry's own flag decides whether the last line gets
-  /// Enter too. A disconnect mid-way stops the rest; the terminal takes
-  /// the focus back so typing continues there.
+  /// Enter too, unless [sendEnter] overrides it (the touch sheet's 不带回车
+  /// 发送). A disconnect mid-way stops the rest; the terminal takes the
+  /// focus back so typing continues there (on the touch shell that gain
+  /// raises no keyboard, as every gain does).
   Future<void> _sendQuickCommand(
     LiveTerminalSession? source,
     QuickCommand command,
-    String text,
-  ) async {
+    String text, {
+    bool? sendEnter,
+  }) async {
     if (source == null ||
         !m.sessions.contains(source) ||
         !source.controller.connected ||
         m.isClosing) {
       final context = _navigator.currentContext;
       if (context != null && context.mounted) {
-        notice(context, '当前没有已连接的终端，快捷命令未发送。', level: AppNoticeLevel.warning);
+        notice(
+          context,
+          noConnectedTerminalMessage,
+          level: AppNoticeLevel.warning,
+        );
       }
       return;
     }
@@ -1035,13 +1038,14 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
         controller.generation == generation &&
         controller.connected;
     const enter = rust.KeyboardInput(key: 'Enter', modifiers: 0, kind: 0);
+    final enterLast = sendEnter ?? command.sendEnter;
     final lines = text
         .replaceAll('\r\n', '\n')
         .replaceAll('\r', '\n')
         .split('\n');
     for (var i = 0; i < lines.length && current(); i++) {
       if (lines[i].isNotEmpty) await controller.text(lines[i]);
-      if ((i < lines.length - 1 || command.sendEnter) && current()) {
+      if ((i < lines.length - 1 || enterLast) && current()) {
         if (view != null && view.mounted && identical(view.c, controller)) {
           view.sendKey(enter);
         } else {
@@ -1115,7 +1119,8 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
   /// queue page replace it on a phone, and the SFTP panel maximized hides
   /// it on a tablet too). The shell builds it under the terminal area only.
   /// Landscape (width ≥ 600dp before the interface scale) gets one
-  /// scrollable row; portrait keeps the two aligned rows.
+  /// scrollable row; portrait keeps the two aligned rows. The strip's 快
+  /// key opens the quick-command sheet in both orientations.
   Widget _touchKeybar(BuildContext context, bool keyboardOpen) {
     final source = m.focus as LiveTerminalSession?;
     if (source == null || m.page != WorkPage.workspace || m.startPage) {
@@ -1135,20 +1140,86 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
               key: ValueKey('touch-keybar-${source.id}'),
               controller: source.controller,
               singleLine: touchLandscapeLayout(context),
-              onKey: (input) {
-                final view = source.view.currentState;
-                if (view != null && identical(view.c, source.controller)) {
-                  view.sendKey(input);
-                } else {
-                  unawaited(
-                    source.controller
-                        .key(input)
-                        .catchError(source.controller.report),
-                  );
-                }
-              },
+              onKey: (input) => _touchKey(source, input),
+              onQuickCommands: () =>
+                  unawaited(_showTouchQuickCommands(context, source)),
             )
           : const SizedBox.shrink(),
+    );
+  }
+
+  /// One key of the strip (or of the sheet's 更多按键 row) into the
+  /// focused terminal's key path — the view's when it is on screen (it
+  /// applies the sticky modifiers and the scroll-to-bottom rule), the
+  /// controller's otherwise.
+  void _touchKey(LiveTerminalSession source, rust.KeyboardInput input) {
+    final view = source.view.currentState;
+    if (view != null && identical(view.c, source.controller)) {
+      view.sendKey(input);
+    } else {
+      unawaited(
+        source.controller.key(input).catchError(source.controller.report),
+      );
+    }
+  }
+
+  /// Whether [source] may receive a quick command: the session is live and
+  /// its terminal connected (the same rule the desktop area's buttons go by).
+  bool _quickCommandLive(LiveTerminalSession? source) =>
+      source != null &&
+      m.sessions.contains(source) &&
+      source.controller.connected &&
+      !m.isClosing;
+
+  /// The touch shell's quick-command sheet, opened by the strip's 快 key:
+  /// the focused host's commands for the terminal under the strip, sent
+  /// through the same path as the desktop area's clicks. The sheet raises
+  /// no keyboard and moves no focus to the terminal (see
+  /// [showTouchQuickCommandsSheet]); it is the one way to the commands in
+  /// portrait, and the manager in landscape, where the area shows them too.
+  Future<void> _showTouchQuickCommands(
+    BuildContext context,
+    LiveTerminalSession source,
+  ) => showTouchQuickCommandsSheet(
+    context,
+    controller: _quickCommands,
+    hostId: source.host.id,
+    variables: _quickCommandVariables(source),
+    canSend: _quickCommandLive(source),
+    hosts: _quickCommandHosts,
+    onSend: (command, text, {sendEnter}) => unawaited(
+      _sendQuickCommand(source, command, text, sendEnter: sendEnter),
+    ),
+    onKey: (key) => _touchKey(source, takeTouchKey(source.controller, key)),
+  );
+
+  /// Touch shell, landscape: the desktop's segmented quick-command area
+  /// under the terminal (groups at the left, wrapping, folded groups
+  /// remembered), with a body cap that leaves the phone some terminal.
+  /// Portrait builds nothing here — the sheet behind the strip's 快 key is
+  /// the way to the commands — and with the IME up the area steps aside so
+  /// the terminal keeps the height that is left.
+  Widget _touchQuickCommands(BuildContext context, bool keyboardOpen) {
+    final source = m.focus as LiveTerminalSession?;
+    if (source == null ||
+        m.page != WorkPage.workspace ||
+        m.startPage ||
+        !touchLandscapeLayout(context) ||
+        keyboardOpen ||
+        !touchKeybarTerminalInFront(m)) {
+      return const SizedBox.shrink();
+    }
+    return QuickCommandsBar(
+      controller: _quickCommands,
+      hostId: source.host.id,
+      variables: _quickCommandVariables(source),
+      canSend: _quickCommandLive(source),
+      hosts: _quickCommandHosts,
+      maxBodyHeight: touchQuickCommandsBarCap(
+        MediaQuery.sizeOf(context).height,
+      ),
+      onSend: (command, text) =>
+          unawaited(_sendQuickCommand(source, command, text)),
     );
   }
 
@@ -1165,6 +1236,8 @@ class _WorkbenchAppState extends State<WorkbenchApp> {
             SftpViewSettingsPanel(controller: m.sftpView),
         touchKeybarBuilder: (context, keyboardOpen) =>
             _touchKeybar(context, keyboardOpen),
+        touchQuickCommandsBuilder: (context, keyboardOpen) =>
+            _touchQuickCommands(context, keyboardOpen),
         touchKeybarSettingsBuilder: (_) =>
             TouchKeybarSettingsPanel(controller: _touchKeybarPreference),
         // Touch shell: the interface scale (device-local; desktop never

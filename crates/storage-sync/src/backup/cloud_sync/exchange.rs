@@ -148,7 +148,11 @@ impl Exchange {
                         Err(SyncError::Invalid) => {
                             // Same password under a legacy identifier? AEAD success
                             // with the header as AAD is the proof; a failure keeps
-                            // the plain wrong-password outcome.
+                            // the plain wrong-password outcome. Only `Invalid`
+                            // takes this path: `NewerDataset` means the object
+                            // already decrypted under the expected identifier and
+                            // holds a unit this version cannot read, so no second
+                            // key derivation or legacy adoption applies to it.
                             let legacy = Document::decrypt_legacy(&ciphertext, password, now)?;
                             if !adopt_legacy {
                                 return Err(SyncError::LegacyCollection);

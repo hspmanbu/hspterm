@@ -247,3 +247,68 @@ fn variant_names_come_from_the_error_enum_or_our_static_messages() {
     let wrapped = error.context("wrapper");
     assert_eq!(variant_name(&wrapped), Some("io::Error"));
 }
+/// A dataset a NEWER HSPTerm wrote (a unit or record key this version has no
+/// entry for) is its own typed failure end to end: the status code, the
+/// run-log kind, the variant name and the public summary all name the
+/// upgrade — never the password/data-version mismatch that sent users to
+/// re-enter a correct password. The plain `Invalid` (wrong password, bad
+/// format) keeps its data/first-read classification and summary.
+#[test]
+fn newer_dataset_is_typed_named_and_summarized_as_an_upgrade_not_a_password_mismatch() {
+    const UPGRADE: &str = "云端数据由更新版本的 HSPTerm 写入；请升级本机后再同步";
+    const MISMATCH: &str = "无法读取云端配置：同步密码不匹配、版本不支持或数据损坏，未修改本机配置";
+    let (root, op) = fixture();
+    let newer = anyhow::Error::new(cloud::SyncError::NewerDataset);
+    assert_eq!(typed_kind(&newer), Some("sync.newer_dataset"));
+    assert_eq!(variant_name(&newer), Some("SyncError::NewerDataset"));
+    assert_eq!(failure(&newer, &op), "newer_dataset");
+    let public = public_failure(newer);
+    assert_eq!(public.to_string(), UPGRADE);
+    assert!(
+        public.source().is_none(),
+        "the public summary carries no inner error"
+    );
+    // The literal is allowlisted: the FRB boundary keeps it verbatim, both
+    // as the prepare summary and as the bare error other RPCs surface.
+    assert_eq!(
+        crate::public_errors::summary(&public_failure(anyhow::Error::new(
+            cloud::SyncError::NewerDataset
+        ))),
+        UPGRADE
+    );
+    assert_eq!(
+        crate::public_errors::summary(&anyhow::Error::new(cloud::SyncError::NewerDataset)),
+        UPGRADE
+    );
+    // The password path is unchanged: `Invalid` stays the data mismatch with
+    // its own public summary, on a first read and after. (Checked before the
+    // operation is ended below: `finish` cancels it, and a cancelled operation
+    // reports nothing but "cancelled".)
+    let invalid = anyhow::Error::new(cloud::SyncError::Invalid);
+    assert_eq!(failure(&invalid, &op), "data");
+    assert_eq!(typed_kind(&invalid), Some("sync.invalid"));
+    assert_eq!(variant_name(&invalid), Some("SyncError::Invalid"));
+    assert_eq!(public_failure(invalid).to_string(), MISMATCH);
+    let first_read = anyhow::Error::new(FirstReadMismatch);
+    assert_eq!(failure(&first_read, &op), "first_read_decrypt");
+    assert_eq!(public_failure(first_read).to_string(), MISMATCH);
+    // Ending the operation with it: failed, typed, no commit and no unknown
+    // cloud write — the user is told to upgrade, not to retry or re-enter.
+    fail(
+        &root,
+        &op,
+        &anyhow::Error::new(cloud::SyncError::NewerDataset),
+    );
+    {
+        let state = root.status.lock();
+        assert_eq!(state.phase, "failed");
+        assert_eq!(state.error, Some("newer_dataset"));
+        assert_eq!(state.commits, 0);
+        assert!(!state.write_unknown);
+        assert!(!state.authorization_unknown);
+        assert_eq!(
+            state.detail.as_ref().and_then(|d| d.error),
+            Some("SyncError::NewerDataset")
+        );
+    }
+}

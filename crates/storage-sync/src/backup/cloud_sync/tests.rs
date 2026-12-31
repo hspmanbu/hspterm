@@ -927,5 +927,223 @@ fn legacy_identifier_first_contact_is_distinguished_adopted_or_reported_by_owner
     assert_eq!(migrated.items.len(), legacy.items.len());
 }
 
+/// A dataset written by a NEWER HSPTerm: the object decrypts under this
+/// device's password and parses as a document, but holds a unit (or a record
+/// key inside a unit this version knows) that has no allowlist entry here —
+/// the shape of the 12-18 Android build reading a Windows dataset that
+/// carried the quick-commands unit. It used to surface as the plain
+/// `Invalid` the driver reports as a password or data-version mismatch. It
+/// must be the dedicated `NewerDataset` through `Document::decrypt` AND the
+/// exchange, on a first contact and after an acknowledged round, with the
+/// legacy-adoption path closed to it, and nothing local may change. A wrong
+/// password keeps its plain `Invalid` for the very same bytes.
+#[test]
+fn newer_dataset_with_an_unknown_unit_or_record_key_is_never_a_password_mismatch() {
+    const PW: &[u8] = b"synthetic-newer-dataset-passphrase";
+    const MESSAGE: &str = "云端数据由更新版本的 HSPTerm 写入；请升级本机后再同步";
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = vault(dir.path(), "newer.vault");
+    let h = host(&mut v, "Newer fixture");
+    let original = v.get(&h.id).unwrap().unwrap();
+    let current = Document::empty(COLLECTION)
+        .unwrap()
+        .capture(&v, ACTOR_A, NOW)
+        .unwrap();
+    assert!(matches!(current.validate(NOW), Ok(())));
+    // What a newer version publishes: the same units plus one this version
+    // has no entry for, sealed exactly like `Document::encrypt` does. Sealed
+    // directly because OUR validator rejects that unit — which is the point.
+    let mut newer = current.clone();
+    newer.items.push(Item {
+        id: "config-newer-feature-v1".into(),
+        stamp: Stamp::next(None, ACTOR_B, NOW).unwrap(),
+        value: Some(Bundle {
+            records: BTreeMap::from([(
+                "config-newer-feature-v1".into(),
+                b"synthetic-newer".to_vec(),
+            )]),
+        }),
+    });
+    newer.items.sort_by(|a, b| a.id.cmp(&b.id));
+    let newer_ciphertext = envelope::seal(
+        &serde_json::to_vec(&newer.serializable()).unwrap(),
+        PW,
+        COLLECTION,
+    )
+    .unwrap();
+    assert_eq!(
+        Document::header_collection(&newer_ciphertext).as_deref(),
+        Some(COLLECTION)
+    );
+    assert_eq!(SyncError::NewerDataset.to_string(), MESSAGE);
+    assert!(matches!(newer.validate(NOW), Err(SyncError::NewerDataset)));
+    assert_eq!(diag::take().reason, Some("validate.unknown_unit"));
+    assert!(matches!(
+        Document::decrypt(&newer_ciphertext, PW, COLLECTION, NOW),
+        Err(SyncError::NewerDataset)
+    ));
+    // The failure detail names the cause class, never the unknown id itself.
+    let notes = diag::take();
+    assert_eq!(notes.reason, Some("validate.unknown_unit"));
+    assert!(notes.diverged.is_empty());
+    // The password path is unchanged for the very same object.
+    assert!(matches!(
+        Document::decrypt(
+            &newer_ciphertext,
+            b"synthetic-wrong-password",
+            COLLECTION,
+            NOW
+        ),
+        Err(SyncError::Invalid)
+    ));
+    // Unknown record keys INSIDE units this version knows: a host entry and
+    // a global unit. Missing required keys stay format errors.
+    let mut extra_host_key = current.clone();
+    extra_host_key
+        .items
+        .iter_mut()
+        .find(|i| i.id == h.id)
+        .unwrap()
+        .value
+        .as_mut()
+        .unwrap()
+        .records
+        .insert("host-newer-record-v1".into(), b"synthetic-newer".to_vec());
+    assert!(matches!(
+        extra_host_key.validate(NOW),
+        Err(SyncError::NewerDataset)
+    ));
+    assert_eq!(diag::take().reason, Some("validate.unknown_record"));
+    let mut extra_order_key = current.clone();
+    extra_order_key
+        .items
+        .iter_mut()
+        .find(|i| i.id == "catalog-order")
+        .unwrap()
+        .value
+        .as_mut()
+        .unwrap()
+        .records
+        .insert("__pins".into(), b"[]".to_vec());
+    assert!(matches!(
+        extra_order_key.validate(NOW),
+        Err(SyncError::NewerDataset)
+    ));
+    let mut empty_order = current.clone();
+    empty_order
+        .items
+        .iter_mut()
+        .find(|i| i.id == "catalog-order")
+        .unwrap()
+        .value = Some(Bundle {
+        records: BTreeMap::new(),
+    });
+    assert!(matches!(empty_order.validate(NOW), Err(SyncError::Invalid)));
+    let mut no_own_record = current.clone();
+    no_own_record
+        .items
+        .iter_mut()
+        .find(|i| i.id == h.id)
+        .unwrap()
+        .value
+        .as_mut()
+        .unwrap()
+        .records
+        .remove(&h.id);
+    assert!(matches!(
+        no_own_record.validate(NOW),
+        Err(SyncError::Invalid)
+    ));
+    // Through the exchange on a first contact (no ledger): the newer object
+    // is neither adopted under the legacy path nor published, whatever the
+    // adoption flag; the wrong password keeps its plain `Invalid`.
+    let read = |ciphertext: &[u8]| RemoteRead::Present {
+        etag: EntityTag::parse("\"newer-revision\"").unwrap(),
+        ciphertext: ciphertext.to_vec(),
+    };
+    let proposal_exchange = |v: &Vault| {
+        let baseline = Baseline::load(v, COLLECTION, NOW).unwrap();
+        let proposal = baseline.capture_local(v, NOW).unwrap();
+        (
+            Exchange::new(&proposal, baseline.document()),
+            baseline,
+            proposal,
+        )
+    };
+    for adopt in [false, true] {
+        let (mut exchange, _, _) = proposal_exchange(&v);
+        assert!(matches!(
+            exchange.accept_read(read(&newer_ciphertext), PW, NOW, adopt),
+            Err(SyncError::NewerDataset)
+        ));
+        let (mut exchange, _, _) = proposal_exchange(&v);
+        assert!(matches!(
+            exchange.accept_read(
+                read(&newer_ciphertext),
+                b"synthetic-wrong-password",
+                NOW,
+                adopt
+            ),
+            Err(SyncError::Invalid)
+        ));
+    }
+    assert!(v.get(LEDGER).unwrap().is_none());
+    assert!(v.get(&h.id).unwrap().unwrap().as_slice() == original.as_slice());
+    // After an acknowledged round THIS device published (a ledger with an
+    // ETag: the Android that had synchronized before Windows upgraded), the
+    // newer object is still `NewerDataset`; ledger and configuration stay
+    // byte-identical and the device's own dataset still reads as current.
+    let (mut exchange, baseline, proposal) = proposal_exchange(&v);
+    let ExchangeStep::Upload(pending) = exchange
+        .accept_read(RemoteRead::Missing, PW, NOW, false)
+        .unwrap()
+    else {
+        panic!("a first publication uploads the local dataset");
+    };
+    let own_ciphertext = pending.ciphertext().to_vec();
+    let acknowledged = pending.acknowledge(EntityTag::parse("\"own-revision\"").unwrap());
+    baseline
+        .prepare_acknowledged(&v, &proposal, &acknowledged, NOW + 10)
+        .unwrap()
+        .commit(&mut v)
+        .unwrap();
+    let ledger = v.get(LEDGER).unwrap();
+    assert!(ledger.is_some(), "the acknowledged ledger is stored");
+    let (mut exchange, _, _) = proposal_exchange(&v);
+    assert!(matches!(
+        exchange.accept_read(read(&own_ciphertext), PW, NOW + 20, false),
+        Ok(ExchangeStep::AlreadyCurrent(_))
+    ));
+    let (mut exchange, _, _) = proposal_exchange(&v);
+    assert!(matches!(
+        exchange.accept_read(read(&newer_ciphertext), PW, NOW + 20, false),
+        Err(SyncError::NewerDataset)
+    ));
+    assert!(
+        v.get(LEDGER).unwrap().unwrap().as_slice() == ledger.unwrap().as_slice(),
+        "the acknowledged ledger is byte-identical after the rejected read"
+    );
+    assert!(v.get(&h.id).unwrap().unwrap().as_slice() == original.as_slice());
+    let (mut exchange, _, _) = proposal_exchange(&v);
+    assert!(matches!(
+        exchange.accept_read(read(&own_ciphertext), PW, NOW + 20, false),
+        Ok(ExchangeStep::AlreadyCurrent(_))
+    ));
+    // A ledger a newer local version left behind (a downgrade) is classified
+    // the same way instead of as a corrupt or password-mismatched ledger.
+    let ledger = json(&LedgerRef {
+        version: 1,
+        actor: ACTOR_A,
+        etag: None,
+        document: newer.serializable(),
+    })
+    .unwrap();
+    v.put(LEDGER, &ledger).unwrap();
+    assert!(matches!(
+        Baseline::load(&v, COLLECTION, NOW),
+        Err(SyncError::NewerDataset)
+    ));
+}
+
 #[path = "improvements_tests.rs"]
 mod improvements;

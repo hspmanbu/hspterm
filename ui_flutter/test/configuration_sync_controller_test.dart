@@ -40,6 +40,7 @@ class _Gateway implements ConfigurationSyncGateway {
   int networkFailures = 0;
   int sourceChangedFailures = 0;
   int remoteChangedFailures = 0;
+  int newerDatasetFailures = 0;
   String? error;
   bool risky = false,
       eligible = true,
@@ -133,6 +134,12 @@ class _Gateway implements ConfigurationSyncGateway {
       error = 'remote_changed';
       publish('failed');
       throw StateError('synthetic remote race');
+    }
+    if (newerDatasetFailures > 0) {
+      newerDatasetFailures--;
+      error = 'newer_dataset';
+      publish('failed');
+      throw StateError('synthetic newer dataset');
     }
     error = null;
     publish('reading');
@@ -392,6 +399,17 @@ void main() {
       expect(syncFailureLabel(legacy), isNot(contains('同步密码不一致')));
     },
   );
+  test('a newer dataset is named as an upgrade, never as a password mismatch or a generic failure', () {
+    final gateway = _Gateway()..error = 'newer_dataset';
+    final value = jsonDecode(gateway.snapshot()) as Map<String, dynamic>;
+    value['phase'] = 'failed';
+    final state = ConfigurationSyncState(value);
+    expect(state.error, 'newer_dataset');
+    expect(syncFailureLabel(state), '云端数据由更新版本的 HSPTerm 写入；请升级本机后再同步');
+    expect(syncFailureLabel(state), isNot(contains('同步未完成')));
+    expect(syncFailureLabel(state), isNot(contains('同步密码')));
+    expect(syncFailureLabel(state), isNot(contains('无法读取云端配置')));
+  });
   testWidgets(
     'startup and an idle clock never synchronize persisted state without a check interval',
     (tester) async {
@@ -935,6 +953,49 @@ void main() {
       await tester.pump();
       expect(find.textContaining('同步密码或数据版本不匹配'), findsOneWidget);
       expect(find.text('立即同步'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await drainAsync(tester, controller.shutdown());
+      controller.dispose();
+    },
+  );
+  testWidgets(
+    'a newer dataset failure shows the upgrade text in the banner and the status panel, once, without retry',
+    (tester) async {
+      final gateway = _Gateway()..newerDatasetFailures = 10;
+      final controller = ConfigurationSyncController(gateway: gateway);
+      await controller.start();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Column(
+              children: [
+                ConfigurationSyncBanner(controller: controller),
+                ConfigurationSyncRuntimePanel(controller: controller),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.textContaining('云端数据由更新版本的 HSPTerm 写入'), findsNothing);
+      final work = controller.synchronize();
+      await tester.pump();
+      await work;
+      await tester.pump();
+      // Only an upgrade fixes this fault: no bounded backoff re-sends it.
+      expect(gateway.prepares, 1);
+      expect(controller.state?.phase, 'failed');
+      expect(controller.state?.error, 'newer_dataset');
+      // The typed failure stays primary: no generic request-level notice.
+      expect(controller.error, isNull);
+      expect(find.textContaining('同步未完成'), findsNothing);
+      // Both the banner and the status panel carry the upgrade text and the
+      // manual retry (an upgrade is the fix, so the greyed retry stays).
+      expect(
+        find.textContaining('云端数据由更新版本的 HSPTerm 写入；请升级本机后再同步'),
+        findsNWidgets(2),
+      );
+      expect(find.text('立即同步'), findsNWidgets(2));
       await tester.pumpWidget(const SizedBox.shrink());
       await drainAsync(tester, controller.shutdown());
       controller.dispose();

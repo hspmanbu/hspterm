@@ -360,6 +360,64 @@ String describeQuickCommandFailure(Object error, String fallback) {
   return reason.isEmpty ? fallback : '$fallback（$reason）';
 }
 
+/// What the user reads when a quick command cannot be sent because no
+/// connected terminal is focused (both shells).
+const noConnectedTerminalMessage = '当前没有已连接的终端，快捷命令未发送。';
+
+/// The outcome of checking a new or edited entry before anything is written
+/// — the rule the desktop management dialog and the touch shell's form
+/// share. Either the sentence that refuses the draft, or the entry to
+/// store: the command with its line endings normalized, and a blank name
+/// replaced by the command's first line (cut to 28 characters).
+class QuickCommandDraft {
+  const QuickCommandDraft.refused(this.error) : command = null;
+  const QuickCommandDraft.accepted(this.command) : error = null;
+
+  /// Why the draft is refused; null when it may be written.
+  final String? error;
+
+  /// The entry to store (under the draft's id); null when refused.
+  final QuickCommand? command;
+}
+
+/// Checks a draft and derives the entry to store. [savedHostIds] are the
+/// formally saved hosts, the only ones a command may be scoped to.
+QuickCommandDraft checkQuickCommandDraft({
+  required String id,
+  required String name,
+  required String command,
+  required String group,
+  required String? hostId,
+  required bool sendEnter,
+  required Iterable<String> savedHostIds,
+}) {
+  final text = command.replaceAll('\r\n', '\n');
+  if (text.trim().isEmpty) {
+    return const QuickCommandDraft.refused('命令不能为空。');
+  }
+  // A scope is a formally saved host (the vault checks it too): an unsaved
+  // new connection, or a host deleted since, is refused here with the way
+  // out, before anything is written.
+  if (hostId != null && !savedHostIds.contains(hostId)) {
+    return const QuickCommandDraft.refused(unsavedHostScopeMessage);
+  }
+  // A blank label shows the command's first line instead.
+  final firstLine = text.split('\n').first.trim();
+  final label = name.trim().isEmpty
+      ? (firstLine.length > 28 ? '${firstLine.substring(0, 28)}…' : firstLine)
+      : name.trim();
+  return QuickCommandDraft.accepted(
+    QuickCommand(
+      id: id,
+      label: label,
+      command: text,
+      group: group,
+      hostId: hostId,
+      sendEnter: sendEnter,
+    ),
+  );
+}
+
 /// The commands as the vault keeps them: every change is a vault write,
 /// nothing is cached on the device. The production implementation is the
 /// Rust bridge ([RustQuickCommandsStore]); tests substitute an in-memory

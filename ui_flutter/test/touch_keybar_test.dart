@@ -64,7 +64,6 @@ void main() {
         'pgdn': 'PageDown',
         'home': 'Home',
         'end': 'End',
-        'del': 'Delete',
       };
       for (final entry in expected.entries) {
         await tester.tap(find.byKey(ValueKey('touch-key-${entry.key}')));
@@ -315,9 +314,9 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('touch-key-esc')));
         await tester.pump();
         expect(b.keys.last.key, 'Escape');
-        await tester.tap(find.byKey(const ValueKey('touch-key-del')));
+        await tester.tap(find.byKey(const ValueKey('touch-key-pgdn')));
         await tester.pump();
-        expect(b.keys.last.key, 'Delete');
+        expect(b.keys.last.key, 'PageDown');
         await tester.tap(find.byKey(const ValueKey('touch-key-tilde')));
         await tester.pump();
         expect(b.keys.last.text, '~');
@@ -355,8 +354,17 @@ void main() {
       'pgdn',
       'home',
       'end',
-      'del',
+      'quick',
     ]);
+    // Del left the strip for 快 and lives on in the quick-command sheet's
+    // 更多按键 row, with the strip's own definition.
+    expect(
+      [...touchKeyRow1, ...touchKeyRow2].where((k) => k.id == 'del'),
+      isEmpty,
+    );
+    expect(touchMoreKeys.map((k) => k.id), ['del', 'pipe', 'tilde']);
+    expect(touchMoreKeys.first.key, 'Delete');
+    expect(touchMoreKeys.first.text, isNull);
   });
 
   testWidgets(
@@ -386,13 +394,13 @@ void main() {
           expect(upper.width, lower.width, reason: key.id);
           expect(upper.bottom, lower.top, reason: '${key.id}: rows stack');
         }
-        // Row 2 carries the repeat-capable navigation and delete keys.
+        // Row 2 carries the repeat-capable navigation keys (Delete left the
+        // strip for 快; the sheet's 更多按键 row sends it as a plain tap).
         expect(touchKeyRow2.where((k) => k.repeat).map((k) => k.id), [
           'left',
           'down',
           'up',
           'right',
-          'del',
         ]);
         expect(touchKeyRow1.any((k) => k.repeat), isFalse);
       } finally {
@@ -418,9 +426,7 @@ void main() {
     }
   });
 
-  testWidgets('arrow and Delete keys repeat while held, faster over time', (
-    tester,
-  ) async {
+  testWidgets('arrow keys repeat while held, faster over time', (tester) async {
     await mount(tester);
     try {
       final gesture = await tester.startGesture(
@@ -474,28 +480,30 @@ void main() {
       expect(b.keys.skip(1).every((k) => k.kind == 1), isTrue);
       expect(b.texts, isEmpty);
       expect(b.mouseActions, isEmpty);
-      // Delete repeats the same way; a sticky modifier armed first is
+      // ArrowLeft repeats the same way; a sticky modifier armed first is
       // consumed by the press and carried by no repeat.
       b.keys.clear();
       await tester.tap(find.byKey(const ValueKey('touch-key-ctrl')));
       await tester.pump();
-      final del = await tester.startGesture(
-        tester.getCenter(find.byKey(const ValueKey('touch-key-del'))),
+      final left = await tester.startGesture(
+        tester.getCenter(find.byKey(const ValueKey('touch-key-left'))),
       );
       await tester.pump();
       await tester.pump(
         touchKeyRepeatDelay + const Duration(milliseconds: 200),
       );
-      await del.up();
+      await left.up();
       await tester.pump();
-      expect(b.keys.first.key, 'Delete');
+      expect(b.keys.first.key, 'ArrowLeft');
       expect(b.keys.first.modifiers, touchCtrlModifier);
       expect(b.keys.first.kind, 0);
       expect(b.keys.length, greaterThan(2));
       expect(
         b.keys
             .skip(1)
-            .every((k) => k.key == 'Delete' && k.kind == 1 && k.modifiers == 0),
+            .every(
+              (k) => k.key == 'ArrowLeft' && k.kind == 1 && k.modifiers == 0,
+            ),
         isTrue,
       );
       expect(c.touchModifiers.value, 0);
@@ -710,6 +718,183 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('touch-key-tilde')));
         await tester.pump();
         expect(b.keys.last.text, '~');
+      } finally {
+        await unmount(tester);
+      }
+    },
+  );
+
+  /// The strip over a terminal with the 快 key wired to a sheet opener.
+  Future<void> mountWithSheet(
+    WidgetTester tester,
+    VoidCallback onQuick, {
+    bool landscape = false,
+  }) async {
+    b = FakeBackend();
+    c = TerminalController(b);
+    await c.start();
+    c.phase = 'Connected';
+    c.generation = 1;
+    c.applyFrame(fixture(line: 'input', cursorRow: 1));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Column(
+            children: [
+              Expanded(
+                child: TerminalView(key: view, controller: c),
+              ),
+              TouchKeybar(
+                controller: c,
+                singleLine: landscape,
+                onKey: (input) => view.currentState!.sendKey(input),
+                onQuickCommands: onQuick,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+    '快 opens the quick-command sheet on release and sends nothing; Del is gone from the strip',
+    (tester) async {
+      var opened = 0;
+      await mountWithSheet(tester, () => opened++);
+      try {
+        final quick = find.byKey(const ValueKey('touch-key-quick'));
+        expect(quick, findsOneWidget);
+        expect(find.text('快'), findsOneWidget);
+        expect(find.byKey(const ValueKey('touch-key-del')), findsNothing);
+        expect(find.text('Del'), findsNothing);
+        // 快 sits where Del used to: the last key of the second row, under
+        // the tilde, as wide as every other key.
+        expect(
+          tester.getRect(quick).left,
+          tester.getRect(find.byKey(const ValueKey('touch-key-tilde'))).left,
+        );
+        expect(quick.hitTestable(), findsOneWidget);
+        expect(tester.getSize(quick).height, touchKeybarHeight);
+        // A panel opener acts on release: the press holds, nothing opens.
+        final gesture = await tester.startGesture(tester.getCenter(quick));
+        await tester.pump();
+        expect(opened, 0, reason: 'nothing while the finger is down');
+        await gesture.up();
+        await tester.pump();
+        expect(opened, 1);
+        // A tap is the same thing; no key or text ever reaches the terminal.
+        await tester.tap(quick);
+        await tester.pump();
+        expect(opened, 2);
+        expect(b.keys, isEmpty);
+        expect(b.texts, isEmpty);
+        // Holding 快 repeats nothing.
+        final held = await tester.startGesture(tester.getCenter(quick));
+        await tester.pump(const Duration(seconds: 1));
+        expect(opened, 2);
+        await held.up();
+        await tester.pump();
+        expect(opened, 3);
+        // A cancelled press (route change, app pause) opens nothing, and
+        // sliding off before lifting neither.
+        final cancelled = await tester.startGesture(tester.getCenter(quick));
+        await tester.pump();
+        await cancelled.cancel();
+        await tester.pump();
+        expect(opened, 3);
+        final slid = await tester.startGesture(tester.getCenter(quick));
+        await tester.pump();
+        await slid.moveTo(tester.getCenter(quick) + const Offset(0, -80));
+        await tester.pump();
+        await slid.up();
+        await tester.pump();
+        expect(opened, 3);
+        // The other keys are untouched: Esc still sends at once.
+        await tester.tap(find.byKey(const ValueKey('touch-key-esc')));
+        await tester.pump();
+        expect(b.keys.single.key, 'Escape');
+        expect(opened, 3);
+      } finally {
+        await unmount(tester);
+      }
+    },
+  );
+
+  testWidgets('without a sheet behind it 快 stays put, dimmed and inert', (
+    tester,
+  ) async {
+    await mount(tester);
+    try {
+      final quick = find.byKey(const ValueKey('touch-key-quick'));
+      expect(quick, findsOneWidget);
+      final label = tester.widget<Text>(
+        find.descendant(of: quick, matching: find.byType(Text)),
+      );
+      expect(label.style!.color, Theme.of(tester.element(quick)).hintColor);
+      await tester.tap(quick);
+      await tester.pump();
+      expect(b.keys, isEmpty);
+      expect(b.texts, isEmpty);
+      expect(c.touchModifiers.value, 0);
+    } finally {
+      await unmount(tester);
+    }
+  });
+
+  test('takeTouchKey carries the sticky modifiers and consumes them', () async {
+    b = FakeBackend();
+    c = TerminalController(b);
+    await c.start();
+    c.touchModifierBits = touchCtrlModifier;
+    final input = takeTouchKey(c, touchMoreKeys.first);
+    expect(input.key, 'Delete');
+    expect(input.text, isNull);
+    expect(input.modifiers, touchCtrlModifier);
+    expect(input.kind, 0);
+    expect(c.touchModifiers.value, 0, reason: 'consumed by the press');
+    final tilde = takeTouchKey(c, touchMoreKeys[2]);
+    expect(tilde.key, '~');
+    expect(tilde.text, '~');
+    expect(tilde.modifiers, 0);
+    c.dispose();
+  });
+
+  testWidgets(
+    'landscape: 快 sits in the first screen of the row, right after the arrows',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(600, 400);
+      addTearDown(tester.view.reset);
+      var opened = 0;
+      await mountWithSheet(tester, () => opened++, landscape: true);
+      try {
+        final quick = find.byKey(const ValueKey('touch-key-quick'));
+        final rect = tester.getRect(quick);
+        // The tenth key of the row: on screen without a swipe at the narrowest
+        // landscape width, where Del used to be.
+        expect(touchKeyLandscapeRow[9].id, 'quick');
+        expect(touchKeyLandscapeRow.map((k) => k.id), isNot(contains('del')));
+        expect(rect.left, 9 * touchKeyLandscapeKeyWidth);
+        expect(rect.right, lessThanOrEqualTo(600));
+        expect(quick.hitTestable(), findsOneWidget);
+        // The next key straddles the edge: cut off at the narrowest
+        // landscape width, whole at a wider one.
+        final next = tester.getRect(
+          find.byKey(const ValueKey('touch-key-pgup')),
+        );
+        expect(next.left, rect.right);
+        expect(next.right, greaterThan(600));
+        await tester.tap(quick);
+        await tester.pump();
+        expect(opened, 1);
+        expect(b.keys, isEmpty);
+        // The strip stayed one line tall.
+        expect(
+          tester.getSize(find.byKey(const ValueKey('touch-keybar'))).height,
+          touchKeybarHeight + 1,
+        );
       } finally {
         await unmount(tester);
       }

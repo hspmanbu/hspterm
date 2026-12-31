@@ -149,31 +149,25 @@ class _QuickCommandsDialogState extends State<QuickCommandsDialog> {
   Future<void> _save() async {
     final id = _draftId;
     if (id == null || _busy) return;
-    final command = _command.text.replaceAll('\r\n', '\n');
-    if (command.trim().isEmpty) {
-      setState(() => _error = '命令不能为空。');
-      return;
-    }
-    // A scope is a formally saved host (the vault checks it too): an
-    // unsaved new connection, or a host deleted since, is refused here
-    // with the way out, before anything is written.
-    if (_hostId != null && !widget.hosts.any((h) => h.$1 == _hostId)) {
-      setState(() => _error = unsavedHostScopeMessage);
-      return;
-    }
-    // A blank label shows the command's first line instead.
-    final firstLine = command.split('\n').first.trim();
-    final label = _label.text.trim().isEmpty
-        ? (firstLine.length > 28 ? '${firstLine.substring(0, 28)}…' : firstLine)
-        : _label.text.trim();
-    final next = QuickCommand(
+    // The rule both shells share (see [checkQuickCommandDraft]): a blank
+    // command, or a scope that is not a formally saved host (an unsaved new
+    // connection, one deleted since), is refused here with the way out,
+    // before anything is written.
+    final draft = checkQuickCommandDraft(
       id: id,
-      label: label,
-      command: command,
+      name: _label.text,
+      command: _command.text,
       group: _group.text.trim(),
       hostId: _hostId,
       sendEnter: _sendEnter,
+      savedHostIds: [for (final host in widget.hosts) host.$1],
     );
+    if (draft.error != null) {
+      setState(() => _error = draft.error);
+      return;
+    }
+    final next = draft.command!;
+    final label = next.label;
     setState(() {
       _busy = true;
       _error = null;

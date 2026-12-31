@@ -71,6 +71,7 @@ class PrototypeApp extends StatefulWidget {
     this.sftpViewSettingsBuilder,
     this.touchKeybarBuilder,
     this.touchKeybarSettingsBuilder,
+    this.touchQuickCommandsBuilder,
     this.uiScaleSettingsBuilder,
     this.localFilesBuilder,
     this.panelQueueBuilder,
@@ -114,6 +115,15 @@ class PrototypeApp extends StatefulWidget {
   /// Android touch shell: settings entry of the key strip (hides with the
   /// soft keyboard, or stays at the bottom of the terminal).
   final WidgetBuilder? touchKeybarSettingsBuilder;
+
+  /// Android touch shell: the quick-command area under the terminal, built
+  /// like the key strip (second argument: the soft keyboard is open). The
+  /// workbench builds the desktop's segmented area there in landscape only —
+  /// portrait has no room and reaches the commands through the strip's 快
+  /// key instead — and leaves it out while the keyboard is up, so the
+  /// terminal keeps the little height a phone has left.
+  final Widget Function(BuildContext context, bool keyboardOpen)?
+  touchQuickCommandsBuilder;
 
   /// Android touch shell: settings entry of the interface scale (外观).
   final WidgetBuilder? uiScaleSettingsBuilder;
@@ -257,6 +267,7 @@ class PrototypeAppState extends State<PrototypeApp> {
       localFilesBuilder: widget.localFilesBuilder,
       panelQueueBuilder: widget.panelQueueBuilder,
       touchKeybarBuilder: widget.touchKeybarBuilder,
+      touchQuickCommandsBuilder: widget.touchQuickCommandsBuilder,
       keyboardOpen: keyboardOpen,
       onPanelWidthSettled: widget.onPanelWidthSettled,
       narrow: narrow,
@@ -1448,6 +1459,7 @@ class _WorkbenchBody extends StatelessWidget {
     this.localFilesBuilder,
     this.panelQueueBuilder,
     this.touchKeybarBuilder,
+    this.touchQuickCommandsBuilder,
     this.keyboardOpen = false,
     this.onPanelWidthSettled,
     this.narrow = false,
@@ -1473,6 +1485,12 @@ class _WorkbenchBody extends StatelessWidget {
   /// terminal is on screen (the SFTP pane in front on a phone).
   final Widget Function(BuildContext context, bool keyboardOpen)?
   touchKeybarBuilder;
+
+  /// Touch shell: the quick-command area between the terminal and the key
+  /// strip (the desktop's segmented area, landscape only — see
+  /// [PrototypeApp.touchQuickCommandsBuilder]).
+  final Widget Function(BuildContext context, bool keyboardOpen)?
+  touchQuickCommandsBuilder;
   final bool keyboardOpen;
 
   /// The side panel width after a drag settled (both shells).
@@ -1530,7 +1548,8 @@ class _WorkbenchBody extends StatelessWidget {
 
       // The terminal column: the terminal takes everything that is left,
       // the key strip sits directly under it (right above the IME while
-      // typing, since the shell already yielded the keyboard inset).
+      // typing, since the shell already yielded the keyboard inset); in
+      // landscape the quick-command area stands between the two.
       Widget terminal() => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1540,6 +1559,9 @@ class _WorkbenchBody extends StatelessWidget {
               terminalBuilder: terminalBuilder,
             ),
           ),
+          if (touchShell)
+            touchQuickCommandsBuilder?.call(context, keyboardOpen) ??
+                const SizedBox.shrink(),
           if (touchShell)
             touchKeybarBuilder?.call(context, keyboardOpen) ??
                 const SizedBox.shrink(),

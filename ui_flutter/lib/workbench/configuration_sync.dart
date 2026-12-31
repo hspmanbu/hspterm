@@ -1053,6 +1053,10 @@ String syncFailureLabel(ConfigurationSyncState? state) {
     'first_read_decrypt' => '无法读取云端配置，请检查同步密码、应用版本和云端文件。',
     'first_read_legacy_collection' =>
       '云端数据集由旧版标识创建：请先在原创建设备打开同步设置重新保存目标（迁移为新派生标识，数据不删），再在本设备接入。',
+    // Written by a NEWER HSPTerm: no retry, another password or a new device
+    // can fix it, so it must never read as the generic password/data-version
+    // mismatch below nor fall to the default "check your sync settings".
+    'newer_dataset' => '云端数据由更新版本的 HSPTerm 写入；请升级本机后再同步',
     'data' => '同步密码或数据版本不匹配，未应用；新设备接入请使用与创建该数据集时一致的同步密码。',
     'denied' => '同步服务器拒绝访问，请检查已保存认证。',
     'directory' => '同步目录未就绪：请在服务器上准备 hspterm 目录或核对 WebDAV 根目录地址。',

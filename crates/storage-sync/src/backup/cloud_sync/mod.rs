@@ -69,6 +69,15 @@ pub enum SyncError {
     KeyChange,
     #[error("云端数据集由旧版本标识创建；需在原设备重新保存同步目标迁移后再接入")]
     LegacyCollection,
+    /// The cloud object decrypted under this device's password and parsed as
+    /// a document, but carries a configuration unit or record key this
+    /// application version has no allowlist entry for: a NEWER HSPTerm wrote
+    /// it. Nothing is applied, published or deleted; the device must upgrade
+    /// before it can synchronize that dataset. Reported apart from `Invalid`
+    /// because the driver presents a plain `Invalid` as a password or data
+    /// version mismatch, which sends the user to re-enter a correct password.
+    #[error("云端数据由更新版本的 HSPTerm 写入；请升级本机后再同步")]
+    NewerDataset,
     #[error("更换服务器或代理时不能把旧认证自动发往新地址，请明确填写新认证或关闭认证")]
     CredentialTarget,
     #[error("Google Drive本机授权缺失或已改变；请重新授权并明确绑定目标")]
@@ -402,8 +411,14 @@ impl Document {
         let mut total = 0usize;
         let mut prior: Option<&str> = None;
         for item in &self.items {
-            if prior.is_some_and(|id| id >= item.id.as_str()) || !projection::allowed_id(&item.id) {
+            if prior.is_some_and(|id| id >= item.id.as_str()) {
                 return Err(SyncError::Invalid);
+            }
+            if !projection::allowed_id(&item.id) {
+                // The authenticated plaintext parsed and the ids are ordered:
+                // this unit id is simply not one THIS version knows (a newer
+                // HSPTerm added it, the way quick commands once arrived).
+                return Err(projection::unknown_unit());
             }
             prior = Some(&item.id);
             item.stamp.validate(now)?;

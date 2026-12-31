@@ -423,6 +423,7 @@ fn sync_variant(error: &cloud::SyncError) -> &'static str {
         cloud::SyncError::TargetChange => "SyncError::TargetChange",
         cloud::SyncError::KeyChange => "SyncError::KeyChange",
         cloud::SyncError::LegacyCollection => "SyncError::LegacyCollection",
+        cloud::SyncError::NewerDataset => "SyncError::NewerDataset",
         cloud::SyncError::CredentialTarget => "SyncError::CredentialTarget",
         cloud::SyncError::Authorization => "SyncError::Authorization",
         cloud::SyncError::Storage(_) => "SyncError::Storage",
@@ -498,6 +499,9 @@ fn failure(error: &anyhow::Error, op: &Operation) -> &'static str {
             cloud::SyncError::Clock => "clock",
             cloud::SyncError::Capacity => "capacity",
             cloud::SyncError::Authorization => "authorization",
+            // A dataset written by a newer HSPTerm: nothing a retry, another
+            // password or a new device can fix — only an upgrade.
+            cloud::SyncError::NewerDataset => "newer_dataset",
             _ => "data",
         };
     }
@@ -866,6 +870,7 @@ pub(crate) fn typed_kind(error: &anyhow::Error) -> Option<&'static str> {
             cloud::SyncError::TargetChange => "sync.target_change",
             cloud::SyncError::KeyChange => "sync.key_change",
             cloud::SyncError::LegacyCollection => "sync.first_read_legacy_collection",
+            cloud::SyncError::NewerDataset => "sync.newer_dataset",
             cloud::SyncError::CredentialTarget => "sync.credential_target",
             cloud::SyncError::Authorization => "sync.authorization",
             cloud::SyncError::Storage(_) => "sync.storage",
@@ -1255,35 +1260,44 @@ async fn prepare_impl(id: String, operation: String, snapshot: Option<String>) -
     // Keep the typed cause in the returned public summary as well; the old
     // blanket message hid password/collection mismatches, MKCOL failures and
     // authentication errors that the status panel already knew about.
-    result.map_err(|error| {
-        if error.is::<FirstReadMismatch>() {
-            return anyhow::anyhow!(
-                "无法读取云端配置：同步密码不匹配、版本不支持或数据损坏，未修改本机配置"
-            );
+    result.map_err(public_failure)
+}
+/// The public summary of a failed prepare: a NEW source-less error carrying
+/// one static literal, so the typed cause survives the FRB boundary without
+/// any inner payload. A newer dataset is named as such — never folded into
+/// the password/data-version mismatch the user cannot fix by re-entering a
+/// correct password.
+fn public_failure(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<FirstReadMismatch>() {
+        return anyhow::anyhow!(
+            "无法读取云端配置：同步密码不匹配、版本不支持或数据损坏，未修改本机配置"
+        );
+    }
+    if error.is::<LegacyCollectionDataset>() {
+        return anyhow::anyhow!(
+            "云端数据集由旧版本标识创建：请先在原设备重新保存同步目标（迁移为新派生标识），未应用任何配置"
+        );
+    }
+    match error.downcast_ref::<cloud::SyncError>() {
+        Some(cloud::SyncError::Invalid) => anyhow::anyhow!(
+            "无法读取云端配置：同步密码不匹配、版本不支持或数据损坏，未修改本机配置"
+        ),
+        Some(cloud::SyncError::NewerDataset) => {
+            anyhow::anyhow!("云端数据由更新版本的 HSPTerm 写入；请升级本机后再同步")
         }
-        if error.is::<LegacyCollectionDataset>() {
-            return anyhow::anyhow!(
-                "云端数据集由旧版本标识创建：请先在原设备重新保存同步目标（迁移为新派生标识），未应用任何配置"
-            );
+        Some(cloud::SyncError::RemoteMoved) => {
+            anyhow::anyhow!("云端正被另一台设备更新；本机修改已保留，请稍后重试")
         }
-        match error.downcast_ref::<cloud::SyncError>() {
-            Some(cloud::SyncError::Invalid) => anyhow::anyhow!(
-                "无法读取云端配置：同步密码不匹配、版本不支持或数据损坏，未修改本机配置"
-            ),
-            Some(cloud::SyncError::RemoteMoved) => anyhow::anyhow!(
-                "云端正被另一台设备更新；本机修改已保留，请稍后重试"
-            ),
-            _ => match error.downcast_ref::<webdav::TransportError>() {
-                Some(webdav::TransportError::Directory) => {
-                    anyhow::anyhow!("同步目录未就绪：请在服务器确认 <根>/hspterm 目录与根地址")
-                }
-                Some(webdav::TransportError::Denied) => {
-                    anyhow::anyhow!("WebDAV 认证被拒绝")
-                }
-                _ => anyhow::anyhow!("同步准备未完成；请查看同步状态后明确重试"),
-            },
-        }
-    })
+        _ => match error.downcast_ref::<webdav::TransportError>() {
+            Some(webdav::TransportError::Directory) => {
+                anyhow::anyhow!("同步目录未就绪：请在服务器确认 <根>/hspterm 目录与根地址")
+            }
+            Some(webdav::TransportError::Denied) => {
+                anyhow::anyhow!("WebDAV 认证被拒绝")
+            }
+            _ => anyhow::anyhow!("同步准备未完成；请查看同步状态后明确重试"),
+        },
+    }
 }
 
 async fn commit(
