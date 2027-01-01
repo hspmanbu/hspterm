@@ -1,7 +1,17 @@
-//! One owned file operation, shared by sequential and parallel coordinators.
-//! Paths retain the original manifest index; no one-file sub-plan renumbering.
+//! One owned file operation, shared by sequential, parallel and batch
+//! coordinators. Paths retain the original manifest index; no one-file
+//! sub-plan renumbering.
 use super::*;
 
+/// Outcome of admitting one work into a direct batch.
+pub(super) enum BatchAdmission {
+    /// The private marker exists and the Direct claim is durable.
+    Marked { nonce: [u8; 32] },
+    /// Nothing to stream: the node settled without any write.
+    Settled,
+    /// Left at the durable Intent barrier for the per-file path.
+    Relay,
+}
 pub(super) struct FileWork {
     pub node: TransferNode,
     pub phase: StagingPhase,
@@ -27,7 +37,149 @@ impl FileWork {
         plan.nodes[index] = self.node.clone();
         plan.stages[index] = self.phase;
     }
-    async fn confirm_direct(
+    /// Conflict policy and the durable Intent barrier shared by the per-file
+    /// and batch direct paths. `false` means the node settled without any
+    /// write (skipped or conflict); its result is already recorded.
+    async fn intend(
+        &mut self,
+        target: &SftpSession,
+        stop: &CancellationToken,
+        notify: &mut impl FnMut(&Self) -> Result<()>,
+    ) -> Result<bool> {
+        let target_path = self.destination.clone();
+        cancellable(stop, guard_parent(target, &target_path)).await?;
+        if self.phase != StagingPhase::Published
+            && self.node.decision == ConflictDecision::Skip
+            && cancellable(stop, exists(target, &target_path)).await?
+        {
+            self.node.state = NodeState::Skipped;
+            return Ok(false);
+        }
+        if self.phase == StagingPhase::Absent {
+            let existing = cancellable(stop, exists(target, &target_path)).await?;
+            if existing {
+                match self.node.decision {
+                    ConflictDecision::Skip => {
+                        self.node.state = NodeState::Skipped;
+                        return Ok(false);
+                    }
+                    ConflictDecision::Ask => {
+                        return Err(RemoteTreeError::Copy(TransferError::Conflict.into()));
+                    }
+                    ConflictDecision::Overwrite => {}
+                }
+            }
+            self.phase = StagingPhase::Intent;
+            notify(self)?;
+        }
+        Ok(true)
+    }
+    /// Whether a batch exec may stream this work: no unacknowledged OPEN and
+    /// a live task grant covering both private paths.
+    pub(super) fn batchable(&self, route: &crate::direct_transfer::DirectRoute) -> bool {
+        self.phase == StagingPhase::Intent && route.can_stage(&self.source, &self.staged)
+    }
+    /// Batch admission: the shared Intent barrier, then the private marker and
+    /// the durable Direct claim. No file body is requested; one exec streams
+    /// every marked entry of the batch.
+    pub(super) async fn admit_batch(
+        &mut self,
+        source: &SftpSession,
+        target: &SftpSession,
+        route: &crate::direct_transfer::DirectRoute,
+        stop: &CancellationToken,
+        notify: &mut impl FnMut(&Self) -> Result<()>,
+    ) -> Result<BatchAdmission> {
+        if !self.intend(target, stop, notify).await? {
+            return Ok(BatchAdmission::Settled);
+        }
+        if !self.batchable(route) {
+            // Left at the durable Intent barrier for the per-file path, which
+            // applies the no-relay policy itself.
+            return Ok(BatchAdmission::Relay);
+        }
+        let source_path = self.source.clone();
+        let staged = self.staged.clone();
+        cancellable(stop, guard_parent(source, &source_path)).await?;
+        // Never adopt an object after an unacknowledged OPEN, including an old
+        // zero-byte private file with this unique pathname.
+        if cancellable(stop, exists(target, &staged)).await? {
+            return Err(RemoteTreeError::Uncertain);
+        }
+        stopped(stop)?;
+        let nonce = rand::random::<[u8; 32]>();
+        self.phase = StagingPhase::Direct { nonce, attempt: 1 };
+        notify(self)?;
+        route
+            .create_marker(&staged, &nonce, target, stop)
+            .await
+            .map_err(|_| {
+                if stop.is_cancelled() {
+                    RemoteTreeError::Cancelled
+                } else {
+                    RemoteTreeError::DirectUncertain
+                }
+            })?;
+        Ok(BatchAdmission::Marked { nonce })
+    }
+    /// Apply one entry's batch outcome exactly like the single-file path would:
+    /// a copied marker is confirmed through the task's own channel, a refused
+    /// source releases its untouched marker, anything else stays an uncertain
+    /// Direct claim for the explicit inspect path.
+    pub(super) async fn settle_batch(
+        &mut self,
+        status: crate::direct_transfer::BatchFileStatus,
+        target: &SftpSession,
+        stop: &CancellationToken,
+        notify: &mut impl FnMut(&Self) -> Result<()>,
+    ) -> Result<()> {
+        use crate::direct_transfer::BatchFileStatus;
+        match status {
+            BatchFileStatus::Copied => {
+                self.confirm_direct(target, stop).await?;
+                notify(self)?;
+                Ok(())
+            }
+            BatchFileStatus::Failed => {
+                // The sender refused this source before any byte left the
+                // server, so no receiver could have claimed the marker.
+                self.release_marker(target, stop).await?;
+                Err(RemoteTreeError::SourceRefused)
+            }
+            BatchFileStatus::Unconfirmed => Err(RemoteTreeError::DirectUncertain),
+        }
+    }
+    /// Remove the untouched 32-byte marker of an entry the batch never sent,
+    /// returning the work to the durable Intent barrier for the per-file path.
+    /// Any other content keeps the Direct claim uncertain.
+    pub(super) async fn release_marker(
+        &mut self,
+        target: &SftpSession,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        let staged = self.staged.clone();
+        if cancellable(stop, exists(target, &staged)).await? {
+            let attrs =
+                cancellable(stop, async { Ok(target.symlink_metadata(&staged).await?) }).await?;
+            if !attrs.is_regular()
+                || attrs.is_symlink()
+                || attrs.size != Some(32)
+                || attrs.permissions.is_none_or(|p| p & 0o777 != 0o600)
+            {
+                return Err(RemoteTreeError::Uncertain);
+            }
+            cancellable(stop, async { Ok(target.remove_file(&staged).await?) }).await?;
+        }
+        self.phase = StagingPhase::Intent;
+        Ok(())
+    }
+    pub(super) fn source_path(&self) -> &str {
+        &self.source
+    }
+    pub(super) fn staged_path(&self) -> &str {
+        &self.staged
+    }
+    pub(super) async fn confirm_direct(
         &mut self,
         target: &SftpSession,
         stop: &CancellationToken,
@@ -78,31 +230,8 @@ impl FileWork {
         if staged == source_path || staged == target_path {
             return Err(RemoteTreeError::InvalidPlan);
         }
-        cancellable(stop, guard_parent(target, &target_path)).await?;
-        let phase = self.phase;
-        if phase != StagingPhase::Published
-            && self.node.decision == ConflictDecision::Skip
-            && cancellable(stop, exists(target, &target_path)).await?
-        {
-            self.node.state = NodeState::Skipped;
+        if !self.intend(target, stop, notify).await? {
             return Ok(());
-        }
-        if phase == StagingPhase::Absent {
-            let existing = cancellable(stop, exists(target, &target_path)).await?;
-            if existing {
-                match self.node.decision {
-                    ConflictDecision::Skip => {
-                        self.node.state = NodeState::Skipped;
-                        return Ok(());
-                    }
-                    ConflictDecision::Ask => {
-                        return Err(RemoteTreeError::Copy(TransferError::Conflict.into()));
-                    }
-                    ConflictDecision::Overwrite => {}
-                }
-            }
-            self.phase = StagingPhase::Intent;
-            notify(self)?;
         }
         if let StagingPhase::Direct { nonce, attempt } = self.phase {
             use crate::direct_transfer::ReceiptStatus;

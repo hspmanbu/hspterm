@@ -1145,5 +1145,1348 @@ fn newer_dataset_with_an_unknown_unit_or_record_key_is_never_a_password_mismatch
     ));
 }
 
+/// The ledger shape a build WITHOUT quick commands leaves behind (the 12-18
+/// Android stage18): every unit the current build knows except
+/// `quick-commands-v1`, acknowledged with an ETag. The cloud dataset is what
+/// a desktop wrote since 12-27: the same units plus quick commands, with the
+/// previous revision retained (a version-2 document).
+///
+/// On the current build this must merge like any other one-sided addition:
+/// the cloud unit is adopted, nothing is reported as a password or data
+/// version mismatch (`Invalid`), nothing local is touched by the read, the
+/// apply materializes the entries and the next round settles. Exercised for
+/// the three device shapes in the field: a device without a journal, one
+/// with a settled journal, and one whose current build already wrote an empty
+/// quick-command document of its own (journaled like any other global).
+///
+/// (On the 12-18 build itself the SAME read is `Invalid`: that build has no
+/// allowlist entry for the unit, `mod.rs` `Document::validate` at 304d82e —
+/// the original "password or data version mismatch" report.)
+#[test]
+fn old_ledger_without_quick_commands_merges_a_cloud_dataset_that_carries_the_unit() {
+    const PW: &[u8] = b"synthetic-stage19-passphrase";
+    const ETAG: &str = "\"stage18-revision\"";
+    let dir = tempfile::tempdir().unwrap();
+    // The desktop: publishes the shared baseline the 12-18 Android
+    // acknowledged, then adds quick commands and publishes again (the
+    // previous revision is retained inside the object).
+    let mut desktop = vault(dir.path(), "desktop.vault");
+    let h = host(&mut desktop, "Shared fixture");
+    let baseline = Document::empty(COLLECTION)
+        .unwrap()
+        .capture(&desktop, ACTOR_B, NOW)
+        .unwrap();
+    let first = (
+        EntityTag::parse(ETAG).unwrap(),
+        baseline.encrypt(PW, NOW).unwrap(),
+    );
+    assert!(
+        !baseline
+            .items
+            .iter()
+            .any(|i| i.id == crate::quick_commands::RECORD),
+        "the 12-18 ledger has no quick-commands unit"
+    );
+    let quick = crate::quick_commands::QuickCommand {
+        id: "cloud-x".into(),
+        name: "git status".into(),
+        command: "printf synthetic-quick-command-cloud-x".into(),
+        group_name: "监控".into(),
+        host_id: None,
+        send_enter: true,
+        sort_order: 0,
+        updated_at: 0,
+    };
+    let quick = crate::quick_commands::QuickCommandRepository::new(&mut desktop)
+        .upsert(quick)
+        .unwrap();
+    // A real publication through the exchange retains the prior revision.
+    let cloud = {
+        let b = Baseline::load(&desktop, COLLECTION, NOW + 1000).unwrap();
+        let proposal = b.capture_local(&desktop, NOW + 1001).unwrap();
+        let mut exchange = Exchange::new(&proposal, &Document::empty(COLLECTION).unwrap());
+        let ExchangeStep::Upload(pending) = exchange
+            .accept_read(
+                RemoteRead::Present {
+                    etag: EntityTag::parse(ETAG).unwrap(),
+                    ciphertext: first.1,
+                },
+                PW,
+                NOW + 1002,
+                false,
+            )
+            .unwrap()
+        else {
+            panic!("the desktop publishes its quick commands");
+        };
+        let sealed = pending.ciphertext().to_vec();
+        let published = Document::decrypt(&sealed, PW, COLLECTION, NOW + 1002).unwrap();
+        assert_eq!(published.version, 2);
+        assert_eq!(
+            published.snapshots.len(),
+            1,
+            "the prior revision is retained"
+        );
+        (EntityTag::parse("\"desktop-revision\"").unwrap(), sealed)
+    };
+    let published = Document::decrypt(&cloud.1, PW, COLLECTION, NOW + 1002).unwrap();
+    assert!(
+        published
+            .items
+            .iter()
+            .any(|i| i.id == crate::quick_commands::RECORD)
+    );
+
+    // The Android: the same host (same id, same secret so the acknowledged
+    // unit is byte-identical) and the stage18 ledger with the 12-18 ETag.
+    fn android(dir: &std::path::Path, name: &str, h: &HostRecord) -> Vault {
+        let mut v = vault(dir, name);
+        let mut own = h.clone();
+        own.credential_id = None;
+        Repository::new(&mut v)
+            .save(
+                own,
+                Some(Credential {
+                    secret: "synthetic-cloud-only-credential".into(),
+                    passphrase: None,
+                }),
+            )
+            .unwrap();
+        v
+    }
+    fn stage18_ledger(v: &mut Vault, document: &Document) {
+        let ledger = json(&LedgerRef {
+            version: 1,
+            actor: ACTOR_A,
+            etag: Some(ETAG),
+            document: document.serializable(),
+        })
+        .unwrap();
+        v.put(LEDGER, &ledger).unwrap();
+    }
+    /// A settled journal: every stamp retired by the 12-18 acknowledgment.
+    /// Its clock sits at the REAL now: a journaled write decodes the journal
+    /// with the system clock, not with this fixture's time.
+    fn settled_journal(v: &mut Vault) {
+        let raw = serde_json::json!({
+            "version": 1,
+            "actor": ACTOR_A,
+            "clock": Stamp::next(None, ACTOR_A, journal::now_millis().unwrap()).unwrap(),
+            "pending": {},
+        });
+        v.put(journal::RECORD, &serde_json::to_vec(&raw).unwrap())
+            .unwrap();
+    }
+    fn settled(v: &Vault) -> Vec<String> {
+        let raw = v.get(journal::RECORD).unwrap();
+        raw.map(|raw| {
+            let journal: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            journal["pending"]
+                .as_object()
+                .map(|p| p.keys().cloned().collect())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+    }
+
+    for shape in [
+        "no journal",
+        "settled journal",
+        "journaled empty quick document",
+    ] {
+        let mut device = android(
+            dir.path(),
+            &format!("{}.vault", shape.replace(' ', "-")),
+            &h,
+        );
+        stage18_ledger(&mut device, &baseline);
+        if shape != "no journal" {
+            settled_journal(&mut device);
+        }
+        if shape == "journaled empty quick document" {
+            device
+                .put(
+                    crate::quick_commands::RECORD,
+                    br#"{"version":1,"items":[]}"#,
+                )
+                .unwrap();
+            assert_eq!(
+                settled(&device),
+                vec![crate::quick_commands::RECORD.to_owned()],
+                "the current build journals its own write"
+            );
+        }
+        let ledger_before = device.get(LEDGER).unwrap().unwrap();
+        let host_before = device.get(&h.id).unwrap().unwrap();
+
+        diag::reset();
+        let loaded = Baseline::load(&device, COLLECTION, NOW + 2000).unwrap();
+        let info = loaded.diagnostics();
+        assert!(
+            info.ledger && !info.first_contact,
+            "{shape}: acknowledged device"
+        );
+        assert_eq!(info.ledger_items, baseline.items.len());
+        assert!(
+            !loaded
+                .document()
+                .items
+                .iter()
+                .any(|i| i.id == crate::quick_commands::RECORD)
+        );
+        assert!(
+            loaded
+                .restamp_unjournaled(&mut device, NOW + 2000)
+                .unwrap()
+                .is_empty()
+        );
+        let proposal = loaded.capture_local(&device, NOW + 2001).unwrap();
+        let mut exchange = Exchange::new(&proposal, loaded.document());
+        let step = exchange
+            .accept_read(
+                RemoteRead::Present {
+                    etag: cloud.0.clone(),
+                    ciphertext: cloud.1.clone(),
+                },
+                PW,
+                NOW + 2002,
+                false,
+            )
+            .unwrap_or_else(|e| {
+                panic!("{shape}: the read must merge, got {e:?} {:?}", diag::take())
+            });
+        let summary = step.summary();
+        assert!(
+            summary.diverged.is_empty() && summary.conflicts == 0,
+            "{shape}: {:?}",
+            summary.diverged
+        );
+        assert_eq!(
+            summary.incoming_winners, 1,
+            "{shape}: the one cloud addition"
+        );
+        // The read changed nothing on the device.
+        assert!(device.get(LEDGER).unwrap().unwrap().as_slice() == ledger_before.as_slice());
+        assert!(device.get(&h.id).unwrap().unwrap().as_slice() == host_before.as_slice());
+        let local_quick = device.get(crate::quick_commands::RECORD).unwrap();
+        if shape == "journaled empty quick document" {
+            assert_eq!(
+                local_quick.as_deref().map(Vec::as_slice),
+                Some(br#"{"version":1,"items":[]}"#.as_slice()),
+                "the device's own empty document is untouched by the read"
+            );
+        } else {
+            assert!(local_quick.is_none());
+        }
+        // The acknowledged document carries the cloud's unit with its entries.
+        let acknowledged = match step {
+            ExchangeStep::AlreadyCurrent(a) => a,
+            ExchangeStep::Upload(pending) => {
+                let merged =
+                    Document::decrypt(pending.ciphertext(), PW, COLLECTION, NOW + 2002).unwrap();
+                assert_eq!(encoded(&merged).as_slice(), encoded(&published).as_slice());
+                pending.acknowledge(cloud.0.clone())
+            }
+            ExchangeStep::References(_) => panic!("{shape}: no reference repair"),
+        };
+        assert!(acknowledged.snapshots().len() == 1);
+        // Apply: the entries materialize, the ledger acknowledges the unit.
+        loaded
+            .prepare_acknowledged(&device, &proposal, &acknowledged, NOW + 2003)
+            .unwrap()
+            .commit(&mut device)
+            .unwrap();
+        let adopted = crate::quick_commands::QuickCommandRepository::new(&mut device)
+            .list()
+            .unwrap();
+        assert_eq!(adopted.len(), 1, "{shape}");
+        assert!(adopted[0] == quick, "{shape}: every field travels");
+        let ledger: Ledger = serde_json::from_slice(&device.get(LEDGER).unwrap().unwrap()).unwrap();
+        assert_eq!(ledger.etag.as_deref(), Some(cloud.0.encode().as_str()));
+        assert!(
+            ledger
+                .document
+                .items
+                .iter()
+                .any(|i| i.id == crate::quick_commands::RECORD),
+            "{shape}: the new ledger acknowledges the unit"
+        );
+        // The next round settles: nothing to publish, no stamp left pending.
+        let again = Baseline::load(&device, COLLECTION, NOW + 3000).unwrap();
+        let proposal = again.capture_local(&device, NOW + 3001).unwrap();
+        let mut exchange = Exchange::new(&proposal, again.document());
+        assert!(matches!(
+            exchange
+                .accept_read(
+                    RemoteRead::Present {
+                        etag: cloud.0.clone(),
+                        ciphertext: cloud.1.clone()
+                    },
+                    PW,
+                    NOW + 3002,
+                    false
+                )
+                .unwrap(),
+            ExchangeStep::AlreadyCurrent(_)
+        ));
+        assert!(
+            settled(&device).is_empty(),
+            "{shape}: no pending stamp remains"
+        );
+    }
+    // The very same object under a wrong password stays the plain `Invalid`
+    // the driver reports as a password mismatch, and names the check.
+    let mut device = android(dir.path(), "wrong-password.vault", &h);
+    stage18_ledger(&mut device, &baseline);
+    diag::reset();
+    let loaded = Baseline::load(&device, COLLECTION, NOW + 2000).unwrap();
+    let proposal = loaded.capture_local(&device, NOW + 2001).unwrap();
+    let mut exchange = Exchange::new(&proposal, loaded.document());
+    assert!(matches!(
+        exchange.accept_read(
+            RemoteRead::Present {
+                etag: cloud.0.clone(),
+                ciphertext: cloud.1.clone()
+            },
+            b"synthetic-wrong-password",
+            NOW + 2002,
+            true
+        ),
+        Err(SyncError::Invalid)
+    ));
+    let notes = diag::take();
+    assert_eq!(notes.reason, Some("envelope.aead"));
+}
+
+/// The Windows shape from the field log (`status=data kind=sync.invalid
+/// stage=prepare.accept ledger=present:25 journal_pending=2 first_contact=no
+/// derivation=v2`): a device that acknowledged a full dataset earlier, holds
+/// two journaled local edits, and reads a dataset another device (the
+/// Android) has published since — with quick commands and a host of its own.
+/// Every `Invalid` inside `accept_read` is walked for this shape: the
+/// envelope (right password; the derivation is path-only, so http/https and
+/// a trailing slash are the same dataset, another path or password is not),
+/// the document validator, the projection of a ledger without the
+/// quick-commands unit against a cloud that carries it, the legacy fallback
+/// and the two pending stamps through capture and merge. The read must
+/// merge: both sides' edits are kept, nothing local is touched by the read,
+/// the apply materializes the cloud's additions and the next round settles.
+/// Only a wrong password — for this collection or for another collection's
+/// object at this address — is `Invalid`, and it says so.
+#[test]
+fn acknowledged_ledger_with_pending_edits_merges_a_dataset_another_device_published() {
+    const PW: &[u8] = b"synthetic-windows-passphrase";
+    const T0: u64 = NOW;
+    let dir = tempfile::tempdir().unwrap();
+    // A full desktop configuration: a group beyond the default, eighteen
+    // hosts with secrets, command history and the preference records: the
+    // 25-unit ledger of the field log.
+    let mut windows = vault(dir.path(), "windows.vault");
+    let (extra, hosts) = {
+        let mut repo = Repository::new(&mut windows);
+        let extra = repo.create_group("生产".into()).unwrap();
+        let mut hosts = Vec::new();
+        for index in 0..18 {
+            let mut h = HostRecord::new(
+                format!("Host {index}"),
+                format!("10.0.{}.{}", index / 8, index % 8),
+                "fixture".into(),
+                AuthMethod::Password,
+            );
+            if index % 4 == 0 {
+                h.group_id = extra.id.clone();
+            }
+            let saved = repo
+                .save(
+                    h,
+                    Some(Credential {
+                        secret: format!("synthetic-secret-{index}"),
+                        passphrase: None,
+                    }),
+                )
+                .unwrap();
+            hosts.push(saved);
+        }
+        (extra, hosts)
+    };
+    HistoryRepository::new(&mut windows)
+        .record_qualified(&hosts[0].id, "git status")
+        .unwrap();
+    let appearance = crate::appearance::load(&windows).unwrap();
+    crate::appearance::save(
+        &mut windows,
+        &appearance.vault_scope,
+        &appearance.revision,
+        crate::appearance::Theme::Dark,
+    )
+    .unwrap();
+    let preferences = crate::terminal_preferences::load(&windows).unwrap();
+    crate::terminal_preferences::save(
+        &mut windows,
+        &preferences.vault_scope,
+        &preferences.revision,
+        preferences.value,
+    )
+    .unwrap();
+    let view = crate::sftp_view_settings::load(&windows).unwrap();
+    crate::sftp_view_settings::save(
+        &mut windows,
+        crate::sftp_view_settings::Proposal {
+            vault_scope: view.vault_scope,
+            revision: view.revision,
+            settings: crate::sftp_view_settings::Settings {
+                folders_first: true,
+                show_hidden: true,
+                compact: false,
+                restore_last_directory: true,
+            },
+        },
+    )
+    .unwrap();
+    // Round 1 (Windows): the first publication of the shared dataset.
+    let publish = |v: &mut Vault, cloud: &mut Option<(EntityTag, Vec<u8>)>, now: u64| -> bool {
+        let baseline = Baseline::load(v, COLLECTION, now).unwrap();
+        let proposal = baseline.capture_local(v, now + 1).unwrap();
+        let mut exchange = Exchange::new(&proposal, baseline.document());
+        let read = match cloud {
+            None => RemoteRead::Missing,
+            Some((etag, ciphertext)) => RemoteRead::Present {
+                etag: etag.clone(),
+                ciphertext: ciphertext.clone(),
+            },
+        };
+        let step = exchange.accept_read(read, PW, now + 2, false).unwrap();
+        let summary = step.summary();
+        assert!(summary.diverged.is_empty(), "{:?}", summary.diverged);
+        match step {
+            ExchangeStep::Upload(pending) => {
+                let ciphertext = pending.ciphertext().to_vec();
+                let etag = EntityTag::parse(&format!("\"revision-{now}\"")).unwrap();
+                baseline
+                    .prepare_acknowledged(v, &proposal, &pending.acknowledge(etag.clone()), now + 4)
+                    .unwrap()
+                    .commit(v)
+                    .unwrap();
+                *cloud = Some((etag, ciphertext));
+                true
+            }
+            ExchangeStep::AlreadyCurrent(acknowledged) => {
+                baseline
+                    .prepare_acknowledged(v, &proposal, &acknowledged, now + 4)
+                    .unwrap()
+                    .commit(v)
+                    .unwrap();
+                false
+            }
+            ExchangeStep::References(_) => panic!("the fixture must not need reference repair"),
+        }
+    };
+    let mut cloud: Option<(EntityTag, Vec<u8>)> = None;
+    assert!(publish(&mut windows, &mut cloud, T0));
+    let acknowledged = Baseline::load(&windows, COLLECTION, T0 + 10).unwrap();
+    let ledger_items = acknowledged.items();
+    assert!(
+        ledger_items >= 25,
+        "the field shape: a full ledger ({ledger_items})"
+    );
+    assert!(acknowledged.etag().is_some());
+    let ledger_before = windows.get(LEDGER).unwrap().unwrap();
+    // The Android: a fresh installation adopts the dataset whole, then adds
+    // quick commands and a host of its own and publishes (a version-2 object
+    // retaining the previous revision).
+    let mut android = vault(dir.path(), "android.vault");
+    assert!(!publish(&mut android, &mut cloud, T0 + 100));
+    crate::quick_commands::QuickCommandRepository::new(&mut android)
+        .upsert(crate::quick_commands::QuickCommand {
+            id: "phone-x".into(),
+            name: "df -h".into(),
+            command: "df -h".into(),
+            group_name: "监控".into(),
+            host_id: None,
+            send_enter: true,
+            sort_order: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+    let phone_host = Repository::new(&mut android)
+        .save(
+            HostRecord::new(
+                "Phone only".into(),
+                "phone-only.invalid".into(),
+                "fixture".into(),
+                AuthMethod::Password,
+            ),
+            Some(Credential {
+                secret: "synthetic-phone-secret".into(),
+                passphrase: None,
+            }),
+        )
+        .unwrap();
+    assert!(publish(&mut android, &mut cloud, T0 + 200));
+    let (cloud_etag, cloud_ciphertext) = cloud.clone().unwrap();
+    let published = Document::decrypt(&cloud_ciphertext, PW, COLLECTION, T0 + 300).unwrap();
+    assert_eq!(published.version, 2);
+    assert!(
+        published
+            .items
+            .iter()
+            .any(|i| i.id == crate::quick_commands::RECORD)
+    );
+
+    // Two local edits on the Windows, journaled like any configuration
+    // write. The journal clock sits at the REAL now: the journaled writes
+    // decode the journal with the system clock, not the fixture time.
+    let mut journal = serde_json::json!({
+        "version": 1,
+        "actor": acknowledged.actor,
+        "clock": Stamp::next(None, &acknowledged.actor, journal::now_millis().unwrap()).unwrap(),
+        "pending": {},
+    });
+    windows
+        .put(journal::RECORD, &serde_json::to_vec(&journal).unwrap())
+        .unwrap();
+    {
+        let mut repo = Repository::new(&mut windows);
+        let mut renamed = repo.host(&hosts[1].id).unwrap().unwrap();
+        renamed.name = "Renamed on Windows".into();
+        repo.save(renamed, None).unwrap();
+        repo.rename_group(&extra.id, "生产环境".into()).unwrap();
+    }
+    journal = serde_json::from_slice(&windows.get(journal::RECORD).unwrap().unwrap()).unwrap();
+    let pending: Vec<String> = journal["pending"]
+        .as_object()
+        .map(|p| p.keys().cloned().collect())
+        .unwrap_or_default();
+    assert_eq!(pending.len(), 2, "two journaled edits: {pending:?}");
+    assert!(pending.contains(&hosts[1].id) && pending.contains(&extra.id));
+    let host_before = windows.get(&hosts[1].id).unwrap().unwrap();
+
+    // The read: the same shape as the field log.
+    diag::reset();
+    let baseline = Baseline::load(&windows, COLLECTION, T0 + 1_000).unwrap();
+    let info = baseline.diagnostics();
+    assert!(info.ledger && !info.first_contact);
+    assert_eq!(info.ledger_items, ledger_items);
+    assert_eq!(info.journal_pending, Some(2));
+    assert!(
+        baseline
+            .restamp_unjournaled(&mut windows, T0 + 1_000)
+            .unwrap()
+            .is_empty()
+    );
+    let proposal = baseline.capture_local(&windows, T0 + 1_001).unwrap();
+    let mut exchange = Exchange::new(&proposal, baseline.document());
+    let step = exchange
+        .accept_read(
+            RemoteRead::Present {
+                etag: cloud_etag.clone(),
+                ciphertext: cloud_ciphertext.clone(),
+            },
+            PW,
+            T0 + 1_002,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("the read must merge, got {e:?} {:?}", diag::take()));
+    let ExchangeStep::Upload(pending_upload) = step else {
+        panic!("both sides changed different units: the merged document is published");
+    };
+    let summary = pending_upload.summary();
+    assert!(
+        summary.diverged.is_empty() && summary.conflicts == 0,
+        "{:?}",
+        summary.diverged
+    );
+    let merged =
+        Document::decrypt(pending_upload.ciphertext(), PW, COLLECTION, T0 + 1_002).unwrap();
+    let item = |id: &str| merged.items.iter().find(|i| i.id == id);
+    let renamed_wire: HostRecord = serde_json::from_slice(
+        item(&hosts[1].id).unwrap().value.as_ref().unwrap().records[&hosts[1].id].as_slice(),
+    )
+    .unwrap();
+    assert_eq!(
+        renamed_wire.name, "Renamed on Windows",
+        "the local edit is kept"
+    );
+    assert!(
+        item(crate::quick_commands::RECORD).is_some(),
+        "the cloud's quick commands are adopted"
+    );
+    let phone: HostRecord = serde_json::from_slice(
+        item(&phone_host.id)
+            .expect("the Android's host arrives")
+            .value
+            .as_ref()
+            .unwrap()
+            .records[&phone_host.id]
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(phone.name, "Phone only");
+    // The read changed nothing on the device.
+    assert!(windows.get(LEDGER).unwrap().unwrap().as_slice() == ledger_before.as_slice());
+    assert!(windows.get(&hosts[1].id).unwrap().unwrap().as_slice() == host_before.as_slice());
+    // Apply, then settle.
+    let acknowledged = pending_upload.acknowledge(cloud_etag.clone());
+    baseline
+        .prepare_acknowledged(&windows, &proposal, &acknowledged, T0 + 1_003)
+        .unwrap()
+        .commit(&mut windows)
+        .unwrap();
+    assert_eq!(
+        Repository::new(&mut windows).list().unwrap().len(),
+        19,
+        "the Android's host materialized"
+    );
+    assert_eq!(
+        crate::quick_commands::QuickCommandRepository::new(&mut windows)
+            .list()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        !publish(&mut windows, &mut cloud, T0 + 2_000),
+        "the next round settles"
+    );
+    let journal: serde_json::Value =
+        serde_json::from_slice(&windows.get(journal::RECORD).unwrap().unwrap()).unwrap();
+    assert!(journal["pending"].as_object().unwrap().is_empty());
+
+    // (a) The envelope for the very same object: the derivation is path-only,
+    // so http/https, another host or port and a trailing slash are ONE
+    // dataset; another path or another password is another collection.
+    let derived = |root: &str, pw: &[u8]| settings::derived_collection(root, pw).unwrap();
+    assert_eq!(
+        derived("https://dav.invalid/hspterm/", PW),
+        derived("http://10.0.0.1:8080/hspterm", PW)
+    );
+    assert_ne!(
+        derived("https://dav.invalid/hspterm/", PW),
+        derived("https://dav.invalid/other/", PW)
+    );
+    assert_ne!(
+        derived("https://dav.invalid/hspterm/", PW),
+        derived("https://dav.invalid/hspterm/", b"another-password")
+    );
+    let reason_of = |r: std::result::Result<ExchangeStep, SyncError>| {
+        assert!(matches!(r, Err(SyncError::Invalid)));
+        diag::take().reason
+    };
+    let baseline = Baseline::load(&windows, COLLECTION, T0 + 3_000).unwrap();
+    let proposal = baseline.capture_local(&windows, T0 + 3_001).unwrap();
+    let mut exchange = Exchange::new(&proposal, baseline.document());
+    assert_eq!(
+        reason_of(exchange.accept_read(
+            RemoteRead::Present {
+                etag: cloud_etag.clone(),
+                ciphertext: cloud_ciphertext.clone()
+            },
+            b"synthetic-wrong-password",
+            T0 + 3_002,
+            true
+        )),
+        Some("envelope.aead"),
+        "a wrong password for this dataset"
+    );
+    // Another dataset's object at this address (another path or password
+    // made its collection): the legacy read opens it only with ITS password.
+    let other =
+        settings::derived_collection("https://dav.invalid/other/", b"other-password").unwrap();
+    let foreign = envelope::seal(
+        &serde_json::to_vec(&published.serializable()).unwrap(),
+        b"other-password",
+        &other,
+    )
+    .unwrap();
+    let mut exchange = Exchange::new(&proposal, baseline.document());
+    assert_eq!(
+        reason_of(exchange.accept_read(
+            RemoteRead::Present {
+                etag: cloud_etag.clone(),
+                ciphertext: foreign
+            },
+            PW,
+            T0 + 3_002,
+            true
+        )),
+        Some("envelope.legacy_aead"),
+        "another collection's object, and this password does not open it either"
+    );
+    // The ledger and the configuration are untouched by every rejected read.
+    let ledger: Ledger = serde_json::from_slice(&windows.get(LEDGER).unwrap().unwrap()).unwrap();
+    assert!(
+        ledger
+            .document
+            .items
+            .iter()
+            .any(|i| i.id == crate::quick_commands::RECORD)
+    );
+}
+
+/// The cloud OBJECT is what both ends could not open (two devices with
+/// independent ledgers and the same derivation failed at the same step).
+/// Every way a stored object fails to open is classified with its reason and
+/// the object's size and byte-shape class — never an address — and only a
+/// wrong password is a password problem:
+/// - empty / shorter than one sealed block: `envelope.short` (an unfinished
+///   write, a truncation; it used to be reported as "over capacity");
+/// - a length that no longer matches its header: `envelope.shape`;
+/// - an HTML page, JSON or other text stored in place of the object:
+///   `envelope.header` (not an HSPTerm object at all);
+/// - sealed for THIS collection under another password: `envelope.aead`;
+/// - sealed for ANOTHER collection (another path or password derived it)
+///   that this password does not open either: `envelope.legacy_aead`.
+///
+/// The derivation itself is path-only: http/https, another host or port and
+/// a trailing slash are ONE dataset; another path or another password is
+/// another collection. The password is trimmed on save (ASCII and full-width
+/// whitespace alike).
+///
+/// The recovery for an object this device cannot open is explicit: replace
+/// the cloud with THIS device's configuration, guarded by the validator of
+/// the bytes that were read. A readable object, a legacy identifier (its
+/// adoption path) and a newer dataset (its upgrade) are never replaced.
+/// After a replace the other device reads the new object and merges its own
+/// pending changes against it.
+#[test]
+fn unreadable_cloud_objects_are_classified_and_an_explicit_replace_recovers() {
+    const PW: &[u8] = b"synthetic-shared-passphrase";
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = vault(dir.path(), "a.vault");
+    let h = host(&mut a, "Shared fixture");
+    let local = Document::empty(COLLECTION)
+        .unwrap()
+        .capture(&a, ACTOR_A, NOW)
+        .unwrap();
+    let sealed = local.encrypt(PW, NOW).unwrap();
+    // The derivation inputs.
+    let derived = |root: &str, pw: &[u8]| settings::derived_collection(root, pw).unwrap();
+    for (left, right) in [
+        (
+            "https://dav.invalid/hspterm/",
+            "http://10.0.0.1:8080/hspterm",
+        ),
+        (
+            "https://dav.invalid/hspterm",
+            "https://other.invalid:443/hspterm/",
+        ),
+        ("http://dav.invalid/", "https://dav.invalid"),
+    ] {
+        assert_eq!(derived(left, PW), derived(right, PW), "{left} vs {right}");
+    }
+    assert_ne!(
+        derived("https://dav.invalid/hspterm/", PW),
+        derived("https://dav.invalid/other/", PW)
+    );
+    assert_ne!(
+        derived("https://dav.invalid/hspterm/", PW),
+        derived("https://dav.invalid/hspterm/", b"another")
+    );
+    assert_eq!(
+        "  pw\u{3000}".trim(),
+        "pw",
+        "ASCII and full-width whitespace are trimmed alike"
+    );
+    // The objects.
+    let mut truncated = sealed.clone();
+    truncated.truncate(60);
+    let mut cut = sealed.clone();
+    cut.truncate(cut.len() - 1);
+    let other_collection =
+        settings::derived_collection("https://dav.invalid/other/", b"another").unwrap();
+    let foreign = envelope::seal(
+        &serde_json::to_vec(&local.serializable()).unwrap(),
+        b"another",
+        &other_collection,
+    )
+    .unwrap();
+    let same_collection_other_password = {
+        let mut bytes = sealed.clone();
+        bytes[76] ^= 0x01; // the AEAD tag no longer verifies under the right key
+        bytes
+    };
+    let html = b"<!DOCTYPE html><html><head><title>507 Insufficient Storage</title></head><body></body></html>".to_vec();
+    // Bodies longer than one sealed block: a proxy's or server's error page
+    // stored in place of the object is not "short", it is not an object.
+    let json_body = br#"{"error":"proxy","message":"the upstream server closed the connection while reading the response header from the upstream"}"#.to_vec();
+    let text = b"503 Service Temporarily Unavailable: the server is currently unable to handle the request due to maintenance or capacity problems".to_vec();
+    let short_json = br#"{"error":"proxy"}"#.to_vec();
+    assert!(json_body.len() > 92 && text.len() > 92 && short_json.len() < 92);
+    let read = |ciphertext: Vec<u8>| RemoteRead::Present {
+        etag: EntityTag::parse("\"object-revision\"").unwrap(),
+        ciphertext,
+    };
+    let attempt = |ciphertext: Vec<u8>,
+                   pw: &[u8]|
+     -> (std::result::Result<ExchangeStep, SyncError>, diag::Notes) {
+        let baseline = Baseline::load(&a, COLLECTION, NOW + 10).unwrap();
+        let proposal = baseline.capture_local(&a, NOW + 11).unwrap();
+        let mut exchange = Exchange::new(&proposal, baseline.document());
+        diag::reset();
+        let step = exchange.accept_read(read(ciphertext), pw, NOW + 12, false);
+        (step, diag::take())
+    };
+    let ledger_before = a.get(LEDGER).unwrap();
+    let host_before = a.get(&h.id).unwrap();
+    for (label, bytes, pw, reason, kind) in [
+        ("empty", Vec::new(), PW, "envelope.short", "empty"),
+        (
+            "truncated",
+            truncated.clone(),
+            PW,
+            "envelope.short",
+            "truncated",
+        ),
+        (
+            "one byte cut",
+            cut.clone(),
+            PW,
+            "envelope.shape",
+            "hspsyn01",
+        ),
+        ("html page", html.clone(), PW, "envelope.header", "html"),
+        (
+            "json body",
+            json_body.clone(),
+            PW,
+            "envelope.header",
+            "json",
+        ),
+        ("text body", text.clone(), PW, "envelope.header", "text"),
+        (
+            "short json body",
+            short_json.clone(),
+            PW,
+            "envelope.short",
+            "json",
+        ),
+        (
+            "another collection, this password",
+            foreign.clone(),
+            PW,
+            "envelope.legacy_aead",
+            "hspsyn01",
+        ),
+        (
+            "this collection, another password",
+            same_collection_other_password.clone(),
+            PW,
+            "envelope.aead",
+            "hspsyn01",
+        ),
+        (
+            "this collection, wrong password typed",
+            sealed.clone(),
+            b"typed-wrong",
+            "envelope.aead",
+            "hspsyn01",
+        ),
+    ] {
+        let (step, notes) = attempt(bytes.clone(), pw);
+        let Err(error) = step else {
+            panic!("{label}: must be rejected")
+        };
+        assert!(matches!(error, SyncError::Invalid), "{label}: {error:?}");
+        assert_eq!(notes.reason, Some(reason), "{label}");
+        assert_eq!(notes.object_kind, Some(kind), "{label}");
+        assert_eq!(notes.object_bytes, Some(bytes.len()), "{label}");
+        assert_eq!(
+            notes.ledger, None,
+            "{label}: the ledger context comes from the driver's baseline"
+        );
+    }
+    // Nothing local changed through every rejected read.
+    assert_eq!(a.get(LEDGER).unwrap(), ledger_before);
+    assert_eq!(a.get(&h.id).unwrap(), host_before);
+    // Replace is explicit and guarded: a readable object takes the ordinary
+    // exchange, never a replacement.
+    let baseline = Baseline::load(&a, COLLECTION, NOW + 20).unwrap();
+    let proposal = baseline.capture_local(&a, NOW + 21).unwrap();
+    let mut exchange = Exchange::new(&proposal, baseline.document());
+    let ordinary = exchange
+        .accept_replace(read(sealed.clone()), PW, NOW + 22)
+        .unwrap();
+    assert!(
+        matches!(
+            ordinary,
+            ExchangeStep::AlreadyCurrent(_) | ExchangeStep::Upload(_)
+        ),
+        "a readable object takes the ordinary exchange"
+    );
+    assert_ne!(diag::take().reason, Some("replace.unreadable_object"));
+    // A newer dataset keeps its upgrade; a legacy identifier keeps its adoption.
+    let mut newer = local.clone();
+    newer.items.push(Item {
+        id: "config-newer-feature-v1".into(),
+        stamp: Stamp::next(None, ACTOR_B, NOW).unwrap(),
+        value: Some(Bundle {
+            records: BTreeMap::from([("config-newer-feature-v1".into(), b"synthetic".to_vec())]),
+        }),
+    });
+    newer.items.sort_by(|x, y| x.id.cmp(&y.id));
+    let newer_sealed = envelope::seal(
+        &serde_json::to_vec(&newer.serializable()).unwrap(),
+        PW,
+        COLLECTION,
+    )
+    .unwrap();
+    let mut exchange = Exchange::new(&proposal, baseline.document());
+    assert!(matches!(
+        exchange.accept_replace(read(newer_sealed), PW, NOW + 22),
+        Err(SyncError::NewerDataset)
+    ));
+    // A dataset of the manual/random collection era, addressed under its
+    // own identifier with the SAME password: the adoption path migrates it.
+    let legacy_collection = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let legacy_sealed = Document::empty(legacy_collection)
+        .unwrap()
+        .capture(&a, ACTOR_A, NOW)
+        .unwrap()
+        .encrypt(PW, NOW)
+        .unwrap();
+    let mut exchange = Exchange::new(&proposal, baseline.document());
+    assert!(matches!(
+        exchange.accept_replace(read(legacy_sealed), PW, NOW + 22),
+        Err(SyncError::LegacyCollection)
+    ));
+    // The replace: the device's own configuration is published over the
+    // unreadable object, under the validator of the bytes that were read.
+    diag::reset();
+    let mut exchange = Exchange::new(&proposal, baseline.document());
+    let ExchangeStep::Upload(pending) = exchange
+        .accept_replace(read(foreign.clone()), PW, NOW + 22)
+        .unwrap()
+    else {
+        panic!("an unreadable object is replaced");
+    };
+    assert_eq!(diag::take().reason, Some("replace.unreadable_object"));
+    assert!(
+        matches!(pending.condition(), PublicationCondition::Match(tag) if tag.encode() == "\"object-revision\"")
+    );
+    let published = Document::decrypt(pending.ciphertext(), PW, COLLECTION, NOW + 22).unwrap();
+    assert!(
+        encoded(&published).as_slice() == encoded(proposal.document()).as_slice(),
+        "this device's frozen configuration, verbatim"
+    );
+    assert_eq!(
+        published
+            .items
+            .iter()
+            .map(|i| i.id.clone())
+            .collect::<Vec<_>>(),
+        local.items.iter().map(|i| i.id.clone()).collect::<Vec<_>>(),
+        "the same units as the device holds"
+    );
+    let replaced_ciphertext = pending.ciphertext().to_vec();
+    let acknowledged = pending.acknowledge(EntityTag::parse("\"object-revision\"").unwrap());
+    baseline
+        .prepare_acknowledged(&a, &proposal, &acknowledged, NOW + 23)
+        .unwrap()
+        .commit(&mut a)
+        .unwrap();
+    let ledger: Ledger = serde_json::from_slice(&a.get(LEDGER).unwrap().unwrap()).unwrap();
+    assert_eq!(ledger.etag.as_deref(), Some("\"object-revision\""));
+    assert_eq!(
+        Repository::new(&mut a).host(&h.id).unwrap().unwrap().name,
+        "Shared fixture"
+    );
+    // The other device: the same derivation, its own ledger from before the
+    // object was replaced, and a pending edit of its own. It reads the new
+    // object and merges that edit against the replacement.
+    let mut b = vault(dir.path(), "b.vault");
+    let mut own = h.clone();
+    own.credential_id = None;
+    Repository::new(&mut b)
+        .save(
+            own,
+            Some(Credential {
+                secret: "synthetic-cloud-only-credential".into(),
+                passphrase: None,
+            }),
+        )
+        .unwrap();
+    let ledger = json(&LedgerRef {
+        version: 1,
+        actor: ACTOR_B,
+        etag: Some("\"before-replace\""),
+        document: local.serializable(),
+    })
+    .unwrap();
+    b.put(LEDGER, &ledger).unwrap();
+    let baseline_b = Baseline::load(&b, COLLECTION, NOW + 30).unwrap();
+    let proposal_b = baseline_b.capture_local(&b, NOW + 31).unwrap();
+    let mut exchange = Exchange::new(&proposal_b, baseline_b.document());
+    assert!(matches!(
+        exchange.accept_read(read(foreign.clone()), PW, NOW + 32, false),
+        Err(SyncError::Invalid)
+    ));
+    assert_eq!(diag::take().reason, Some("envelope.legacy_aead"));
+    let mut renamed = Repository::new(&mut b).host(&h.id).unwrap().unwrap();
+    renamed.name = "Edited on B".into();
+    Repository::new(&mut b).save(renamed, None).unwrap();
+    let baseline_b = Baseline::load(&b, COLLECTION, NOW + 40).unwrap();
+    let proposal_b = baseline_b.capture_local(&b, NOW + 41).unwrap();
+    let mut exchange = Exchange::new(&proposal_b, baseline_b.document());
+    let ExchangeStep::Upload(merged) = exchange
+        .accept_replace(read(replaced_ciphertext), PW, NOW + 42)
+        .unwrap()
+    else {
+        panic!("B publishes its edit over the replacement");
+    };
+    let merged_doc = Document::decrypt(merged.ciphertext(), PW, COLLECTION, NOW + 42).unwrap();
+    let item = merged_doc.items.iter().find(|i| i.id == h.id).unwrap();
+    let wire: HostRecord =
+        serde_json::from_slice(&item.value.as_ref().unwrap().records[&h.id]).unwrap();
+    assert_eq!(
+        wire.name, "Edited on B",
+        "B's pending edit merged against the replaced object"
+    );
+}
+
+/// What only a NEWER HSPTerm writes — a ledger, document or journal version
+/// above this reader's, a field this version has no entry for, a journal
+/// stamp for a unit it does not know, a local `config-*` record outside its
+/// allowlist — is intact data this version cannot read. It is the dedicated
+/// `NewerDataset` ("please upgrade"), never the `Invalid` the driver presents
+/// as a password or data version mismatch. Each names its reason.
+#[test]
+fn newer_version_markers_read_as_newer_dataset_never_as_a_password_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = vault(dir.path(), "newer-markers.vault");
+    host(&mut v, "Marker fixture");
+    let current = Document::empty(COLLECTION)
+        .unwrap()
+        .capture(&v, ACTOR_A, NOW)
+        .unwrap();
+    let plain = |d: &Document| serde_json::to_vec(&d.serializable()).unwrap();
+    let reason_of = |r: std::result::Result<Document, SyncError>| {
+        assert!(matches!(r, Err(SyncError::NewerDataset)));
+        diag::take().reason
+    };
+    // Cloud document: a version above this reader's, and an unknown field.
+    // (`serializable()` writes the version itself: 1 or 2 by snapshot
+    // presence, so the future version is spelled through the JSON.)
+    let mut version3: serde_json::Value = serde_json::from_slice(&plain(&current)).unwrap();
+    version3["version"] = serde_json::json!(3);
+    assert_eq!(
+        reason_of(Document::decrypt(
+            &envelope::seal(&serde_json::to_vec(&version3).unwrap(), b"pw", COLLECTION).unwrap(),
+            b"pw",
+            COLLECTION,
+            NOW
+        )),
+        Some("validate.version")
+    );
+    let mut value: serde_json::Value = serde_json::from_slice(&plain(&current)).unwrap();
+    value["items"][0]["future_field"] = serde_json::json!(1);
+    assert_eq!(
+        reason_of(Document::decrypt(
+            &envelope::seal(&serde_json::to_vec(&value).unwrap(), b"pw", COLLECTION).unwrap(),
+            b"pw",
+            COLLECTION,
+            NOW
+        )),
+        Some("decode.unknown_field")
+    );
+    // The ledger on this device: left by a newer build (a downgrade).
+    let ledger: serde_json::Value = serde_json::from_slice(
+        &json(&LedgerRef {
+            version: 1,
+            actor: ACTOR_A,
+            etag: Some("\"r\""),
+            document: current.serializable(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    for (edit, expected) in [
+        (
+            (|l: &mut serde_json::Value| l["version"] = serde_json::json!(2))
+                as fn(&mut serde_json::Value),
+            "ledger.version",
+        ),
+        (
+            |l: &mut serde_json::Value| l["future_field"] = serde_json::json!(1),
+            "ledger.unknown_field",
+        ),
+    ] {
+        let mut l = ledger.clone();
+        edit(&mut l);
+        v.put(LEDGER, &serde_json::to_vec(&l).unwrap()).unwrap();
+        diag::reset();
+        assert!(matches!(
+            Baseline::load(&v, COLLECTION, NOW + 1),
+            Err(SyncError::NewerDataset)
+        ));
+        let notes = diag::take();
+        assert_eq!(notes.reason, Some(expected));
+        assert_eq!(notes.ledger, Some(true), "the ledger context is kept");
+        assert_eq!(notes.first_contact, Some(false));
+    }
+    // The device's own journal: written by a newer build.
+    v.put(
+        LEDGER,
+        &json(&LedgerRef {
+            version: 1,
+            actor: ACTOR_A,
+            etag: Some("\"r\""),
+            document: current.serializable(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let stamp = Stamp::next(None, ACTOR_A, NOW).unwrap();
+    let journal = |version: u32,
+                   pending: serde_json::Value,
+                   extra: Option<(&str, serde_json::Value)>| {
+        let mut j = serde_json::json!({ "version": version, "actor": ACTOR_A, "clock": stamp, "pending": pending });
+        if let Some((k, val)) = extra {
+            j[k] = val;
+        }
+        serde_json::to_vec(&j).unwrap()
+    };
+    for (raw, expected) in [
+        (
+            journal(
+                1,
+                serde_json::json!({ "config-newer-feature-v1": stamp }),
+                None,
+            ),
+            "journal.unknown_unit",
+        ),
+        (journal(2, serde_json::json!({}), None), "journal.version"),
+        (
+            journal(
+                1,
+                serde_json::json!({}),
+                Some(("future_field", serde_json::json!(1))),
+            ),
+            "journal.unknown_field",
+        ),
+    ] {
+        v.put(journal::RECORD, &raw).unwrap();
+        diag::reset();
+        assert!(matches!(
+            Baseline::load(&v, COLLECTION, NOW + 1),
+            Err(SyncError::NewerDataset)
+        ));
+        assert_eq!(diag::take().reason, Some(expected));
+    }
+    v.apply(&[RecordChange::Delete(journal::RECORD)]).unwrap();
+    // A `config-*` record only a newer build writes, on this device.
+    v.apply(&[RecordChange::Put(
+        "config-unknown-future",
+        b"synthetic-version",
+    )])
+    .unwrap();
+    diag::reset();
+    assert!(matches!(
+        Document::empty(COLLECTION)
+            .unwrap()
+            .capture(&v, ACTOR_A, NOW + 1),
+        Err(SyncError::NewerDataset)
+    ));
+    assert_eq!(diag::take().reason, Some("validate.unknown_record"));
+}
+
+/// Every `Invalid` names the check that rejected, so the run log of a
+/// "password or data version mismatch" says which one: a wrong password is
+/// `envelope.aead`, another dataset's header `envelope.header`, damage
+/// `envelope.shape`/`decode.shape`, a ledger that belongs to another
+/// collection `ledger.collection`, and so on. Genuine format errors stay
+/// `Invalid`; only the reason is new.
+#[test]
+fn invalid_failures_name_the_check_that_rejected() {
+    const PW: &[u8] = b"synthetic-reason-passphrase";
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = vault(dir.path(), "reasons.vault");
+    let h = host(&mut v, "Reason fixture");
+    let current = Document::empty(COLLECTION)
+        .unwrap()
+        .capture(&v, ACTOR_A, NOW)
+        .unwrap();
+    let sealed = current.encrypt(PW, NOW).unwrap();
+    let plain = |d: &Document| serde_json::to_vec(&d.serializable()).unwrap();
+    let seal = |bytes: &[u8]| envelope::seal(bytes, PW, COLLECTION).unwrap();
+    let reason = |r: std::result::Result<(), SyncError>| {
+        assert!(matches!(r, Err(SyncError::Invalid)), "{r:?}");
+        diag::take().reason
+    };
+    let decrypt = |bytes: &[u8], pw: &[u8], collection: &str| {
+        reason(Document::decrypt(bytes, pw, collection, NOW).map(|_| ()))
+    };
+    // Envelope.
+    assert_eq!(
+        decrypt(&sealed, b"synthetic-wrong-password", COLLECTION),
+        Some("envelope.aead")
+    );
+    assert_eq!(decrypt(&sealed, PW, ACTOR_A), Some("envelope.header"));
+    let mut bytes = sealed.clone();
+    bytes[..8].copy_from_slice(b"HSPBKP01");
+    assert_eq!(decrypt(&bytes, PW, COLLECTION), Some("envelope.header"));
+    let mut bytes = sealed.clone();
+    bytes.push(0);
+    assert_eq!(decrypt(&bytes, PW, COLLECTION), Some("envelope.shape"));
+    let mut bytes = sealed.clone();
+    bytes[76] ^= 1;
+    assert_eq!(decrypt(&bytes, PW, COLLECTION), Some("envelope.aead"));
+    // Plaintext shape.
+    assert_eq!(
+        decrypt(&seal(b"not json"), PW, COLLECTION),
+        Some("decode.shape")
+    );
+    let text = String::from_utf8(plain(&current)).unwrap();
+    assert_eq!(
+        decrypt(
+            &seal(text.replace(COLLECTION, ACTOR_A).as_bytes()),
+            PW,
+            COLLECTION
+        ),
+        Some("decode.collection")
+    );
+    // Document validation.
+    let validate = |d: &Document| reason(d.validate(NOW).map(|_| ()));
+    let mut doc = current.clone();
+    doc.version = 0;
+    assert_eq!(validate(&doc), Some("validate.version"));
+    let mut doc = current.clone();
+    doc.items.reverse();
+    assert_eq!(validate(&doc), Some("validate.order"));
+    let mut doc = current.clone();
+    doc.items
+        .iter_mut()
+        .find(|i| i.id == "catalog-order")
+        .unwrap()
+        .value = None;
+    assert_eq!(validate(&doc), Some("validate.required_unit"));
+    let mut doc = current.clone();
+    doc.items
+        .iter_mut()
+        .find(|i| i.id == "catalog-order")
+        .unwrap()
+        .value
+        .as_mut()
+        .unwrap()
+        .records
+        .clear();
+    assert_eq!(validate(&doc), Some("validate.order_keys"));
+    let mut doc = current.clone();
+    doc.items
+        .iter_mut()
+        .find(|i| i.id == h.id)
+        .unwrap()
+        .value
+        .as_mut()
+        .unwrap()
+        .records
+        .remove(&h.id);
+    assert_eq!(validate(&doc), Some("validate.host_record"));
+    let mut doc = current.clone();
+    let stamp = Stamp::next(None, ACTOR_B, NOW).unwrap();
+    doc.items.iter_mut().find(|i| i.id == h.id).unwrap().stamp = Stamp {
+        unix_ms: stamp.unix_ms,
+        logical: stamp.logical,
+        actor: "not-opaque".into(),
+    };
+    assert_eq!(validate(&doc), Some("validate.stamp"));
+    // A content this version cannot parse inside a unit it knows: the full
+    // record validators run in the projection; the inner variant is named.
+    let mut doc = current.clone();
+    doc.items
+        .iter_mut()
+        .find(|i| i.id == h.id)
+        .unwrap()
+        .value
+        .as_mut()
+        .unwrap()
+        .records
+        .insert(
+            "sftp-bookmarks-v1".into(),
+            b"{\"version\":1,\"items\":[]}".to_vec(),
+        );
+    assert!(matches!(doc.validate(NOW), Err(SyncError::NewerDataset)));
+    // Merge: equal stamps claiming two forms.
+    let mut left = current.clone();
+    let mut right = current.clone();
+    let stamp = Stamp::next(None, ACTOR_B, NOW).unwrap();
+    for (doc, name) in [(&mut left, "left"), (&mut right, "right")] {
+        let item = doc.items.iter_mut().find(|i| i.id == h.id).unwrap();
+        item.stamp = stamp.clone();
+        let mut host: HostRecord =
+            serde_json::from_slice(&item.value.as_ref().unwrap().records[&h.id]).unwrap();
+        host.name = name.into();
+        item.value
+            .as_mut()
+            .unwrap()
+            .records
+            .insert(h.id.clone(), serde_json::to_vec(&host).unwrap());
+    }
+    assert_eq!(
+        reason(left.merge(&current, &right, NOW).map(|_| ())),
+        Some("merge.equal_stamp")
+    );
+    // The ledger: another collection, garbage, a bad actor, a bad ETag.
+    let ledger = |actor: &str, etag: Option<&str>, document: &Document| {
+        json(&LedgerRef {
+            version: 1,
+            actor,
+            etag,
+            document: document.serializable(),
+        })
+        .unwrap_or_else(|_| unreachable!())
+    };
+    let mut doc = Document::empty(ACTOR_B).unwrap();
+    doc.items = current.items.clone();
+    v.put(LEDGER, &ledger(ACTOR_A, Some("\"r\""), &doc))
+        .unwrap();
+    assert_eq!(
+        reason(Baseline::load(&v, COLLECTION, NOW + 1).map(|_| ())),
+        Some("ledger.collection")
+    );
+    v.put(LEDGER, b"{not json").unwrap();
+    assert_eq!(
+        reason(Baseline::load(&v, COLLECTION, NOW + 1).map(|_| ())),
+        Some("ledger.shape")
+    );
+    v.put(LEDGER, &ledger("not-opaque", Some("\"r\""), &current))
+        .unwrap();
+    assert_eq!(
+        reason(Baseline::load(&v, COLLECTION, NOW + 1).map(|_| ())),
+        Some("ledger.actor")
+    );
+    v.put(LEDGER, &ledger(ACTOR_A, Some("unquoted"), &current))
+        .unwrap();
+    // The journal: garbage, version 0, a stamp under another actor.
+    v.put(LEDGER, &ledger(ACTOR_A, Some("\"r\""), &current))
+        .unwrap();
+    let stamp = Stamp::next(None, ACTOR_A, NOW).unwrap();
+    for (raw, expected) in [
+        (b"{not json".to_vec(), "journal.shape"),
+        (
+            serde_json::to_vec(&serde_json::json!({ "version": 0, "actor": ACTOR_A, "clock": stamp, "pending": {} })).unwrap(),
+            "journal.version",
+        ),
+        (
+            serde_json::to_vec(&serde_json::json!({ "version": 1, "actor": ACTOR_A, "clock": stamp, "pending": { "catalog-order": Stamp::next(None, ACTOR_B, NOW - 1).unwrap() } })).unwrap(),
+            "journal.pending_actor",
+        ),
+    ] {
+        v.put(journal::RECORD, &raw).unwrap();
+        assert_eq!(reason(Baseline::load(&v, COLLECTION, NOW + 1).map(|_| ())), Some(expected));
+    }
+    // A retained revision that no longer hashes to its id.
+    let mut value: serde_json::Value = serde_json::from_slice(&plain(&current)).unwrap();
+    value["version"] = serde_json::json!(2);
+    value["snapshots"] = serde_json::json!([{
+        "id": "0".repeat(64),
+        "unix_ms": NOW,
+        "items": serde_json::from_slice::<serde_json::Value>(&serde_json::to_vec(&current.items).unwrap()).unwrap(),
+    }]);
+    assert_eq!(
+        reason(Document::decode(&serde_json::to_vec(&value).unwrap(), COLLECTION, NOW).map(|_| ())),
+        Some("validate.snapshot")
+    );
+}
+
 #[path = "improvements_tests.rs"]
 mod improvements;

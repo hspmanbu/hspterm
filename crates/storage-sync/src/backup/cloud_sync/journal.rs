@@ -38,11 +38,14 @@ fn unique_pending<'de, D: serde::Deserializer<'de>>(
         ) -> std::result::Result<Self::Value, A::Error> {
             let mut result = BTreeMap::new();
             while let Some(id) = map.next_key::<String>()? {
-                if result.len() >= MAX_ITEMS
-                    || !projection::allowed_id(&id)
-                    || result.contains_key(&id)
-                {
+                if result.len() >= MAX_ITEMS || result.contains_key(&id) {
                     return Err(serde::de::Error::custom("invalid pending unit"));
+                }
+                if !projection::allowed_id(&id) {
+                    // Kept apart from the shape error: a pending stamp for a
+                    // unit only a NEWER HSPTerm knows (this device ran it),
+                    // never corruption. `Journal::decode` classifies it.
+                    return Err(serde::de::Error::custom("unknown pending unit"));
                 }
                 result.insert(id, map.next_value::<Stamp>()?);
             }
@@ -64,9 +67,29 @@ impl Journal {
         if bytes.len() > LIMIT {
             return Err(SyncError::Capacity);
         }
-        let value: Self = serde_json::from_slice(bytes).map_err(|_| SyncError::Invalid)?;
-        if value.version != 1 || !opaque(&value.actor) || value.pending.len() > MAX_ITEMS {
-            return Err(SyncError::Invalid);
+        let value: Self = serde_json::from_slice(bytes).map_err(|e| {
+            let text = e.to_string();
+            if text.contains("unknown pending unit") {
+                // A pending stamp for a unit this version has no entry for: a
+                // NEWER HSPTerm journaled it on this device (a downgrade).
+                // Intact bookkeeping this reader cannot act on, never damage.
+                newer_dataset("journal.unknown_unit")
+            } else {
+                decode_reason(&e, "journal.unknown_field", "journal.shape")
+            }
+        })?;
+        if value.version > 1 {
+            return Err(newer_dataset("journal.version"));
+        }
+        if value.version == 0 {
+            return Err(invalid("journal.version"));
+        }
+        if !opaque(&value.actor) || value.pending.len() > MAX_ITEMS {
+            return Err(invalid(if !opaque(&value.actor) {
+                "journal.actor"
+            } else {
+                "journal.pending"
+            }));
         }
         if let Some(clock) = &value.clock {
             clock.validate(now)?;
@@ -77,13 +100,19 @@ impl Journal {
                 || stamp.actor != value.actor
                 || value.clock.as_ref().is_none_or(|clock| stamp > clock)
             {
-                return Err(SyncError::Invalid);
+                return Err(invalid(if !projection::allowed_id(id) {
+                    "journal.pending_unit"
+                } else if stamp.actor != value.actor {
+                    "journal.pending_actor"
+                } else {
+                    "journal.pending_clock"
+                }));
             }
         }
         Ok(value)
     }
     fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
-        let raw = Zeroizing::new(serde_json::to_vec(self).map_err(|_| SyncError::Invalid)?);
+        let raw = Zeroizing::new(serde_json::to_vec(self).map_err(|_| invalid("journal.encode"))?);
         if raw.len() > LIMIT || self.pending.len() > MAX_ITEMS {
             return Err(SyncError::Capacity);
         }
@@ -109,7 +138,7 @@ impl Journal {
     ) -> Result<Zeroizing<Vec<u8>>> {
         for id in ids {
             if !projection::allowed_id(&id) {
-                return Err(SyncError::Invalid);
+                return Err(invalid("journal.restamp_unit"));
             }
             let stamp = Stamp::next(self.clock.as_ref(), &self.actor, now)?;
             self.clock = Some(stamp.clone());
@@ -136,7 +165,7 @@ impl Journal {
         self.pending.clear();
         for id in drifted {
             if !projection::allowed_id(id) {
-                return Err(SyncError::Invalid);
+                return Err(invalid("journal.acknowledged_unit"));
             }
             let stamp = Stamp::next(self.clock.as_ref(), &self.actor, now)?;
             self.clock = Some(stamp.clone());
@@ -203,9 +232,14 @@ pub(super) fn rebase_record(
     let (_, current) = load(vault, now)?;
     let mut document = None;
     let actor = if let Some(bytes) = baseline {
-        let ledger: Ledger = serde_json::from_slice(bytes).map_err(|_| SyncError::Invalid)?;
+        let ledger: Ledger = serde_json::from_slice(bytes)
+            .map_err(|e| decode_reason(&e, "rebase.unknown_field", "rebase.shape"))?;
         if ledger.version != 1 || !opaque(&ledger.actor) {
-            return Err(SyncError::Invalid);
+            return Err(invalid(if ledger.version != 1 {
+                "rebase.ledger_version"
+            } else {
+                "rebase.ledger_actor"
+            }));
         }
         let value = ledger.document.into_document();
         value.validate(now)?;
@@ -276,7 +310,7 @@ pub fn remember_direction(
         remote: direction == Divergence::PreferRemote,
         source_revision: source_revision.into(),
     })
-    .map_err(|_| SyncError::Invalid)?;
+    .map_err(|_| invalid("direction.encode"))?;
     vault
         .apply(&[RecordChange::Put(DIRECTION, &raw)])
         .map_err(SyncError::Storage)?;

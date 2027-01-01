@@ -23,20 +23,22 @@ pub(super) fn history(item: &Item) -> Result<&[u8]> {
         .as_ref()
         .and_then(|v| v.records.get(super::super::HISTORY))
         .map(Vec::as_slice)
-        .ok_or(SyncError::Invalid)
+        .ok_or_else(|| invalid("projection.history_record"))
 }
 /// `NewerDataset` with the fixed reason word of the failure detail: the run
 /// log then tells an unknown unit from an unknown record key without naming
 /// either (an unknown id may be anything, so it is never recorded).
 pub(super) fn unknown_unit() -> SyncError {
-    diag::set(|notes| notes.reason = Some("validate.unknown_unit"));
-    SyncError::NewerDataset
+    newer_dataset("validate.unknown_unit")
 }
 fn unknown_record() -> SyncError {
-    diag::set(|notes| notes.reason = Some("validate.unknown_record"));
-    SyncError::NewerDataset
+    newer_dataset("validate.unknown_record")
 }
 
+/// Shape of one unit. Every rejection names its check: `validate.order_*`,
+/// `validate.group_*`, `validate.host_*`, `validate.global_*` for a genuine
+/// format error this version knows the unit but cannot read;
+/// `validate.unknown_*` for a unit or record key only a NEWER HSPTerm knows.
 pub(super) fn validate_unit(id: &str, bundle: &Bundle) -> Result<()> {
     use super::super::{GLOBALS, host_keys, proxy_key};
     // A unit id or a record key this version has no entry for means a NEWER
@@ -48,7 +50,7 @@ pub(super) fn validate_unit(id: &str, bundle: &Bundle) -> Result<()> {
         return Err(unknown_unit());
     }
     if bundle.records.len() > 5 {
-        return Err(SyncError::Invalid);
+        return Err(invalid("validate.unit_records"));
     }
     let keys: BTreeSet<_> = bundle.records.keys().map(String::as_str).collect();
     if id == "catalog-order" {
@@ -56,10 +58,11 @@ pub(super) fn validate_unit(id: &str, bundle: &Bundle) -> Result<()> {
             return Err(unknown_record());
         }
         if keys != BTreeSet::from(["__order"]) {
-            return Err(SyncError::Invalid);
+            return Err(invalid("validate.order_keys"));
         }
         let (hosts, groups): (Vec<String>, Vec<String>) =
-            serde_json::from_slice(&bundle.records["__order"]).map_err(|_| SyncError::Invalid)?;
+            serde_json::from_slice(&bundle.records["__order"])
+                .map_err(|_| invalid("validate.order_shape"))?;
         if hosts.len() > 10000
             || groups.len() > 1000
             || hosts.iter().any(|h| !valid_id(h, "host"))
@@ -69,36 +72,41 @@ pub(super) fn validate_unit(id: &str, bundle: &Bundle) -> Result<()> {
             || hosts.iter().collect::<BTreeSet<_>>().len() != hosts.len()
             || groups.iter().collect::<BTreeSet<_>>().len() != groups.len()
         {
-            return Err(SyncError::Invalid);
+            return Err(invalid("validate.order_entries"));
         }
     } else if id.starts_with("group-") {
         if keys.contains(&"__group") && keys != BTreeSet::from(["__group"]) {
             return Err(unknown_record());
         }
         if keys != BTreeSet::from(["__group"]) {
-            return Err(SyncError::Invalid);
+            return Err(invalid("validate.group_keys"));
         }
-        let group: HostGroup =
-            serde_json::from_slice(&bundle.records["__group"]).map_err(|_| SyncError::Invalid)?;
+        let group: HostGroup = serde_json::from_slice(&bundle.records["__group"])
+            .map_err(|_| invalid("validate.group_shape"))?;
         if group.id != id
             || group.name.trim().is_empty()
             || group.name.len() > 1024
             || group.name.chars().any(char::is_control)
         {
-            return Err(SyncError::Invalid);
+            return Err(invalid("validate.group_entries"));
         }
     } else if valid_id(id, "host") {
-        let host: HostRecord =
-            serde_json::from_slice(bundle.records.get(id).ok_or(SyncError::Invalid)?)
-                .map_err(|_| SyncError::Invalid)?;
-        host.validate().map_err(|_| SyncError::Invalid)?;
+        let host: HostRecord = serde_json::from_slice(
+            bundle
+                .records
+                .get(id)
+                .ok_or_else(|| invalid("validate.host_record"))?,
+        )
+        .map_err(|_| invalid("validate.host_shape"))?;
+        host.validate()
+            .map_err(|_| invalid("validate.host_fields"))?;
         if host.id != id
             || host
                 .credential_id
                 .as_ref()
                 .is_some_and(|c| c != &canonical_credential(id))
         {
-            return Err(SyncError::Invalid);
+            return Err(invalid("validate.host_identity"));
         }
         let allowed = host_keys(&host).into_iter().collect::<BTreeSet<_>>();
         if bundle.records.keys().any(|k| !allowed.contains(k)) {
@@ -112,14 +120,14 @@ pub(super) fn validate_unit(id: &str, bundle: &Bundle) -> Result<()> {
             || host.proxy.as_ref().is_some_and(|p| p.authenticate)
                 != bundle.records.contains_key(&proxy_key(id))
         {
-            return Err(SyncError::Invalid);
+            return Err(invalid("validate.host_keys"));
         }
     } else if GLOBALS.contains(&id) {
         if keys.contains(&id) && keys != BTreeSet::from([id]) {
             return Err(unknown_record());
         }
         if keys != BTreeSet::from([id]) {
-            return Err(SyncError::Invalid);
+            return Err(invalid("validate.global_keys"));
         }
     } else {
         return Err(unknown_unit());
@@ -138,7 +146,17 @@ impl Projection {
     pub fn capture(vault: &Vault) -> Result<Self> {
         // Do NOT capture a complete backup then remove fonts afterward: that
         // would already have read device paths/font bodies into sync memory.
-        let snapshot = Snapshot::capture_kind(vault, false).map_err(backup_error)?;
+        let snapshot = Snapshot::capture_kind(vault, false).map_err(|error| {
+            // A `config-*` record this version has no entry for was written by
+            // a NEWER HSPTerm on this device: the same "please upgrade" as an
+            // unknown cloud unit, not a reference conflict.
+            match backup_error(error) {
+                SyncError::References if unknown_config_record(vault).unwrap_or(false) => {
+                    unknown_record()
+                }
+                other => other,
+            }
+        })?;
         let mut projection = Self::from_snapshot(&snapshot)?;
         projection.canonicalize(vault)?;
         Ok(projection)
@@ -157,20 +175,27 @@ impl Projection {
                     .collect(),
             };
             if valid_id(&id, "host") {
-                let mut host: HostRecord =
-                    serde_json::from_slice(bundle.records.get(&id).ok_or(SyncError::Invalid)?)
-                        .map_err(|_| SyncError::Invalid)?;
+                let mut host: HostRecord = serde_json::from_slice(
+                    bundle
+                        .records
+                        .get(&id)
+                        .ok_or_else(|| invalid("projection.host_record"))?,
+                )
+                .map_err(|_| invalid("projection.host_shape"))?;
                 if let Some(old) = &host.credential_id {
                     // Local restore deliberately allocates independent secret
                     // records. Normalize their opaque IDs on the wire so this
                     // safe remapping cannot cause endless false modifications.
-                    let secret = bundle.records.remove(old).ok_or(SyncError::Invalid)?;
+                    let secret = bundle
+                        .records
+                        .remove(old)
+                        .ok_or_else(|| invalid("projection.host_credential"))?;
                     let canonical = canonical_credential(&id);
                     bundle.records.insert(canonical.clone(), secret);
                     host.credential_id = Some(canonical);
                     let prior = bundle.records.insert(
                         id.clone(),
-                        serde_json::to_vec(&host).map_err(|_| SyncError::Invalid)?,
+                        serde_json::to_vec(&host).map_err(|_| invalid("projection.host_encode"))?,
                     );
                     if let Some(mut bytes) = prior {
                         bytes.zeroize();
@@ -193,10 +218,10 @@ impl Projection {
             if id == "catalog-order" {
                 (preferred_hosts, preferred_groups) =
                     serde_json::from_slice(&unit.records["__order"])
-                        .map_err(|_| SyncError::Invalid)?;
+                        .map_err(|_| invalid("projection.order"))?;
             } else if id.starts_with("group-") {
                 let group: HostGroup = serde_json::from_slice(&unit.records["__group"])
-                    .map_err(|_| SyncError::Invalid)?;
+                    .map_err(|_| invalid("projection.group"))?;
                 groups.insert(id.clone(), group);
             } else {
                 if valid_id(id, "host") {
@@ -204,7 +229,9 @@ impl Projection {
                 }
                 for (key, bytes) in &unit.records {
                     if records.insert(key.clone(), record(bytes)).is_some() {
-                        return Err(SyncError::Invalid);
+                        // Two units carry one record key: a host's secret
+                        // under another host's id, a global inside a host.
+                        return Err(invalid("projection.record_collision"));
                     }
                 }
             }
@@ -233,7 +260,7 @@ impl Projection {
         // never a generic missing-record deletion.
         if let Some(raw) = records.get(HISTORY) {
             crate::command_history::merge_sync_payload(slice(raw), slice(raw))
-                .map_err(|_| SyncError::Invalid)?;
+                .map_err(|_| invalid("projection.history"))?;
         }
         if records
             .keys()
@@ -247,7 +274,34 @@ impl Projection {
             records,
             data_version: None,
         };
-        snapshot.validate().map_err(backup_error)?;
+        // The full record validators (every preference loader, the bookmark,
+        // quick-command and history parsers) run here; a unit whose CONTENT
+        // this version cannot read surfaces as `References` with the inner
+        // variant, so the reason names the step that ran. Set only on the
+        // failure: a stale reason must never label a later, unrelated error.
+        snapshot.validate().map_err(|error| {
+            diag::set(|notes| notes.reason = Some("projection.snapshot"));
+            backup_error(error)
+        })?;
         Ok(snapshot)
     }
+}
+/// Whether the vault holds a `config-*` record outside this version's
+/// allowlist (written by a NEWER HSPTerm). `Err` only when the vault cannot
+/// be read, which the caller then reports as it is.
+fn unknown_config_record(vault: &Vault) -> Result<bool> {
+    let mut stmt = vault
+        .db
+        .prepare("SELECT id FROM records WHERE id GLOB 'config-*'")
+        .map_err(crate::StorageError::from)?;
+    let ids = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(crate::StorageError::from)?;
+    for id in ids {
+        let id = id.map_err(crate::StorageError::from)?;
+        if !super::super::GLOBALS.contains(&id.as_str()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

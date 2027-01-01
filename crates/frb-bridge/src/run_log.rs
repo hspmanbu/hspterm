@@ -105,6 +105,17 @@ pub(crate) fn sync_failure(code: &'static str, kind: &'static str, detail: &str)
         &format!("status={code} kind={kind} {detail}"),
     );
 }
+/// The user replaced a cloud object this device could not open with this
+/// device's configuration (see `Exchange::accept_replace`): the replaced
+/// object's size and byte-shape class, and the published unit count. Fixed
+/// words and numbers only.
+pub(crate) fn sync_replace(bytes: usize, kind: &str, units: usize) {
+    log().lock().push(
+        "WARN",
+        "configuration_sync",
+        &format!("replaced_unreadable_object object={bytes}bytes/{kind} units={units}"),
+    );
+}
 /// The device recovered configuration that had diverged from its
 /// acknowledged ledger without a journal stamp (see
 /// `Baseline::restamp_unjournaled`): counts and fixed words only.

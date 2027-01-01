@@ -7310,6 +7310,22 @@ pub async fn prepare_configuration_sync(owner: String, operation: String) -> Res
     .await;
     crate::public_errors::finish(outcome)
 }
+/// Replace a cloud object this device cannot open with THIS device's
+/// configuration, after the UI warned that the cloud's current content is
+/// replaced (other devices merge their pending changes against it
+/// afterwards). Only an object that still does not open under this device's
+/// password and derivation is replaced; a readable one takes the ordinary
+/// review, a legacy identifier keeps its adoption and a newer dataset its
+/// upgrade. Nothing is applied locally; the publication is guarded by the
+/// validator of the bytes that were read.
+pub async fn replace_configuration_sync_cloud(owner: String, operation: String) -> Result<String> {
+    /* HSPTERM_PUBLIC_ERROR_BOUNDARY */
+    let outcome: Result<_> = crate::public_errors::guard(async move {
+        crate::configuration_sync::replace_cloud(owner, operation).await
+    })
+    .await;
+    crate::public_errors::finish(outcome)
+}
 /// Restore one authenticated cloud snapshot as a new revision, after explicit
 /// UI confirmation. The original operation/target and final ETag remain bound.
 pub async fn prepare_configuration_sync_snapshot(

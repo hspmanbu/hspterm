@@ -661,9 +661,11 @@ fn directory_contains(parent: &str, child: &str) -> bool {
 /// device-unfriendly submissions before a checkpoint exists.
 const REMOTE_COPY_BATCH_MAX: usize = 10_000;
 /// One shared admission rule for batch copies: every entry is an explicit
-/// regular-file leaf from one source directory into one destination
-/// directory. The whole batch is validated before any task, checkpoint or
-/// queue row exists, so a single invalid entry rejects every entry.
+/// leaf (regular file or directory) from one source directory into one
+/// destination directory. A directory leaf is expanded into the same node
+/// shape as a scanned folder task, so folders transfer on the first attempt.
+/// The whole batch is validated before any task, checkpoint or queue row
+/// exists, so a single invalid entry rejects every entry.
 fn validate_batch_entries(
     entries: &[RemoteCopyBatchEntry],
 ) -> Result<(String, String, Vec<RemoteBatchLeaf>)> {
@@ -1126,8 +1128,9 @@ async fn run(
                 let mut discovered = |count: usize| { if last.elapsed() >= Duration::from_millis(100) {
                     j.data.lock().discovered = count as u32; last = Instant::now(); } };
                 // A batch task rebuilds its explicit leaves over one channel
-                // pair with the same stat boundary; scan() stays the recursion
-                // path for directory tasks.
+                // pair with the same stat boundary; directory leaves expand
+                // breadth-first inside the manifest, so scan() stays only the
+                // whole-directory task path.
                 let scanned = if h.entries.is_empty() {
                     RemoteTree::scan(&a, &b, h.source.clone(), h.destination.clone(), same_server,
                         h.id[5..].into(), &stop, &mut discovered).await

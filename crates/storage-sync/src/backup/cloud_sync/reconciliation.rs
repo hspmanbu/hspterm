@@ -34,7 +34,7 @@ fn endpoint(h: &HostRecord) -> (String, u16, String) {
     (address, h.port, h.username.clone())
 }
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    serde_json::to_vec(value).map_err(|_| SyncError::Invalid)
+    serde_json::to_vec(value).map_err(|_| invalid("reconcile.encode"))
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,13 +52,15 @@ fn bookmarks(bundle: Option<&Bundle>) -> Result<Bookmarks> {
             let d: Bookmarks = serde_json::from_slice(
                 b.records
                     .get("sftp-bookmarks-v1")
-                    .ok_or(SyncError::Invalid)?,
+                    .ok_or_else(|| invalid("bookmarks.record"))?,
             )
-            .map_err(|_| SyncError::Invalid)?;
+            .map_err(|_| invalid("bookmarks.shape"))?;
             let mut ids = BTreeSet::new();
-            if d.version != 1 || d.items.len() > 10000 || d.items.iter().any(|b| !ids.insert(&b.id))
-            {
-                return Err(SyncError::Invalid);
+            if d.version != 1 {
+                return Err(invalid("bookmarks.version"));
+            }
+            if d.items.len() > 10000 || d.items.iter().any(|b| !ids.insert(&b.id)) {
+                return Err(invalid("bookmarks.items"));
             }
             Ok(d)
         }
@@ -141,9 +143,9 @@ fn quick_commands(bundle: Option<&Bundle>) -> Result<Option<crate::quick_command
                 b.records
                     .get(super::super::QUICK_COMMANDS)
                     .map(Vec::as_slice)
-                    .ok_or(SyncError::Invalid)?,
+                    .ok_or_else(|| invalid("quick_commands.record"))?,
             )
-            .map_err(|_| SyncError::Invalid)
+            .map_err(|_| invalid("quick_commands.shape"))
         })
         .transpose()
 }
@@ -163,13 +165,13 @@ pub(super) fn quick_commands_equal(a: &Bundle, b: &Bundle) -> Result<bool> {
         a.records
             .get(super::super::QUICK_COMMANDS)
             .map(Vec::as_slice)
-            .ok_or(SyncError::Invalid)?,
+            .ok_or_else(|| invalid("quick_commands.record"))?,
         b.records
             .get(super::super::QUICK_COMMANDS)
             .map(Vec::as_slice)
-            .ok_or(SyncError::Invalid)?,
+            .ok_or_else(|| invalid("quick_commands.record"))?,
     )
-    .map_err(|_| SyncError::Invalid)
+    .map_err(|_| invalid("quick_commands.shape"))
 }
 /// Entry-level three-way merge of the quick-command document, semantics in
 /// `quick_commands::Document::merge`: a change on one side is taken, a change
@@ -192,11 +194,11 @@ pub(super) fn merge_quick_commands(
     let merged = crate::quick_commands::Document::merge(a.as_ref(), b.as_ref(), base.as_ref(), now)
         .map_err(|error| match error {
             crate::quick_commands::QuickCommandError::Capacity => SyncError::Capacity,
-            _ => SyncError::Invalid,
+            _ => invalid("merge.quick_commands"),
         })?;
     let raw = crate::quick_commands::encode(&merged).map_err(|error| match error {
         crate::quick_commands::QuickCommandError::Capacity => SyncError::Capacity,
-        _ => SyncError::Invalid,
+        _ => invalid("merge.quick_commands"),
     })?;
     Ok(Bundle {
         records: BTreeMap::from([(super::super::QUICK_COMMANDS.into(), raw.to_vec())]),
@@ -313,7 +315,9 @@ impl Document {
                         let new_key = if key == &old_id {
                             h.id.clone()
                         } else if Some(key) == old_credential.as_ref() {
-                            h.credential_id.clone().ok_or(SyncError::Invalid)?
+                            h.credential_id
+                                .clone()
+                                .ok_or_else(|| invalid("rebind.credential"))?
                         } else {
                             key.replace(&old_id, &h.id)
                         };
@@ -322,7 +326,8 @@ impl Document {
                             value = Zeroizing::new(encode(&h)?);
                         } else if *key == crate::forwarding_rules::record_key(&old_id) {
                             let mut config: crate::forwarding_rules::ForwardingConfig =
-                                serde_json::from_slice(&value).map_err(|_| SyncError::Invalid)?;
+                                serde_json::from_slice(&value)
+                                    .map_err(|_| invalid("rebind.forwarding"))?;
                             config.host_id = h.id.clone();
                             value.zeroize();
                             value = Zeroizing::new(encode(&config)?);
@@ -348,10 +353,10 @@ impl Document {
                             .records
                             .get(super::super::QUICK_COMMANDS)
                             .map(Vec::as_slice)
-                            .ok_or(SyncError::Invalid)?,
+                            .ok_or_else(|| invalid("rebind.quick_commands_record"))?,
                         aliases,
                     )
-                    .map_err(|_| SyncError::Invalid)?;
+                    .map_err(|_| invalid("rebind.quick_commands"))?;
                     *bundle = Bundle {
                         records: BTreeMap::from([(
                             super::super::QUICK_COMMANDS.into(),
@@ -362,18 +367,18 @@ impl Document {
                     let raw = bundle
                         .records
                         .get_mut(super::super::HISTORY)
-                        .ok_or(SyncError::Invalid)?;
+                        .ok_or_else(|| invalid("rebind.history_record"))?;
                     let next = crate::command_history::remap_sync_hosts(raw, aliases)
-                        .map_err(|_| SyncError::Invalid)?;
+                        .map_err(|_| invalid("rebind.history"))?;
                     raw.zeroize();
                     *raw = next.to_vec();
                 } else if item.id == "catalog-order" {
                     let raw = bundle
                         .records
                         .get_mut("__order")
-                        .ok_or(SyncError::Invalid)?;
+                        .ok_or_else(|| invalid("rebind.order_record"))?;
                     let (ids, groups): (Vec<String>, Vec<String>) =
-                        serde_json::from_slice(raw).map_err(|_| SyncError::Invalid)?;
+                        serde_json::from_slice(raw).map_err(|_| invalid("rebind.order"))?;
                     let mut seen = BTreeSet::new();
                     let ids: Vec<_> = ids
                         .into_iter()
@@ -399,7 +404,7 @@ pub(in crate::backup) const IDENTITIES: &str = "local-cloud-sync-host-identities
 pub(super) fn identity_map(raw: Option<&[u8]>) -> Result<BTreeMap<String, String>> {
     let map: BTreeMap<String, String> = match raw {
         None => BTreeMap::new(),
-        Some(raw) => serde_json::from_slice(raw).map_err(|_| SyncError::Invalid)?,
+        Some(raw) => serde_json::from_slice(raw).map_err(|_| invalid("identities.shape"))?,
     };
     if map.len() > 10000
         || map.iter().any(|(a, b)| {
@@ -525,8 +530,8 @@ impl projection::Projection {
             .get(super::super::HISTORY)
             .and_then(|bundle| bundle.records.get(super::super::HISTORY))
             .map(Vec::as_slice);
-        let retained =
-            crate::command_history::retained_host_ids(history).map_err(|_| SyncError::Invalid)?;
+        let retained = crate::command_history::retained_host_ids(history)
+            .map_err(|_| invalid("localize.history"))?;
         aliases.retain(|id, _| locals.contains_key(id) || retained.contains(id));
         if aliases.len() > 10000 {
             return Err(SyncError::Capacity);

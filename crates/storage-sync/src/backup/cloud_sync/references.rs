@@ -111,7 +111,7 @@ impl Exchange {
         now: u64,
     ) -> Result<ExchangeStep> {
         if selections.is_empty() || selections.len() > MAX_ITEMS {
-            return Err(SyncError::Invalid);
+            return Err(invalid("references.selection_count"));
         }
         let (mut candidate, old_summary) =
             self.local
@@ -129,22 +129,22 @@ impl Exchange {
         let mut seen = BTreeSet::new();
         for selection in selections {
             if selection.id == super::super::HISTORY || !seen.insert(&selection.id) {
-                return Err(SyncError::Invalid);
+                return Err(invalid("references.selection_unit"));
             }
             let left = a.get(selection.id.as_str()).copied();
             let right = b.get(selection.id.as_str()).copied();
             if left.map(|i| &i.value) == right.map(|i| &i.value) {
-                return Err(SyncError::Invalid);
+                return Err(invalid("references.selection_converged"));
             }
             let chosen = match selection.side {
                 ReferenceSide::Local => left,
                 ReferenceSide::Remote => right,
             }
-            .ok_or(SyncError::Invalid)?;
+            .ok_or_else(|| invalid("references.selection_side"))?;
             let index = candidate
                 .items
                 .binary_search_by(|i| i.id.cmp(&selection.id))
-                .map_err(|_| SyncError::Invalid)?;
+                .map_err(|_| invalid("references.selection_index"))?;
             let item = &mut candidate.items[index];
             if item.value != chosen.value {
                 item.value = chosen.value.clone();

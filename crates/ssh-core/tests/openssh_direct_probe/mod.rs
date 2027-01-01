@@ -1,5 +1,6 @@
 //! Private source/target servers and disposable app-owned keys only.
 use super::*;
+mod batch;
 mod late;
 use hspterm_ssh_core::{AgentPhase, direct_transfer::ProbeStatus};
 

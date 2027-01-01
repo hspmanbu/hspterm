@@ -2418,3 +2418,181 @@ async fn no_validator_server_converges_and_never_overwrites_another_device() {
     );
     crate::run_log::clear();
 }
+
+/// The cloud OBJECT is what the devices could not open (two of them, with
+/// independent ledgers and the same derivation, failed at the same step).
+/// Through the REAL driver and server: an object sealed for another
+/// password's collection, a truncated object and a server error page stored
+/// in place of the object are each reported with their reason and the
+/// object's size and shape in the status detail and the run log, and with a
+/// summary that names the cause instead of a blanket "password or data
+/// version mismatch". The explicit recovery — replace the cloud with this
+/// device's configuration, under the validator of the bytes that were read —
+/// commits locally untouched, and the other device then reads the new object
+/// and merges its own content against it. A readable object is never
+/// replaced: the same operation hands back the ordinary review.
+#[tokio::test]
+async fn unreadable_cloud_object_is_classified_and_replace_cloud_recovers() {
+    let _guard = serial_guard().await;
+    crate::run_log::clear();
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = format!("http://127.0.0.1:{port}/dav/");
+    let state = std::sync::Arc::new(new_dav());
+    tokio::spawn(serve(listener, state.clone()));
+    let path_a = dir.path().join("device-a.vault");
+    let path_b = dir.path().join("device-b.vault");
+    unlock(&path_a).await;
+    let host_a = add_host("A host", "a-endpoint.invalid");
+    edit_host_note(&host_a, "kept through the replace");
+    // An object another password derived (the same address, another dataset),
+    // sealed before this device has a journal of its own.
+    let foreign = with_vault(|v| {
+        use hspterm_storage_sync::cloud_sync::Document;
+        Document::empty("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            .unwrap()
+            .capture(v, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", now_ms())
+            .unwrap()
+            .encrypt(b"another-password", now_ms())
+            .unwrap()
+    });
+    save_settings(&root);
+    *state.store.lock().unwrap() = Some(("foreign".into(), foreign.clone()));
+    let mut a = open_device().await;
+    let failed = sync_round(&mut a).await.unwrap_err();
+    assert!(
+        failed.contains("同步密码或派生标识与该数据集不一致"),
+        "the summary names the cause: {failed}"
+    );
+    assert!(failed.contains("或用本机配置覆盖云端"), "{failed}");
+    let view = status(&a.owner);
+    assert_eq!(view["phase"], "failed", "{view}");
+    // A first contact keeps its own status code; the reason and the summary
+    // still name the cause.
+    assert_eq!(view["error"], "first_read_decrypt");
+    let detail = &view["detail"];
+    assert_eq!(detail["reason"], "envelope.legacy_aead", "{view}");
+    assert_eq!(detail["error"], "FirstReadMismatch");
+    assert_eq!(detail["stage"], "prepare.accept");
+    assert_eq!(detail["first_contact"], true, "{view}");
+    assert_eq!(detail["object_kind"], "hspsyn01");
+    assert_eq!(detail["object_bytes"], foreign.len());
+    let line = failure_line();
+    for expected in [
+        "status=first_read_decrypt",
+        "kind=sync.first_read_decrypt",
+        "stage=prepare.accept",
+        "reason=envelope.legacy_aead",
+        "error=FirstReadMismatch",
+        "ledger=none",
+        "first_contact=yes",
+        &format!("object={}bytes/hspsyn01", foreign.len()),
+    ] {
+        assert!(line.contains(expected), "{line} lacks {expected}");
+    }
+    // The recovery: this device's configuration replaces the object.
+    let operation = crate::configuration_sync::reserve(&a.owner).unwrap();
+    let replaced = crate::configuration_sync::replace_cloud(a.owner.clone(), operation.clone())
+        .await
+        .unwrap();
+    let replaced: serde_json::Value = serde_json::from_str(&replaced).unwrap();
+    assert_eq!(replaced["phase"], "committed", "{replaced}");
+    assert_eq!(replaced["commits"], 1);
+    assert_eq!(
+        host_note(&host_a),
+        "kept through the replace",
+        "nothing local changed"
+    );
+    let log = crate::run_log::export();
+    assert!(
+        log.contains(&format!(
+            "replaced_unreadable_object object={}bytes/hspsyn01 units=",
+            foreign.len()
+        )),
+        "{log}"
+    );
+    let (etag, published) = state.store.lock().unwrap().clone().unwrap();
+    assert_ne!(etag, "foreign");
+    assert_ne!(published, foreign, "the object was replaced");
+    crate::configuration_sync::close(a.owner.clone())
+        .await
+        .unwrap();
+    // The other device reads the replaced object and merges against it.
+    unlock(&path_b).await;
+    add_host("B host", "b-endpoint.invalid");
+    save_settings(&root);
+    let mut b = open_device().await;
+    let merged = sync_round_toward(&mut b, "remote").await.unwrap();
+    assert_eq!(merged["phase"], "committed", "{merged}");
+    // A first contact that holds a host of its own asks for a whole
+    // direction (the existing rule); "remote" adopts the replaced object.
+    let names: Vec<String> = host_names().keys().cloned().collect();
+    assert_eq!(names, ["A host"], "B read the replaced object: {names:?}");
+    crate::configuration_sync::close(b.owner.clone())
+        .await
+        .unwrap();
+    // A truncated object and a server error page in place of the object.
+    unlock(&path_a).await;
+    let mut a = open_device().await;
+    let mut truncated = published.clone();
+    truncated.truncate(60);
+    *state.store.lock().unwrap() = Some(("cut".into(), truncated.clone()));
+    let failed = sync_round(&mut a).await.unwrap_err();
+    assert!(failed.contains("云端同步对象为空或不完整"), "{failed}");
+    let view = status(&a.owner);
+    assert_eq!(view["detail"]["reason"], "envelope.short", "{view}");
+    assert_eq!(view["detail"]["object_kind"], "truncated");
+    assert_eq!(view["detail"]["object_bytes"], 60);
+    let operation = crate::configuration_sync::reserve(&a.owner).unwrap();
+    let replaced = crate::configuration_sync::replace_cloud(a.owner.clone(), operation.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&replaced).unwrap()["phase"],
+        "committed"
+    );
+    let page = b"<!DOCTYPE html><html><head><title>507 Insufficient Storage</title></head><body><h1>507 Insufficient Storage</h1></body></html>".to_vec();
+    *state.store.lock().unwrap() = Some(("page".into(), page.clone()));
+    let failed = sync_round(&mut a).await.unwrap_err();
+    assert!(failed.contains("不是 HSPTerm 同步对象"), "{failed}");
+    let view = status(&a.owner);
+    assert_eq!(view["detail"]["reason"], "envelope.header", "{view}");
+    assert_eq!(view["detail"]["object_kind"], "html");
+    let operation = crate::configuration_sync::reserve(&a.owner).unwrap();
+    let replaced = crate::configuration_sync::replace_cloud(a.owner.clone(), operation.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&replaced).unwrap()["phase"],
+        "committed"
+    );
+    // A readable object is never replaced: the same operation hands back the
+    // ordinary review of a merge.
+    let operation = crate::configuration_sync::reserve(&a.owner).unwrap();
+    let review = crate::configuration_sync::replace_cloud(a.owner.clone(), operation.clone())
+        .await
+        .unwrap();
+    let review: serde_json::Value = serde_json::from_str(&review).unwrap();
+    assert_eq!(review["phase"], "review", "{review}");
+    assert_eq!(review["review"]["uploads"], false, "{review}");
+    assert_eq!(host_note(&host_a), "kept through the replace");
+    crate::configuration_sync::close(a.owner.clone())
+        .await
+        .unwrap();
+}
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+/// The last `configuration_sync` failure line of the run log.
+fn failure_line() -> String {
+    crate::run_log::export()
+        .lines()
+        .rev()
+        .find(|line| line.contains("configuration_sync") && line.contains("status="))
+        .unwrap_or_default()
+        .to_owned()
+}

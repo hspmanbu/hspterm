@@ -127,6 +127,40 @@ fn backup_error(error: BackupError) -> SyncError {
         _ => SyncError::References,
     }
 }
+/// `Invalid` with the fixed reason word of the failing check. Every site that
+/// rejects data names its check, so the run log of a "password or data version
+/// mismatch" says WHICH check rejected: a wrong password is `envelope.aead`,
+/// a genuine format error is `validate.*`/`decode.*`, never an unnamed
+/// blanket.
+fn invalid(reason: &'static str) -> SyncError {
+    diag::set(|notes| notes.reason = Some(reason));
+    SyncError::Invalid
+}
+/// `NewerDataset` with its fixed reason word: the data is intact and this
+/// version simply has no entry for something a NEWER HSPTerm wrote (see
+/// [`SyncError::NewerDataset`]).
+fn newer_dataset(reason: &'static str) -> SyncError {
+    diag::set(|notes| notes.reason = Some(reason));
+    SyncError::NewerDataset
+}
+/// Why a structured record failed to decode. A field this version has no
+/// entry for means a newer HSPTerm wrote the record (`deny_unknown_fields`
+/// makes that unreadable rather than guessed): `unknown` is reported, as
+/// `NewerDataset`. Anything else is corruption: `shape`, as `Invalid`. The
+/// plaintext was authenticated before it was parsed, so an unknown field is a
+/// writer's shape, never random damage.
+fn decode_reason(
+    error: &serde_json::Error,
+    unknown: &'static str,
+    shape: &'static str,
+) -> SyncError {
+    // serde spells the rejected key: "unknown field `x`, expected one of ...".
+    if error.to_string().contains("unknown field `") {
+        newer_dataset(unknown)
+    } else {
+        invalid(shape)
+    }
+}
 
 /// Physical time first; a logical tie-breaker survives a clock moving backward.
 /// These are mutation times, not synchronization completion times. The caller
@@ -158,7 +192,7 @@ impl Stamp {
     }
     fn validate(&self, now: u64) -> Result<()> {
         if !opaque(&self.actor) || self.unix_ms == 0 || self.logical == u64::MAX {
-            return Err(SyncError::Invalid);
+            return Err(invalid("validate.stamp"));
         }
         if self.unix_ms > now.saturating_add(MAX_SKEW_MS) {
             return Err(SyncError::Clock);
@@ -385,7 +419,7 @@ impl Document {
     }
     pub fn empty(collection: &str) -> Result<Self> {
         if !opaque(collection) {
-            return Err(SyncError::Invalid);
+            return Err(invalid("empty.collection"));
         }
         Ok(Self {
             version: 1,
@@ -397,12 +431,25 @@ impl Document {
     pub fn collection(&self) -> &str {
         &self.collection
     }
+    /// Units of the document (live and tombstoned alike); diagnostics only.
+    pub fn items(&self) -> usize {
+        self.items.len()
+    }
     fn by_id(&self) -> BTreeMap<&str, &Item> {
         self.items.iter().map(|i| (i.id.as_str(), i)).collect()
     }
     fn validate(&self, now: u64) -> Result<()> {
-        if !matches!(self.version, 1 | 2) || !opaque(&self.collection) {
-            return Err(SyncError::Invalid);
+        // A document version above this reader's is a NEWER HSPTerm's shape
+        // (the way an unknown unit is): intact, unreadable here, an upgrade
+        // away — never a password or corruption report.
+        if self.version > 2 {
+            return Err(newer_dataset("validate.version"));
+        }
+        if self.version == 0 {
+            return Err(invalid("validate.version"));
+        }
+        if !opaque(&self.collection) {
+            return Err(invalid("validate.collection"));
         }
         self.validate_snapshots(now)?;
         if self.items.len() > MAX_ITEMS {
@@ -412,7 +459,7 @@ impl Document {
         let mut prior: Option<&str> = None;
         for item in &self.items {
             if prior.is_some_and(|id| id >= item.id.as_str()) {
-                return Err(SyncError::Invalid);
+                return Err(invalid("validate.order"));
             }
             if !projection::allowed_id(&item.id) {
                 // The authenticated plaintext parsed and the ids are ordered:
@@ -437,7 +484,7 @@ impl Document {
                 item.id.as_str(),
                 super::HISTORY | "group-default" | "catalog-order"
             ) {
-                return Err(SyncError::Invalid);
+                return Err(invalid("validate.required_unit"));
             }
         }
         // An empty document is only an unpublished baseline. Any nonempty
@@ -459,7 +506,7 @@ impl Document {
     fn encode(&self, now: u64) -> Result<Zeroizing<Vec<u8>>> {
         self.validate(now)?;
         let bytes = Zeroizing::new(
-            serde_json::to_vec(&self.serializable()).map_err(|_| SyncError::Invalid)?,
+            serde_json::to_vec(&self.serializable()).map_err(|_| invalid("encode.document"))?,
         );
         if bytes.len() > MAX_PLAIN {
             return Err(SyncError::Capacity);
@@ -471,10 +518,10 @@ impl Document {
             return Err(SyncError::Capacity);
         }
         let document = serde_json::from_slice::<WireDocument>(bytes)
-            .map_err(|_| SyncError::Invalid)?
+            .map_err(|e| decode_reason(&e, "decode.unknown_field", "decode.shape"))?
             .into_document();
         if document.collection != collection {
-            return Err(SyncError::Invalid);
+            return Err(invalid("decode.collection"));
         }
         document.validate(now)?;
         Ok(document)
@@ -625,7 +672,7 @@ impl Document {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let merged = crate::command_history::merge_sync_payload(local, cloud)
-                .map_err(|_| SyncError::Invalid)?;
+                .map_err(|_| invalid("adopt.history"))?;
             if merged.as_slice() != cloud {
                 let stamp = Stamp::next(
                     self.items
@@ -686,7 +733,7 @@ impl Document {
         remote.validate(now)?;
         base.validate(now)?;
         if self.collection != remote.collection || base.collection != self.collection {
-            return Err(SyncError::Invalid);
+            return Err(invalid("merge.collection"));
         }
         let a = self.by_id();
         let b = remote.by_id();
@@ -704,7 +751,7 @@ impl Document {
                 let x = projection::history(a)?;
                 let y = projection::history(b)?;
                 let merged = crate::command_history::merge_sync_payload(x, y)
-                    .map_err(|_| SyncError::Invalid)?;
+                    .map_err(|_| invalid("merge.history"))?;
                 let mut item = if a.stamp >= b.stamp {
                     a.clone()
                 } else {
@@ -732,7 +779,7 @@ impl Document {
                     .chain(right)
                     .map(|i| &i.stamp)
                     .max()
-                    .ok_or(SyncError::Invalid)?
+                    .ok_or_else(|| invalid("merge.bookmarks_stamp"))?
                     .clone();
                 Item {
                     id: id.into(),
@@ -771,7 +818,7 @@ impl Document {
                     .chain(right)
                     .map(|i| &i.stamp)
                     .max()
-                    .ok_or(SyncError::Invalid)?
+                    .ok_or_else(|| invalid("merge.quick_commands_stamp"))?
                     .clone();
                 Item {
                     id: id.into(),
@@ -782,7 +829,11 @@ impl Document {
                 match (left, right) {
                     (Some(a), Some(b)) => {
                         if a.stamp == b.stamp && a.value != b.value {
-                            return Err(SyncError::Invalid);
+                            // Equal stamps with different content: the same
+                            // mutation time claims two forms. No reader can
+                            // pick one, so it is rejected as the equivocation
+                            // it is (never resolved by id order).
+                            return Err(invalid("merge.equal_stamp"));
                         }
                         if a.value == b.value {
                             // Converged identical content keeps the later
@@ -880,7 +931,7 @@ impl Document {
     /// identifier, migrating the dataset without deleting any archive.
     fn rekey(&self, collection: &str) -> Result<Self> {
         if !opaque(collection) || !opaque(&self.collection) {
-            return Err(SyncError::Invalid);
+            return Err(invalid("rekey.collection"));
         }
         Ok(Self {
             version: 1,
@@ -919,7 +970,7 @@ impl EntityTag {
                 .iter()
                 .all(|b| *b == 0x21 || (0x23..=0x7e).contains(b) || *b >= 0x80)
         {
-            return Err(SyncError::Invalid);
+            return Err(invalid("etag.parse"));
         }
         Ok(Self(value.into()))
     }
@@ -973,7 +1024,7 @@ impl EntityTag {
             None => (rest, None),
         };
         if !opaque_hex(digest, 64) || modified.is_some_and(|value| !valid_last_modified(value)) {
-            return Err(SyncError::Invalid);
+            return Err(invalid("etag.content_validator"));
         }
         Ok(Self(stored.into()))
     }
@@ -1234,16 +1285,51 @@ impl Baseline {
         let (_, journal) = journal::load(vault, now)?;
         let (actor, etag, document) = match &prior {
             Some(bytes) => {
-                let ledger: Ledger =
-                    serde_json::from_slice(slice(bytes)).map_err(|_| SyncError::Invalid)?;
-                if ledger.version != 1
-                    || !opaque(&ledger.actor)
-                    || ledger.document.collection != collection
-                {
-                    return Err(SyncError::Invalid);
+                let ledger: Ledger = serde_json::from_slice(slice(bytes)).map_err(|e| {
+                    let error = decode_reason(&e, "ledger.unknown_field", "ledger.shape");
+                    diag::set(|notes| {
+                        notes.ledger = Some(true);
+                        notes.first_contact = Some(false);
+                    });
+                    error
+                })?;
+                // A ledger version above this reader's was left by a NEWER
+                // HSPTerm (a downgrade): intact, unreadable here.
+                let rejected = if ledger.version > 1 {
+                    Some(newer_dataset("ledger.version"))
+                } else if ledger.version == 0 {
+                    Some(invalid("ledger.version"))
+                } else if !opaque(&ledger.actor) {
+                    Some(invalid("ledger.actor"))
+                } else {
+                    None
+                };
+                if let Some(error) = rejected {
+                    diag::set(|notes| {
+                        notes.ledger = Some(true);
+                        notes.first_contact = Some(false);
+                    });
+                    return Err(error);
+                }
+                if ledger.document.collection != collection {
+                    // The acknowledged dataset is another collection than the
+                    // target's: a target switch that never completed, never a
+                    // password problem.
+                    diag::set(|notes| {
+                        notes.ledger = Some(true);
+                        notes.first_contact = Some(false);
+                    });
+                    return Err(invalid("ledger.collection"));
                 }
                 let document = ledger.document.into_document();
-                document.validate(now)?;
+                if let Err(error) = document.validate(now) {
+                    diag::set(|notes| {
+                        notes.ledger = Some(true);
+                        notes.ledger_items = Some(document.items.len());
+                        notes.first_contact = Some(false);
+                    });
+                    return Err(error);
+                }
                 (ledger.actor, ledger.etag, document)
             }
             None => (

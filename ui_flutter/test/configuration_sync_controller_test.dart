@@ -41,6 +41,8 @@ class _Gateway implements ConfigurationSyncGateway {
   int sourceChangedFailures = 0;
   int remoteChangedFailures = 0;
   int newerDatasetFailures = 0;
+  int replaces = 0, replaceFailures = 0, replaceReviews = 0;
+  Map<String, dynamic>? failureDetail;
   String? error;
   bool risky = false,
       eligible = true,
@@ -60,6 +62,8 @@ class _Gateway implements ConfigurationSyncGateway {
     'operation': operation.isEmpty ? null : operation,
     'phase': phase,
     'error': phase == 'cancelled' ? 'cancelled' : error,
+    // The native status keeps the structured reason with a failed state only.
+    if (phase == 'failed' && failureDetail != null) 'detail': failureDetail,
     'commits': commits,
     'configuration_updates': updates,
     'remote_published': false,
@@ -145,6 +149,40 @@ class _Gateway implements ConfigurationSyncGateway {
     publish('reading');
     await prepareGate?.future;
     if (phase != 'cancelled') publish(references ? 'references' : 'review');
+    return snapshot();
+  }
+
+  /// Mirrors the native `replace_configuration_sync_cloud`: a typed failure
+  /// ends the operation failed (with its structured detail) and the RPC
+  /// carries the public summary; a readable object hands back the ordinary
+  /// review instead of replacing anything.
+  @override
+  Future<String> replaceCloud(String owner, String operation) async {
+    replaces++;
+    if (replaceFailures > 0) {
+      replaceFailures--;
+      error = 'data';
+      failureDetail = {
+        'stage': 'replace.accept',
+        'reason': 'envelope.header',
+        'error': 'SyncError::Invalid',
+        'object_bytes': 118,
+        'object_kind': 'html',
+      };
+      publish('failed');
+      throw const ConfigurationSyncPublicFailure(
+        '云端地址上的内容不是 HSPTerm 同步对象（已损坏或被其他内容替换），未修改本机配置；可用本机配置覆盖云端',
+      );
+    }
+    if (replaceReviews > 0) {
+      replaceReviews--;
+      error = null;
+      publish(references ? 'references' : 'review');
+      return snapshot();
+    }
+    error = null;
+    commits++;
+    publish('committed');
     return snapshot();
   }
 
@@ -430,6 +468,10 @@ void main() {
       final gateway = _Gateway()..checkInterval = 1;
       final controller = ConfigurationSyncController(gateway: gateway);
       await controller.start();
+      // The device-local interval loads after `start()` returns (unawaited in
+      // its finally); one pump flushes that microtask before the timer is
+      // asserted and the fake clock starts advancing.
+      await tester.pump();
       expect(controller.checkIntervalMinutes, 1);
       await tester.pump(const Duration(minutes: 1));
       expect(gateway.reserves, 1);
@@ -1007,6 +1049,8 @@ void main() {
       final gateway = _Gateway()..checkInterval = 1;
       final controller = ConfigurationSyncController(gateway: gateway);
       await controller.start();
+      // See above: the interval load is a microtask after `start()`.
+      await tester.pump();
       expect(controller.checkIntervalMinutes, 1);
       expect(controller.checkTimerArmed, isTrue);
       await tester.pump(const Duration(minutes: 1));
@@ -1049,6 +1093,292 @@ void main() {
       gateway.publish('committed');
       await tester.pump();
       expect(refreshes, 1);
+      await drainAsync(tester, controller.shutdown());
+      controller.dispose();
+    },
+  );
+
+  test('the failure detail carries the reason and the object class as the run-log words', () {
+    final value = jsonDecode(_Gateway().snapshot()) as Map<String, dynamic>;
+    value['phase'] = 'failed';
+    value['error'] = 'first_read_decrypt';
+    // Unknown detail fields (diverged units, http diagnostics) are ignored;
+    // the reason and the object as read surface with the same words as the
+    // run-log line.
+    value['detail'] = {
+      'stage': 'prepare.accept',
+      'reason': 'envelope.legacy_aead',
+      'error': 'FirstReadMismatch',
+      'diverged': [],
+      'first_contact': true,
+      'object_bytes': 3225,
+      'object_kind': 'hspsyn01',
+    };
+    final state = ConfigurationSyncState(value);
+    expect(
+      state.detail?.summary,
+      'reason=envelope.legacy_aead object=3225bytes/hspsyn01',
+    );
+    // The typed label keeps its own text: the detail only adds context.
+    expect(syncFailureLabel(state), contains('无法读取云端配置'));
+    // Nothing to show without a reason or an object class.
+    value['detail'] = {
+      'stage': 'prepare.read',
+      'http': {'method': 'GET'},
+    };
+    expect(ConfigurationSyncState(value).detail?.summary, isNull);
+    // Either word alone is shown; a class without a size reads as 0 bytes.
+    value['detail'] = {'reason': 'envelope.short'};
+    expect(
+      ConfigurationSyncState(value).detail?.summary,
+      'reason=envelope.short',
+    );
+    value['detail'] = {'object_kind': 'empty'};
+    expect(
+      ConfigurationSyncState(value).detail?.summary,
+      'object=0bytes/empty',
+    );
+    value['detail'] = null;
+    expect(ConfigurationSyncState(value).detail, isNull);
+    value['detail'] = {'reason': ''};
+    expect(() => ConfigurationSyncState(value), throwsFormatException);
+    value['detail'] = {'object_bytes': -1};
+    expect(() => ConfigurationSyncState(value), throwsFormatException);
+  });
+  testWidgets(
+    'replace cloud runs the RPC on a fresh reservation from the unreadable state and reports the commit',
+    (tester) async {
+      final gateway = _Gateway()..error = 'data';
+      final controller = ConfigurationSyncController(gateway: gateway);
+      await controller.start();
+      gateway.publish('failed');
+      // Usable in the "无法读取云端配置" state it is the recovery for.
+      expect(controller.canReplaceCloud, isTrue);
+      await controller.replaceCloud();
+      expect(gateway.replaces, 1);
+      expect(gateway.reserves, 1);
+      // Never the ordinary prepare/confirm pair: the native operation reads
+      // and replaces under its own verified read.
+      expect(gateway.prepares, 0);
+      expect(gateway.confirms, 0);
+      expect(controller.state?.phase, 'committed');
+      expect(controller.error, isNull);
+      expect(controller.replaceOutcome?.failed, isFalse);
+      expect(controller.replaceOutcome?.message, '已用本机配置覆盖云端。');
+      await drainAsync(tester, controller.shutdown());
+      controller.dispose();
+    },
+  );
+  testWidgets(
+    'a failed replacement keeps the RPC public summary as its outcome over the typed label',
+    (tester) async {
+      final gateway = _Gateway()
+        ..error = 'data'
+        ..replaceFailures = 1;
+      final controller = ConfigurationSyncController(gateway: gateway);
+      await controller.start();
+      gateway.publish('failed');
+      await controller.replaceCloud();
+      expect(gateway.replaces, 1);
+      expect(controller.state?.phase, 'failed');
+      expect(controller.state?.error, 'data');
+      expect(
+        controller.state?.detail?.summary,
+        'reason=envelope.header object=118bytes/html',
+      );
+      // The outcome is the RPC's own public words, not a generic notice; the
+      // typed failure keeps the request-level notice empty.
+      expect(controller.replaceOutcome?.failed, isTrue);
+      expect(
+        controller.replaceOutcome?.message,
+        '云端地址上的内容不是 HSPTerm 同步对象（已损坏或被其他内容替换），未修改本机配置；可用本机配置覆盖云端',
+      );
+      expect(controller.error, isNull);
+      // The next action supersedes the result line.
+      await controller.refreshHistory();
+      expect(controller.replaceOutcome, isNull);
+      await drainAsync(tester, controller.shutdown());
+      controller.dispose();
+    },
+  );
+  testWidgets(
+    'a readable cloud object is never replaced: the ordinary review proceeds instead',
+    (tester) async {
+      final gateway = _Gateway()..replaceReviews = 1;
+      final controller = ConfigurationSyncController(gateway: gateway);
+      await controller.start();
+      await controller.replaceCloud();
+      expect(gateway.replaces, 1);
+      // A safe candidate merges silently, exactly as after a manual sync.
+      expect(gateway.confirms, 1);
+      expect(controller.state?.phase, 'committed');
+      expect(controller.replaceOutcome?.failed, isFalse);
+      expect(controller.replaceOutcome?.message, '云端对象可以读取，未替换；已按正常同步合并。');
+      // A consent-needing candidate stays for the user's choice.
+      gateway
+        ..replaceReviews = 1
+        ..diverged.add('host-${'a' * 32}');
+      await controller.replaceCloud();
+      expect(gateway.replaces, 2);
+      expect(gateway.confirms, 1);
+      expect(controller.state?.phase, 'review');
+      expect(controller.state?.review?.needsDirection, isTrue);
+      expect(controller.replaceOutcome?.message, '云端对象可以读取，未替换；请审阅本次同步变化。');
+      await drainAsync(tester, controller.shutdown());
+      controller.dispose();
+    },
+  );
+  testWidgets(
+    'without a configured target, or during an active exchange, nothing is reserved or replaced',
+    (tester) async {
+      final gateway = _Gateway()..eligible = false;
+      final controller = ConfigurationSyncController(gateway: gateway);
+      await controller.start();
+      expect(controller.canReplaceCloud, isFalse);
+      await controller.replaceCloud();
+      expect(gateway.reserves, 0);
+      expect(gateway.replaces, 0);
+      gateway
+        ..eligible = true
+        ..prepareGate = Completer<void>();
+      gateway.publish('idle');
+      final work = controller.synchronize();
+      await tester.pump();
+      expect(controller.state?.active, isTrue);
+      expect(controller.canReplaceCloud, isFalse);
+      await controller.replaceCloud();
+      expect(gateway.reserves, 1);
+      expect(gateway.replaces, 0);
+      gateway.prepareGate!.complete();
+      await work;
+      expect(controller.canReplaceCloud, isTrue);
+      await drainAsync(tester, controller.shutdown());
+      controller.dispose();
+    },
+  );
+  testWidgets(
+    'the replacement is offered only for a configured target; the strong warning precedes the RPC and the result follows it',
+    (tester) async {
+      final gateway = _Gateway()..eligible = false;
+      final controller = ConfigurationSyncController(gateway: gateway);
+      await controller.start();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ConfigurationSyncRuntimePanel(controller: controller),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final button = find.byKey(
+        const ValueKey('configuration-sync-replace-cloud'),
+      );
+      // No target configured: the action is not offered at all.
+      expect(button, findsNothing);
+      gateway
+        ..eligible = true
+        ..error = 'data';
+      gateway.publish('failed');
+      await tester.pump();
+      expect(button, findsOneWidget);
+      // Usable in the "无法读取云端配置" state.
+      expect(tester.widget<OutlinedButton>(button).onPressed, isNotNull);
+      expect(find.textContaining('同步密码或数据版本不匹配'), findsOneWidget);
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(find.text('用本机配置覆盖云端？'), findsOneWidget);
+      expect(
+        find.textContaining('云端现有内容将被本机配置替换；其他设备之后会按各自的待发布变更合并'),
+        findsOneWidget,
+      );
+      // Cancel is local: no reservation, no RPC.
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(gateway.reserves, 0);
+      expect(gateway.replaces, 0);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('configuration-sync-replace-cloud-confirm')),
+      );
+      await tester.pumpAndSettle();
+      expect(gateway.reserves, 1);
+      expect(gateway.replaces, 1);
+      expect(controller.state?.phase, 'committed');
+      expect(
+        find.byKey(const ValueKey('configuration-sync-replace-result')),
+        findsOneWidget,
+      );
+      expect(find.text('已用本机配置覆盖云端。'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await drainAsync(tester, controller.shutdown());
+      controller.dispose();
+    },
+  );
+  testWidgets(
+    'a failed replacement shows the RPC summary under the unchanged typed label; the detail words appear once, in the panel',
+    (tester) async {
+      final gateway = _Gateway()
+        ..error = 'data'
+        ..failureDetail = {
+          'stage': 'prepare.accept',
+          'reason': 'envelope.legacy_aead',
+          'object_bytes': 3225,
+          'object_kind': 'hspsyn01',
+        };
+      final controller = ConfigurationSyncController(gateway: gateway);
+      await controller.start();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Column(
+              children: [
+                ConfigurationSyncBanner(controller: controller),
+                SingleChildScrollView(
+                  child: ConfigurationSyncRuntimePanel(controller: controller),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      gateway.publish('failed');
+      await tester.pump();
+      // The 'data' label keeps its original text in the banner and the panel.
+      expect(find.textContaining('同步密码或数据版本不匹配'), findsNWidgets(2));
+      // The reason/object words are visible once (the panel), never repeated
+      // in the banner.
+      expect(
+        find.text('诊断：reason=envelope.legacy_aead object=3225bytes/hspsyn01'),
+        findsOneWidget,
+      );
+      final button = find.byKey(
+        const ValueKey('configuration-sync-replace-cloud'),
+      );
+      // The fake fails on purpose: the typed state and the RPC summary.
+      gateway.replaceFailures = 1;
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('configuration-sync-replace-cloud-confirm')),
+      );
+      await tester.pump();
+      expect(controller.state?.phase, 'failed');
+      await tester.pumpAndSettle();
+      expect(gateway.replaces, 1);
+      expect(find.textContaining('同步密码或数据版本不匹配'), findsOneWidget);
+      expect(
+        find.text('诊断：reason=envelope.header object=118bytes/html'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('云端地址上的内容不是 HSPTerm 同步对象'), findsOneWidget);
+      // No generic request-level notice over the typed failure.
+      expect(find.textContaining('同步未完成，请检查连接或同步设置'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
       await drainAsync(tester, controller.shutdown());
       controller.dispose();
     },

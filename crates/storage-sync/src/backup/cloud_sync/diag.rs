@@ -55,10 +55,77 @@ pub struct Notes {
     pub journal_pending: Option<usize>,
     /// A named inner error (variant name only, never its payload).
     pub inner: Option<&'static str>,
+    /// The stored cloud object as it was read, before any decryption: its
+    /// size in bytes and what its first bytes look like (`hspsyn01`, `empty`,
+    /// `truncated`, `html`, `json`, `text`, `other`). Tells a damaged or
+    /// replaced object from a wrong password; never an address, ETag or
+    /// content.
+    pub object_bytes: Option<usize>,
+    pub object_kind: Option<&'static str>,
 }
 
 /// At most this many diverged units are listed; the counts stay exact.
 pub const MAX_LISTED: usize = 12;
+
+/// What the first bytes of a stored object look like. Only fixed words: the
+/// HSPTerm magic (whole, or truncated below one sealed block), nothing at
+/// all, an HTML page (a server's error page stored in place of the object),
+/// JSON, other text, or anything else. Independent of the failure reason:
+/// a short JSON body is `json` with `envelope.short`.
+pub fn object_kind(bytes: &[u8]) -> &'static str {
+    const MAGIC: &[u8; 8] = b"HSPSYN01";
+    if bytes.is_empty() {
+        return "empty";
+    }
+    if bytes.starts_with(MAGIC) {
+        // Shorter than one sealed block: a truncated HSPTerm object.
+        return if bytes.len() < 76 + 16 {
+            "truncated"
+        } else {
+            "hspsyn01"
+        };
+    }
+    let head: Vec<u8> = bytes
+        .iter()
+        .take(64)
+        .map(|b| b.to_ascii_lowercase())
+        .collect();
+    let head: &[u8] = &head;
+    let trimmed: &[u8] = {
+        let mut start = 0;
+        while start < head.len() && (head[start] as char).is_whitespace() {
+            start += 1;
+        }
+        &head[start..]
+    };
+    if trimmed.starts_with(b"<!doctype")
+        || trimmed.starts_with(b"<html")
+        || trimmed.starts_with(b"<?xml")
+    {
+        return "html";
+    }
+    if trimmed.starts_with(b"{") || trimmed.starts_with(b"[") {
+        return "json";
+    }
+    if bytes
+        .iter()
+        .take(256)
+        .all(|b| *b == 0x09 || *b == 0x0a || *b == 0x0d || (0x20..0x7f).contains(b))
+    {
+        return "text";
+    }
+    "other"
+}
+
+/// Record the stored object as read (size and byte-shape class) on the
+/// current note, for the failure detail of the decrypt that follows.
+pub fn object(bytes: &[u8]) {
+    let (len, kind) = (bytes.len(), object_kind(bytes));
+    set(|notes| {
+        notes.object_bytes = Some(len);
+        notes.object_kind = Some(kind);
+    });
+}
 
 thread_local! {
     static NOTES: RefCell<Option<Notes>> = const { RefCell::new(None) };

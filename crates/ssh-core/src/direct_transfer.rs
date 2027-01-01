@@ -8,7 +8,10 @@ use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashSet,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 pub(crate) mod auth;
 mod connector;
@@ -272,7 +275,7 @@ impl DirectRoute {
         self.operations.wait().await;
     }
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn stage(
+    pub async fn stage(
         &self,
         source: &str,
         staged: &str,
@@ -282,42 +285,10 @@ impl DirectRoute {
         target_sftp: &crate::SftpSession,
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<(), crate::SshError> {
-        use crate::SftpOpenFlags;
-        use tokio::io::AsyncWriteExt;
         if stop.is_cancelled() {
             return Err(DirectPreparationError::Unconfirmed.into());
         }
-        let mut file = target_sftp
-            .open_with_flags_and_attributes(
-                staged,
-                SftpOpenFlags::WRITE | SftpOpenFlags::CREATE | SftpOpenFlags::EXCLUDE,
-                russh_sftp::protocol::FileAttributes {
-                    permissions: Some(0o600),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        let marker = async {
-            let attrs = file.metadata().await?;
-            if !attrs.is_regular()
-                || attrs.size != Some(0)
-                || attrs.permissions.is_none_or(|p| p & 0o777 != 0o600)
-            {
-                return Err(DirectPreparationError::Unconfirmed.into());
-            }
-            file.write_all(nonce).await?;
-            file.flush().await?;
-            Ok::<_, crate::SshError>(())
-        }
-        .await;
-        let closed = file.shutdown().await;
-        if closed.is_err() {
-            return Err(DirectPreparationError::Unconfirmed.into());
-        }
-        marker?;
-        if stop.is_cancelled() {
-            return Err(DirectPreparationError::Unconfirmed.into());
-        }
+        self.create_marker(staged, nonce, target_sftp, stop).await?;
         self.connector
             .stage_attempt_owned(
                 &self.target,
@@ -334,7 +305,7 @@ impl DirectRoute {
             )
             .await
     }
-    pub(crate) async fn inspect(
+    pub async fn inspect(
         &self,
         staged: &str,
         bytes: u64,
@@ -381,7 +352,259 @@ impl DirectRoute {
             )
             .await
     }
+    /// The marker half of [`stage`](Self::stage): the owning task durably
+    /// records Intent, then this creates the unique private 0600 file holding
+    /// only the 32-byte capability. No file body is requested here, so a batch
+    /// may create several markers before one exec streams them all.
+    pub async fn create_marker(
+        &self,
+        staged: &str,
+        nonce: &[u8; 32],
+        target_sftp: &crate::SftpSession,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), crate::SshError> {
+        use crate::SftpOpenFlags;
+        use tokio::io::AsyncWriteExt;
+        if stop.is_cancelled() {
+            return Err(DirectPreparationError::Unconfirmed.into());
+        }
+        let mut file = target_sftp
+            .open_with_flags_and_attributes(
+                staged,
+                SftpOpenFlags::WRITE | SftpOpenFlags::CREATE | SftpOpenFlags::EXCLUDE,
+                russh_sftp::protocol::FileAttributes {
+                    permissions: Some(0o600),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let marker = async {
+            let attrs = file.metadata().await?;
+            if !attrs.is_regular()
+                || attrs.size != Some(0)
+                || attrs.permissions.is_none_or(|p| p & 0o777 != 0o600)
+            {
+                return Err(DirectPreparationError::Unconfirmed.into());
+            }
+            file.write_all(nonce).await?;
+            file.flush().await?;
+            Ok::<_, crate::SshError>(())
+        }
+        .await;
+        let closed = file.shutdown().await;
+        if closed.is_err() {
+            return Err(DirectPreparationError::Unconfirmed.into());
+        }
+        marker?;
+        if stop.is_cancelled() {
+            return Err(DirectPreparationError::Unconfirmed.into());
+        }
+        Ok(())
+    }
+    /// One exec streams every already-marked entry between the two servers.
+    /// Progress is acknowledged per completed file while the exec runs. The
+    /// reply classifies each entry; the owning task still confirms every copied
+    /// marker through its own SFTP channel before publishing, and treats any
+    /// other outcome exactly like the single-file path.
+    pub async fn stage_batch(
+        &self,
+        entries: &[DirectBatchEntry<'_>],
+        stop: &tokio_util::sync::CancellationToken,
+        progress: impl AsyncFnMut(BatchProgress),
+    ) -> Result<DirectBatchReply, crate::SshError> {
+        if stop.is_cancelled() {
+            return Err(DirectPreparationError::Unconfirmed.into());
+        }
+        self.connector
+            .stage_batch_owned(
+                &self.target,
+                &self.username,
+                self.epoch,
+                entries,
+                stop.clone(),
+                Some(self.operations.clone()),
+                progress,
+            )
+            .await
+    }
 }
+
+/// One regular file of a direct batch: its source pathname on the original
+/// source server and the private marker the owning task already created.
+#[derive(Clone, Copy, Debug)]
+pub struct DirectBatchEntry<'a> {
+    pub source: &'a str,
+    pub staged: &'a str,
+    pub bytes: u64,
+    pub nonce: &'a [u8; 32],
+}
+/// Live progress of a batch exec, reported by the fixed sender from the
+/// receiver's acknowledgements. `File` means the receiver fsynced that marker
+/// and recorded its authenticated receipt; the owning task still confirms it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchProgress {
+    File { entry: usize, bytes: u64 },
+    Bytes { entry: usize, bytes: u64 },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchFileStatus {
+    /// The receiver acknowledged the complete authenticated file.
+    Copied,
+    /// The sender refused this source before any byte left the server, and no
+    /// later member could have claimed its marker.
+    Failed,
+    /// Bytes may have been written or the stream ended without a reply; only
+    /// the receipt inspect path may decide.
+    Unconfirmed,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchStatus {
+    Copied,
+    Failed,
+    Unconfirmed,
+    /// The fixed sender cannot run here; nothing was sent for any entry.
+    Unsupported,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectBatchReply {
+    version: u32,
+    pub status: BatchStatus,
+    pub files: Vec<BatchFile>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchFile {
+    pub status: BatchFileStatus,
+}
+/// Upper bound on one exec: the receiver's own member cap, and a base64
+/// payload well inside the Linux single-argument limit.
+pub(crate) const DIRECT_BATCH_MAX: usize = 64;
+const DIRECT_BATCH_PAYLOAD: usize = 100_000;
+/// Fixed batch request compiler and strict reply decoder.
+pub struct DirectBatch {
+    command: String,
+    agent_epoch: u64,
+}
+impl DirectBatch {
+    pub(crate) fn prepare(
+        target: &HostKey,
+        username: &str,
+        agent: &AgentStatus,
+        epoch: u64,
+        entries: &[DirectBatchEntry<'_>],
+    ) -> Result<Self, DirectPreparationError> {
+        let _qualified = DirectProbe::prepare(target, username, agent, epoch)?;
+        if entries.is_empty() || entries.len() > DIRECT_BATCH_MAX {
+            return Err(DirectPreparationError::InvalidTarget);
+        }
+        let mut sources = HashSet::new();
+        for entry in entries {
+            if entry.nonce.len() != 32
+                || !valid_write_paths(entry.source, entry.staged)
+                || !sources.insert(entry.source)
+            {
+                return Err(DirectPreparationError::InvalidTarget);
+            }
+        }
+        let endpoint = Endpoint {
+            version: 1,
+            address: &target.address,
+            port: target.port,
+            username,
+            fingerprint: &target.sha256,
+            algorithm: &target.algorithm,
+        };
+        let files: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "source": entry.source, "staged": entry.staged, "bytes": entry.bytes,
+                    "nonce": STANDARD.encode(entry.nonce),
+                })
+            })
+            .collect();
+        let payload = STANDARD.encode(
+            serde_json::to_vec(&serde_json::json!({
+                "endpoint": endpoint, "entries": files,
+                "receiver": format!("{}\n{}", include_str!("direct_transfer/receipt.py"), include_str!("direct_transfer/batch_receiver.py")),
+            }))
+            .map_err(|_| DirectPreparationError::InvalidTarget)?,
+        );
+        if payload.len() > DIRECT_BATCH_PAYLOAD {
+            return Err(DirectPreparationError::InvalidTarget);
+        }
+        let base = script();
+        let common = base
+            .split_once("\nif __name__ == '__main__':")
+            .ok_or(DirectPreparationError::InvalidReply)?
+            .0;
+        let script = format!(
+            "{}\n{}",
+            common,
+            include_str!("direct_transfer/batch_sender.py")
+        );
+        let command = format!(
+            "/usr/bin/python3 -I -S -c '{}' '{}'",
+            script.replace('\'', "'\\''"),
+            payload
+        );
+        Ok(Self {
+            command,
+            agent_epoch: epoch,
+        })
+    }
+    fn parse_progress(line: &[u8]) -> Option<BatchProgress> {
+        if let Some((entry, bytes)) = Self::progress_line(b"HSPTERM-B ", line) {
+            return Some(BatchProgress::File { entry, bytes });
+        }
+        Self::progress_line(b"HSPTERM-C ", line)
+            .map(|(entry, bytes)| BatchProgress::Bytes { entry, bytes })
+    }
+    fn progress_line(prefix: &[u8], line: &[u8]) -> Option<(usize, u64)> {
+        let rest = line.strip_prefix(prefix)?;
+        let split = rest.iter().position(|&b| b == b' ')?;
+        let (entry, bytes) = rest.split_at(split);
+        let bytes = bytes.strip_prefix(b" ")?;
+        let entry = std::str::from_utf8(entry).ok()?.parse().ok()?;
+        let bytes = std::str::from_utf8(bytes).ok()?.parse().ok()?;
+        Some((entry, bytes))
+    }
+    fn parse_reply(raw: &[u8], count: usize) -> Result<DirectBatchReply, DirectPreparationError> {
+        if raw.len() > LINE_REPLY_LIMIT {
+            return Err(DirectPreparationError::InvalidReply);
+        }
+        let reply: DirectBatchReply =
+            serde_json::from_slice(raw).map_err(|_| DirectPreparationError::InvalidReply)?;
+        if reply.version != 1 || reply.files.len() != count {
+            return Err(DirectPreparationError::InvalidReply);
+        }
+        let copied = reply
+            .files
+            .iter()
+            .filter(|f| f.status == BatchFileStatus::Copied)
+            .count();
+        let consistent = match reply.status {
+            BatchStatus::Copied => copied == count,
+            BatchStatus::Unsupported => reply
+                .files
+                .iter()
+                .all(|f| f.status == BatchFileStatus::Failed),
+            BatchStatus::Failed => reply
+                .files
+                .iter()
+                .all(|f| f.status == BatchFileStatus::Failed),
+            BatchStatus::Unconfirmed => true,
+        };
+        if !consistent {
+            return Err(DirectPreparationError::InvalidReply);
+        }
+        Ok(reply)
+    }
+}
+const LINE_REPLY_LIMIT: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]

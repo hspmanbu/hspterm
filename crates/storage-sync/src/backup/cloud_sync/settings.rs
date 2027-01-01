@@ -38,27 +38,32 @@ pub struct DriveTarget {
 }
 impl Target {
     fn checked(mut self) -> Result<Self> {
-        self.endpoint = webdav::checked_endpoint(&self.endpoint).map_err(|_| SyncError::Invalid)?;
-        if let Some(drive) = &self.drive
-            && (!drive_oauth::valid_client_id(&drive.client_id)
-                || !opaque(&drive.authorization_id)
-                || self.authenticate
-                || drive_files::DriveFiles::object_endpoint(&drive.file_id)
-                    .map_err(|_| SyncError::Invalid)?
-                    != self.endpoint)
-        {
-            return Err(SyncError::Invalid);
+        self.endpoint =
+            webdav::checked_endpoint(&self.endpoint).map_err(|_| invalid("target.endpoint"))?;
+        if let Some(drive) = &self.drive {
+            if !drive_oauth::valid_client_id(&drive.client_id) {
+                return Err(invalid("target.drive_client"));
+            }
+            if !opaque(&drive.authorization_id) || self.authenticate {
+                return Err(invalid("target.drive_binding"));
+            }
+            if drive_files::DriveFiles::object_endpoint(&drive.file_id)
+                .map_err(|_| invalid("target.drive_object"))?
+                != self.endpoint
+            {
+                return Err(invalid("target.drive_endpoint"));
+            }
         }
         if !opaque(&self.collection) || !(1..=300).contains(&self.timeout_seconds) {
-            return Err(SyncError::Invalid);
+            return Err(invalid("target.fields"));
         }
         if let Some(proxy) = &mut self.proxy {
-            webdav::checked_proxy(&proxy.address).map_err(|_| SyncError::Invalid)?;
+            webdav::checked_proxy(&proxy.address).map_err(|_| invalid("target.proxy"))?;
             proxy.address = reqwest::Url::parse(&proxy.address)
-                .map_err(|_| SyncError::Invalid)?
+                .map_err(|_| invalid("target.proxy"))?
                 .to_string();
             if proxy.address.len() > 4096 {
-                return Err(SyncError::Invalid);
+                return Err(invalid("target.proxy"));
             }
         }
         Ok(self)
@@ -204,20 +209,20 @@ fn checked_secrets(target: &Target, secret: &Secrets) -> Result<()> {
         || target.authenticate != secret.webdav.is_some()
         || target.proxy.as_ref().is_some_and(|p| p.authenticate) != secret.proxy.is_some()
     {
-        return Err(SyncError::Invalid);
+        return Err(invalid("secrets.binding"));
     }
     for credential in [&secret.webdav, &secret.proxy].into_iter().flatten() {
         if !webdav::valid_auth(&credential.username, &credential.password) {
-            return Err(SyncError::Invalid);
+            return Err(invalid("secrets.auth"));
         }
     }
     if let Some(proxy) = &target.proxy
-        && webdav::checked_proxy(&proxy.address).map_err(|_| SyncError::Invalid)?
+        && webdav::checked_proxy(&proxy.address).map_err(|_| invalid("target.proxy"))?
         && secret.proxy.as_ref().is_some_and(|c| {
             c.username.len() > 255 || c.password.is_empty() || c.password.len() > 255
         })
     {
-        return Err(SyncError::Invalid);
+        return Err(invalid("secrets.proxy_auth"));
     }
     Ok(())
 }
@@ -235,9 +240,10 @@ fn read_records(vault: &Vault) -> Result<Read> {
     let secret = vault.get_bounded(SECRET, SECRET_LIMIT)?;
     let target = match &config {
         Some(raw) => {
-            let stored: Stored = serde_json::from_slice(raw).map_err(|_| SyncError::Invalid)?;
+            let stored: Stored = serde_json::from_slice(raw)
+                .map_err(|e| decode_reason(&e, "settings.unknown_field", "settings.shape"))?;
             if stored.version != 1 {
-                return Err(SyncError::Invalid);
+                return Err(invalid("settings.version"));
             }
             Some(stored.target.checked()?)
         }
@@ -247,10 +253,10 @@ fn read_records(vault: &Vault) -> Result<Read> {
         .as_deref()
         .map(|b| serde_json::from_slice::<Secrets>(b))
         .transpose()
-        .map_err(|_| SyncError::Invalid)?
+        .map_err(|e| decode_reason(&e, "secrets.unknown_field", "secrets.shape"))?
         .unwrap_or_default();
     if target.is_none() && secret.is_some() {
-        return Err(SyncError::Invalid);
+        return Err(invalid("settings.orphan_secret"));
     }
     if let Some(target) = &target {
         checked_secrets(target, &secrets)?;
@@ -464,7 +470,7 @@ pub(super) fn archive(target: &Target) -> String {
 /// after which the next sync adopts and rewrites the cloud object in place.
 pub(in crate::backup) const COLLECTION_DERIVATION_LABEL: &[u8] = b"HSPTerm collection v2\0";
 pub(in crate::backup) fn derived_collection(root: &str, password: &[u8]) -> Result<String> {
-    let path = webdav::checked_root_path(root).map_err(|_| SyncError::Invalid)?;
+    let path = webdav::checked_root_path(root).map_err(|_| invalid("derive.root"))?;
     let mut hash = Sha256::new();
     hash.update(COLLECTION_DERIVATION_LABEL);
     hash.update(path.as_bytes());
@@ -559,10 +565,10 @@ fn save_inner(
         // derived; the effective password is the new one when replaced, else
         // the already-stored one the device can still decrypt with.
         if target.drive.is_some() {
-            return Err(SyncError::Invalid);
+            return Err(invalid("derive.drive_target"));
         }
-        if webdav::derive_object(root).map_err(|_| SyncError::Invalid)? != target.endpoint {
-            return Err(SyncError::Invalid);
+        if webdav::derive_object(root).map_err(|_| invalid("derive.object"))? != target.endpoint {
+            return Err(invalid("derive.endpoint_mismatch"));
         }
         let effective = proposed_password
             .as_ref()
@@ -593,10 +599,10 @@ fn save_inner(
     }
     if let Some(old) = &before.target {
         let old_origin = reqwest::Url::parse(&old.endpoint)
-            .map_err(|_| SyncError::Invalid)?
+            .map_err(|_| invalid("target.endpoint"))?
             .origin();
         let new_origin = reqwest::Url::parse(&target.endpoint)
-            .map_err(|_| SyncError::Invalid)?
+            .map_err(|_| invalid("target.endpoint"))?
             .origin();
         if target.authenticate
             && before.secrets.webdav.is_some()
@@ -640,10 +646,10 @@ fn save_inner(
             version: 1,
             target: target.clone(),
         })
-        .map_err(|_| SyncError::Invalid)?,
+        .map_err(|_| invalid("settings.encode"))?,
     );
     let secret =
-        Zeroizing::new(serde_json::to_vec(&before.secrets).map_err(|_| SyncError::Invalid)?);
+        Zeroizing::new(serde_json::to_vec(&before.secrets).map_err(|_| invalid("secrets.encode"))?);
     if config.len() > CONFIG_LIMIT || secret.len() > SECRET_LIMIT {
         return Err(SyncError::Capacity);
     }
@@ -663,7 +669,8 @@ fn save_inner(
         if let Some(raw) = &old_archive
             && ledger.is_some()
         {
-            let archived: Ledger = serde_json::from_slice(raw).map_err(|_| SyncError::Invalid)?;
+            let archived: Ledger = serde_json::from_slice(raw)
+                .map_err(|e| decode_reason(&e, "archive.unknown_field", "archive.shape"))?;
             if archived.version != 1
                 || archived.document.collection
                     != before
@@ -672,7 +679,7 @@ fn save_inner(
                         .expect("switch has original target")
                         .collection
             {
-                return Err(SyncError::Invalid);
+                return Err(invalid("archive.previous_target"));
             }
             archived.document.into_document().validate(now)?;
         }
@@ -683,9 +690,10 @@ fn save_inner(
             }
         }
         if let Some(raw) = &new_archive {
-            let archived: Ledger = serde_json::from_slice(raw).map_err(|_| SyncError::Invalid)?;
+            let archived: Ledger = serde_json::from_slice(raw)
+                .map_err(|e| decode_reason(&e, "archive.unknown_field", "archive.shape"))?;
             if archived.version != 1 || archived.document.collection != target.collection {
-                return Err(SyncError::Invalid);
+                return Err(invalid("archive.new_target"));
             }
         }
         journal_after = Some(journal::rebase_record(
@@ -795,7 +803,7 @@ impl ActiveTarget {
     }
     pub fn webdav(&self) -> Result<webdav::WebDav> {
         if self.target.drive.is_some() {
-            return Err(SyncError::Invalid);
+            return Err(invalid("target.drive_not_webdav"));
         }
         webdav::WebDav::new(
             &self.target.endpoint,
@@ -822,7 +830,7 @@ impl ActiveTarget {
                 }),
             self.target.timeout_seconds,
         )
-        .map_err(|_| SyncError::Invalid)
+        .map_err(|_| invalid("target.webdav_client"))
     }
     pub fn proxy(&self) -> Option<webdav::IndependentProxy> {
         self.target
@@ -892,7 +900,7 @@ pub fn capture(vault: &Vault, scope: &str, expected: &str) -> Result<ActiveTarge
     let target = value
         .target
         .filter(|t| t.enabled)
-        .ok_or(SyncError::Invalid)?;
+        .ok_or_else(|| invalid("target.disabled"))?;
     let (drive_account, account_checkpoint) = if let Some(drive) = &target.drive {
         let (account, raw) = crate::google_drive_account::capture_checkpoint(vault)?;
         let account = account.ok_or(SyncError::Authorization)?;

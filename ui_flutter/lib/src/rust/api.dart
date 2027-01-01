@@ -1983,6 +1983,22 @@ Future<String> prepareConfigurationSync({
   operation: operation,
 );
 
+/// Replace a cloud object this device cannot open with THIS device's
+/// configuration, after the UI warned that the cloud's current content is
+/// replaced (other devices merge their pending changes against it
+/// afterwards). Only an object that still does not open under this device's
+/// password and derivation is replaced; a readable one takes the ordinary
+/// review, a legacy identifier keeps its adoption and a newer dataset its
+/// upgrade. Nothing is applied locally; the publication is guarded by the
+/// validator of the bytes that were read.
+Future<String> replaceConfigurationSyncCloud({
+  required String owner,
+  required String operation,
+}) => RustLib.instance.api.crateApiReplaceConfigurationSyncCloud(
+  owner: owner,
+  operation: operation,
+);
+
 /// Restore one authenticated cloud snapshot as a new revision, after explicit
 /// UI confirmation. The original operation/target and final ETag remain bound.
 Future<String> prepareConfigurationSyncSnapshot({

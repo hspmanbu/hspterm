@@ -87,6 +87,10 @@ pub(crate) struct Detail {
     reads: Option<u8>,
     restamped: Option<usize>,
     http: Option<webdav::RequestDiag>,
+    /// The stored cloud object as read: size in bytes and byte-shape class
+    /// (`hspsyn01`, `empty`, `truncated`, `html`, ...), for a failed decrypt.
+    object_bytes: Option<usize>,
+    object_kind: Option<&'static str>,
 }
 fn word(parts: &mut Vec<String>, key: &str, value: impl std::fmt::Display) {
     parts.push(format!("{key}={value}"));
@@ -165,6 +169,15 @@ impl Detail {
         optional(&mut parts, "folds", self.folds);
         optional(&mut parts, "reads", self.reads);
         optional(&mut parts, "restamped", self.restamped);
+        if let Some(kind) = self.object_kind {
+            word(
+                &mut parts,
+                "object",
+                format!("{}bytes/{kind}", self.object_bytes.unwrap_or(0)),
+            );
+        } else {
+            optional(&mut parts, "object_bytes", self.object_bytes);
+        }
         if let Some(http) = &self.http {
             word(
                 &mut parts,
@@ -221,6 +234,8 @@ struct Progress {
     reads: Option<u8>,
     restamped: Option<usize>,
     http: Option<webdav::RequestDiag>,
+    /// The stored object as read for a replace: size and byte-shape class.
+    object: Option<(usize, &'static str)>,
 }
 impl Operation {
     fn at(&self, stage: &'static str) {
@@ -258,6 +273,8 @@ impl Operation {
             reads: progress.reads,
             restamped: progress.restamped,
             http: progress.http,
+            object_bytes: notes.object_bytes,
+            object_kind: notes.object_kind,
         }
     }
 }
@@ -1259,19 +1276,24 @@ async fn prepare_impl(id: String, operation: String, snapshot: Option<String>) -
     }
     // Keep the typed cause in the returned public summary as well; the old
     // blanket message hid password/collection mismatches, MKCOL failures and
-    // authentication errors that the status panel already knew about.
-    result.map_err(public_failure)
+    // authentication errors that the status panel already knew about. The
+    // structured reason of the failing check picks the `Invalid` wording.
+    result.map_err(|error| public_failure(error, op.detail().reason))
 }
 /// The public summary of a failed prepare: a NEW source-less error carrying
 /// one static literal, so the typed cause survives the FRB boundary without
 /// any inner payload. A newer dataset is named as such — never folded into
 /// the password/data-version mismatch the user cannot fix by re-entering a
-/// correct password.
-fn public_failure(error: anyhow::Error) -> anyhow::Error {
+/// correct password. The plain `Invalid` is split by the structured reason
+/// of the check that rejected (`reason` of the operation's detail): a wrong
+/// password or derivation, an unreadable local baseline, or damaged data —
+/// so the user is sent to the right setting instead of re-entering a correct
+/// password for a corrupt object.
+fn public_failure(error: anyhow::Error, reason: Option<&'static str>) -> anyhow::Error {
     if error.is::<FirstReadMismatch>() {
-        return anyhow::anyhow!(
-            "无法读取云端配置：同步密码不匹配、版本不支持或数据损坏，未修改本机配置"
-        );
+        // A first contact that cannot open the object: the same reason-based
+        // wording as an acknowledged device, never the blanket.
+        return anyhow::anyhow!(invalid_summary(reason));
     }
     if error.is::<LegacyCollectionDataset>() {
         return anyhow::anyhow!(
@@ -1279,9 +1301,7 @@ fn public_failure(error: anyhow::Error) -> anyhow::Error {
         );
     }
     match error.downcast_ref::<cloud::SyncError>() {
-        Some(cloud::SyncError::Invalid) => anyhow::anyhow!(
-            "无法读取云端配置：同步密码不匹配、版本不支持或数据损坏，未修改本机配置"
-        ),
+        Some(cloud::SyncError::Invalid) => anyhow::anyhow!(invalid_summary(reason)),
         Some(cloud::SyncError::NewerDataset) => {
             anyhow::anyhow!("云端数据由更新版本的 HSPTerm 写入；请升级本机后再同步")
         }
@@ -1297,6 +1317,33 @@ fn public_failure(error: anyhow::Error) -> anyhow::Error {
             }
             _ => anyhow::anyhow!("同步准备未完成；请查看同步状态后明确重试"),
         },
+    }
+}
+/// Which form of `Invalid` the user can act on, by the reason word the
+/// rejecting check recorded (see `cloud_sync::diag`). A reason this bridge
+/// does not know keeps the general summary.
+fn invalid_summary(reason: Option<&'static str>) -> &'static str {
+    const PASSWORD: &str = "无法读取云端配置：同步密码或派生标识与该数据集不一致，未修改本机配置；请核对两端同步密码与地址路径，或用本机配置覆盖云端";
+    const LOCAL_PASSWORD: &str =
+        "本机保存的同步密码无效（为空或过长），未修改本机配置；请重新保存同步目标";
+    const BASELINE: &str = "本机同步基线或变更记录无法读取，未修改本机配置；请导出运行日志后排查";
+    const DAMAGED: &str = "无法读取云端配置：数据格式损坏或版本不受支持，未修改本机配置";
+    const INCOMPLETE: &str = "云端同步对象为空或不完整（未完成的写入、被截断或服务器返回了错误页），未修改本机配置；可用本机配置覆盖云端";
+    const NOT_AN_OBJECT: &str = "云端地址上的内容不是 HSPTerm 同步对象（已损坏或被其他内容替换），未修改本机配置；可用本机配置覆盖云端";
+    const GENERAL: &str = "无法读取云端配置：同步密码不匹配、版本不支持或数据损坏，未修改本机配置";
+    match reason {
+        Some("envelope.aead" | "envelope.legacy_aead") => PASSWORD,
+        Some("envelope.password") => LOCAL_PASSWORD,
+        Some("envelope.short") => INCOMPLETE,
+        Some("envelope.shape" | "envelope.header") => NOT_AN_OBJECT,
+        Some(r)
+            if r.starts_with("ledger.") || r.starts_with("journal.") || r.starts_with("etag.") =>
+        {
+            BASELINE
+        }
+        Some(r) if r.starts_with("envelope.") => DAMAGED,
+        Some(_) => DAMAGED,
+        None => GENERAL,
     }
 }
 
@@ -1499,6 +1546,160 @@ pub(crate) async fn confirm(id: String, operation: String, review: String) -> Re
     }
     result.map_err(|_| anyhow::anyhow!("同步未完成；保留本机修改，请查看同步状态"))
 }
+/// The explicit recovery for a cloud object this device cannot open (see
+/// [`cloud::Exchange::accept_replace`]): the user, told that the cloud's
+/// current content will be replaced by THIS device's configuration and that
+/// other devices merge their pending changes against it afterwards, asked
+/// for it from the settings page. The ordinary prepare is not blocked by its
+/// own `Invalid` — this operation reads the same object, replaces it only if
+/// it still does not open, and publishes under the validator of the bytes
+/// that were read. A readable object takes the ordinary review instead (the
+/// user confirms a merge, never a replacement); a legacy identifier keeps its
+/// adoption path and a newer dataset its upgrade, both refused here.
+pub(crate) async fn replace_cloud(id: String, operation: String) -> Result<String> {
+    let root = owner(&id)?;
+    let op = root.operation(&operation)?;
+    let lease = acquire(&root, &op)?;
+    ensure!(
+        !op.started.swap(true, Ordering::AcqRel),
+        "同步准备已执行，不重复请求"
+    );
+    let mut abort = AbortGuard {
+        op: op.clone(),
+        completed: false,
+    };
+    root.emit(|s| s.phase = "reading");
+    let result = async {
+        let (target, transport) = prepare_target(&root, &op, &lease).await?;
+        let (r, o) = (root.clone(), op.clone());
+        op.at("replace.baseline");
+        let ((flow, info), restamped) = blocking(&op, &lease, move || {
+            let (baseline, proposal, info, restamped) = crate::api::with_vault(|v| {
+                r.check(&o)?;
+                target.ensure_current(v)?;
+                o.at("replace.baseline");
+                let baseline = cloud::Baseline::load(
+                    v,
+                    &target.target().collection,
+                    cloud::journal::now_millis()?,
+                )?;
+                o.at("replace.recover");
+                let restamped = baseline.restamp_unjournaled(v, cloud::journal::now_millis()?)?;
+                o.at("replace.capture");
+                let proposal = baseline.capture_local(v, cloud::journal::now_millis()?)?;
+                target.ensure_proposal(&proposal)?;
+                let info = baseline.diagnostics();
+                Ok((baseline, proposal, info, restamped))
+            })?;
+            let exchange = cloud::Exchange::new(&proposal, baseline.document());
+            let flow = Workflow {
+                target,
+                baseline,
+                proposal,
+                transport,
+                exchange,
+                step: None,
+                review: None,
+                restore: false,
+                remembered: None,
+            };
+            Ok(((flow, info), restamped))
+        })
+        .await?;
+        op.progress(|progress| progress.baseline = Some(info));
+        recovered(&op, &restamped);
+        // One verified read: the object's validator guards the publication.
+        let (r, o) = (root.clone(), op.clone());
+        let flow = blocking(&op, &lease, move || {
+            let checked = ensure_source(&r, &o, &flow);
+            checked.map(|_| flow)
+        })
+        .await?;
+        op.at("replace.read");
+        let read = flow.transport.read(&op.cancel).await;
+        let read = match read {
+            Ok(read) => read,
+            Err(error) => {
+                let http = flow.transport.diagnostic();
+                op.progress(|progress| progress.http = http);
+                return Err(anyhow::Error::new(error));
+            }
+        };
+        // The object as read — size and byte-shape class — for the record;
+        // `accept_replace` consumes the bytes.
+        let object = match &read {
+            cloud::RemoteRead::Present { ciphertext, .. } => {
+                Some((ciphertext.len(), cloud::diag::object_kind(ciphertext)))
+            }
+            cloud::RemoteRead::Missing => None,
+        };
+        op.progress(|progress| progress.object = object);
+        op.at("replace.accept");
+        let (r, o) = (root.clone(), op.clone());
+        let mut flow = blocking(&op, &lease, move || {
+            let mut flow = flow;
+            r.check(&o)?;
+            let step = flow.exchange.accept_replace(
+                read,
+                flow.target.password(),
+                cloud::journal::now_millis()?,
+            )?;
+            flow.step = Some(step);
+            ensure_source(&r, &o, &flow)?;
+            Ok(flow)
+        })
+        .await?;
+        op.progress(|progress| {
+            progress.reads = Some(flow.exchange.reads());
+            progress.folds = Some(flow.exchange.folds());
+        });
+        root.emit(|s| s.snapshots = flow.exchange.snapshots());
+        let step = flow.step.take().context("同步候选缺失")?;
+        let upload = match step {
+            ExchangeStep::Upload(upload) if upload.replaces_unreadable() => upload,
+            // Anything readable is the ordinary exchange: the user reviews a
+            // merge; nothing is replaced.
+            other => {
+                flow.step = Some(other);
+                publish_review(&root, &op, flow)?;
+                return status(&id);
+            }
+        };
+        let (bytes, kind) = op.progress.lock().object.unwrap_or((0, "missing"));
+        crate::run_log::sync_replace(bytes, kind, flow.proposal.document().items());
+        root.emit(|s| s.phase = "publishing");
+        op.at("replace.publish");
+        op.attempting_put.store(true, Ordering::Release);
+        let published = flow.transport.publish(upload, &op.cancel).await;
+        let acknowledged = match published {
+            Err(error) => {
+                let http = flow.transport.diagnostic();
+                op.progress(|progress| progress.http = http);
+                return Err(anyhow::Error::new(error));
+            }
+            // Another device replaced the object between this operation's
+            // verified read and its conditional PUT: never overwritten blind.
+            Ok(webdav::PutResponse::PreconditionFailed) => {
+                return Err(cloud::SyncError::RemoteMoved.into());
+            }
+            Ok(webdav::PutResponse::Confirmed(acknowledged)) => {
+                op.attempting_put.store(false, Ordering::Release);
+                op.remote_published.store(true, Ordering::Release);
+                acknowledged
+            }
+        };
+        root.emit(|s| s.phase = "applying");
+        commit(root.clone(), op.clone(), &lease, flow, acknowledged).await?;
+        status(&id)
+    }
+    .await;
+    abort.completed = true;
+    if let Err(error) = &result {
+        fail(&root, &op, error);
+    }
+    result.map_err(|error| public_failure(error, op.detail().reason))
+}
+
 /// Non-secret unit/dependency metadata only; no credentials, history body or
 /// decrypted document is returned. A separate RPC avoids cloning a large
 /// choice list into every ordinary monitor notification.

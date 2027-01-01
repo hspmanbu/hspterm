@@ -3,11 +3,20 @@ use super::*;
 use crate::{AgentConnector, Client, SshError};
 use futures_util::FutureExt;
 use russh::{Channel, ChannelMsg, client};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::sync::{Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 const DEADLINE: Duration = Duration::from_secs(18);
 const OUTPUT_LIMIT: usize = 4096;
+/// Streaming (batch) replies: many bounded progress lines then one final line.
+const LINE_LIMIT: usize = 64 * 1024;
+const STREAM_LIMIT: usize = 1024 * 1024;
 
 #[derive(Clone)]
 pub struct DirectConnector {
@@ -17,6 +26,7 @@ pub struct DirectConnector {
     standard_agent: Option<bool>,
     slot: Arc<Semaphore>,
     authentication: Option<Arc<super::auth::Lease>>,
+    execs: Arc<AtomicU64>,
 }
 impl DirectConnector {
     pub(crate) fn new(
@@ -32,7 +42,14 @@ impl DirectConnector {
             standard_agent,
             slot: Arc::new(Semaphore::new(1)),
             authentication: None,
+            execs: Default::default(),
         }
+    }
+    /// Number of exec requests this original Root has dispatched on the direct
+    /// slot. Diagnostics and tests only; never a remote fact.
+    #[doc(hidden)]
+    pub fn exec_count(&self) -> u64 {
+        self.execs.load(Ordering::Acquire)
     }
     pub(crate) async fn wait_closed(&self) {
         if let Ok(permit) = self.slot.acquire().await {
@@ -84,6 +101,7 @@ impl DirectConnector {
                 cancel,
                 None,
                 true,
+                None,
             )
             .await?;
         Ok(DirectProbe::parse_reply(&raw)?)
@@ -151,7 +169,15 @@ impl DirectConnector {
             previous,
         )?;
         let raw = self
-            .execute(write.command, write.agent_epoch, None, cancel, owner, false)
+            .execute(
+                write.command,
+                write.agent_epoch,
+                None,
+                cancel,
+                owner,
+                false,
+                None,
+            )
             .await?;
         Ok(DirectWrite::parse_reply(&raw)?)
     }
@@ -184,10 +210,65 @@ impl DirectConnector {
                 cancel,
                 owner,
                 true,
+                None,
             )
             .await?;
         Ok(DirectQuery::parse(&raw, bytes)?)
     }
+    /// One fixed batch transfer: a single exec streams several already marked
+    /// private staging files. Progress lines reach `progress` while the exec
+    /// runs; the final line reports every entry. Only entries whose markers
+    /// the owning task created on the target are accepted here.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn stage_batch_owned(
+        &self,
+        target: &HostKey,
+        username: &str,
+        epoch: u64,
+        entries: &[super::DirectBatchEntry<'_>],
+        cancel: CancellationToken,
+        owner: Option<Arc<Operations>>,
+        mut progress: impl AsyncFnMut(super::BatchProgress),
+    ) -> Result<super::DirectBatchReply, SshError> {
+        let batch =
+            super::DirectBatch::prepare(target, username, &self.agent_status(), epoch, entries)?;
+        let (lines, mut received) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let exec = self.execute(
+            batch.command,
+            batch.agent_epoch,
+            None,
+            cancel,
+            owner,
+            false,
+            Some(lines),
+        );
+        tokio::pin!(exec);
+        let reply = loop {
+            tokio::select! {
+                biased;
+                result = &mut exec => break result,
+                line = received.recv() => {
+                    let Some(line) = line else { continue; };
+                    if let Some(event) = super::DirectBatch::parse_progress(&line) {
+                        progress(event).await;
+                    }
+                }
+            }
+        };
+        // Acknowledgements that arrived with the final line still count, even
+        // when the exec itself ended without a confirmed reply.
+        while let Ok(line) = received.try_recv() {
+            if let Some(event) = super::DirectBatch::parse_progress(&line) {
+                progress(event).await;
+            }
+        }
+        let reply = reply?;
+        Ok(super::DirectBatch::parse_reply(&reply, entries.len())?)
+    }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "One fixed exec entry keeps command, grant, deadline, owner, read-only and streaming mode explicit."
+    )]
     async fn execute(
         &self,
         command: String,
@@ -196,6 +277,7 @@ impl DirectConnector {
         cancel: CancellationToken,
         owner: Option<Arc<Operations>>,
         read_only: bool,
+        lines: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     ) -> Result<Vec<u8>, SshError> {
         let standard = self
             .standard_agent
@@ -233,6 +315,7 @@ impl DirectConnector {
         let agent = self.agent.clone();
         let authentication = self.authentication.clone();
         let worker_cancel = local.clone();
+        let execs = self.execs.clone();
         let (send, receive) = oneshot::channel();
         tokio::spawn(async move {
             let _finished = finished;
@@ -260,7 +343,8 @@ impl DirectConnector {
                         Some(ChannelMsg::Success | ChannelMsg::Failure) => {},
                         _ => return Err(DirectPreparationError::InvalidReply.into()),
                     }
-                    let raw = collect(&mut channel, &command, &mut peer_closed, authentication.as_ref().map(|lease| lease.0.as_ref())).await?;
+                    execs.fetch_add(1, Ordering::Release);
+                    let raw = collect(&mut channel, &command, &mut peer_closed, authentication.as_ref().map(|lease| lease.0.as_ref()), lines).await?;
                     let grant = authentication.as_ref().map_or_else(|| agent.status(), |a| a.status());
                     if read_only && (grant.epoch != expected_agent_epoch || grant.phase != AgentPhase::Active) {
                         return Err(DirectPreparationError::AgentUnavailable.into());
@@ -335,6 +419,7 @@ async fn collect(
     command: &str,
     closed: &mut bool,
     authentication: Option<&super::auth::Capability>,
+    lines: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
 ) -> Result<Vec<u8>, SshError> {
     channel.exec(true, command.as_bytes()).await?;
     if let Some(auth) = authentication {
@@ -344,7 +429,17 @@ async fn collect(
         channel.data(auth.input().as_slice()).await?;
     }
     channel.eof().await?;
+    // Fixed replies are one bounded JSON line. Streaming mode forwards every
+    // complete line while the command runs (bounded per line and in total) and
+    // returns the last line as the reply; the bounded channel lets the caller
+    // acknowledge progress without the worker running ahead of it.
+    let total_limit = if lines.is_some() {
+        STREAM_LIMIT
+    } else {
+        OUTPUT_LIMIT
+    };
     let mut output = Vec::new();
+    let mut pending: Vec<u8> = Vec::new();
     let mut consumed = 0usize;
     let mut accepted = false;
     let mut status = None;
@@ -354,37 +449,67 @@ async fn collect(
         if events.is_multiple_of(64) {
             tokio::task::yield_now().await;
         }
-        match channel.wait().await {
-            Some(ChannelMsg::Success) if !accepted => accepted = true,
-            Some(ChannelMsg::Data { data }) => {
-                consumed = consumed
-                    .checked_add(data.len())
-                    .ok_or(DirectPreparationError::InvalidReply)?;
-                if consumed > OUTPUT_LIMIT {
-                    return Err(DirectPreparationError::InvalidReply.into());
-                }
-                output.extend_from_slice(&data);
+        let data = match channel.wait().await {
+            Some(ChannelMsg::Success) if !accepted => {
+                accepted = true;
+                continue;
             }
+            Some(ChannelMsg::Data { data }) => data,
             Some(ChannelMsg::ExtendedData { data, .. }) => {
                 consumed = consumed
                     .checked_add(data.len())
                     .ok_or(DirectPreparationError::InvalidReply)?;
-                if consumed > OUTPUT_LIMIT {
+                if consumed > total_limit {
                     return Err(DirectPreparationError::InvalidReply.into());
                 }
+                continue;
             }
             Some(ChannelMsg::ExitStatus { exit_status }) if status.is_none() => {
-                status = Some(exit_status)
+                status = Some(exit_status);
+                continue;
             }
-            Some(ChannelMsg::Eof | ChannelMsg::WindowAdjusted { .. }) => {}
+            Some(ChannelMsg::Eof | ChannelMsg::WindowAdjusted { .. }) => continue,
             Some(ChannelMsg::Close) | None => {
                 *closed = true;
                 if !accepted || status != Some(0) {
                     return Err(DirectPreparationError::InvalidReply.into());
                 }
+                if let Some(sender) = &lines
+                    && !pending.is_empty()
+                {
+                    let line = std::mem::take(&mut pending);
+                    if line.len() > LINE_LIMIT {
+                        return Err(DirectPreparationError::InvalidReply.into());
+                    }
+                    output = line.clone();
+                    let _ = sender.send(line).await;
+                }
                 return Ok(output);
             }
             _ => return Err(DirectPreparationError::InvalidReply.into()),
+        };
+        consumed = consumed
+            .checked_add(data.len())
+            .ok_or(DirectPreparationError::InvalidReply)?;
+        if consumed > total_limit {
+            return Err(DirectPreparationError::InvalidReply.into());
+        }
+        let Some(sender) = &lines else {
+            output.extend_from_slice(&data);
+            continue;
+        };
+        pending.extend_from_slice(&data);
+        while let Some(position) = pending.iter().position(|&b| b == b'\n') {
+            let mut line: Vec<u8> = pending.drain(..=position).collect();
+            line.pop();
+            if line.len() > LINE_LIMIT {
+                return Err(DirectPreparationError::InvalidReply.into());
+            }
+            output = line.clone();
+            let _ = sender.send(line).await;
+        }
+        if pending.len() > LINE_LIMIT {
+            return Err(DirectPreparationError::InvalidReply.into());
         }
     }
 }

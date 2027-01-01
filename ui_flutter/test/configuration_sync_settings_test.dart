@@ -234,7 +234,8 @@ void main() {
       expect(proposal['derive_collection'], 'https://new-fixture.invalid/dav');
       expect(gateway.submittedPasswords, ['synthetic-ui-sync-password']);
       expect(password.text, isEmpty);
-      expect(find.text('同步设置已加密保存；启用后配置变更会合并触发同步。'), findsOneWidget);
+      // The current notice: interval-driven or manual sync (no edit debounce).
+      expect(find.text('同步设置已保存；将按检查间隔同步，也可立即同步。'), findsOneWidget);
     },
   );
   testWidgets('load failure cannot fall back to a writable default target', (

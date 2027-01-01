@@ -72,26 +72,28 @@ fn read(vault: &Vault) -> Result<Snapshot> {
     for id in ids {
         let suffix = id
             .strip_prefix(settings::ARCHIVE_PREFIX)
-            .ok_or(SyncError::Invalid)?;
+            .ok_or_else(|| invalid("archive.key"))?;
         if suffix.len() != 64
             || !suffix
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
-            return Err(SyncError::Invalid);
+            return Err(invalid("archive.key_digest"));
         }
         let raw = vault
             .get_bounded(&id, MAX_PLAIN)?
             .ok_or(SyncError::Changed)?;
-        let ledger: Ledger = serde_json::from_slice(&raw).map_err(|_| SyncError::Invalid)?;
-        if ledger.version != 1
-            || !opaque(&ledger.actor)
-            || ledger
-                .etag
-                .as_deref()
-                .is_some_and(|e| EntityTag::decode(e).is_err())
+        let ledger: Ledger = serde_json::from_slice(&raw)
+            .map_err(|e| decode_reason(&e, "archive.unknown_field", "archive.shape"))?;
+        if ledger.version != 1 || !opaque(&ledger.actor) {
+            return Err(invalid("archive.ledger"));
+        }
+        if ledger
+            .etag
+            .as_deref()
+            .is_some_and(|e| EntityTag::decode(e).is_err())
         {
-            return Err(SyncError::Invalid);
+            return Err(invalid("archive.etag"));
         }
         let document = ledger.document.into_document();
         document.validate(now)?;

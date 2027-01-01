@@ -102,6 +102,8 @@ pub enum RemoteTreeError {
     UnsafeParent,
     #[error("来源类型已改变或不是普通文件/目录；未丢弃原清单或跟随链接")]
     SourceKind,
+    #[error("来源文件在批量直传前已改变大小或类型；未发送该文件，标记已释放")]
+    SourceRefused,
     #[error("暂存创建或发布结果未确认；保留原始来源，请检查任务详情")]
     Uncertain,
     #[error("本机传输状态未能持久化；已停止后续远端修改")]
@@ -326,11 +328,14 @@ impl RemoteTree {
         .await
     }
 
-    /// Explicit-leaf manifest for one batch of named files: exactly one source
+    /// Explicit-leaf manifest for one batch of named entries: exactly one source
     /// directory to one destination directory, each entry inspected by stat on
-    /// the caller's channel. No recursion, no link following and no directory
-    /// enumeration; the manifest shape, staging and checkpoint format stay
-    /// identical to scan(). Metadata only; target remains untouched.
+    /// the caller's channel. A regular file becomes one leaf; a directory is
+    /// expanded breadth-first into the same directory/children node shape as
+    /// scan(), so a folder submitted in a batch transfers on the first attempt
+    /// exactly like a retried one. No link following; the manifest, staging and
+    /// checkpoint formats stay identical to scan(). Metadata only; target
+    /// remains untouched.
     #[allow(clippy::too_many_arguments)]
     pub async fn manifest(
         source_sftp: &SftpSession,
@@ -382,18 +387,34 @@ impl RemoteTree {
                 return Err(RemoteTreeError::InvalidPlan);
             }
             // Equal host keys may share a filesystem; reject a destination
-            // inside the source directory even if saved host IDs differ.
+            // inside the source directory even if saved host IDs differ. This
+            // also covers every expanded directory leaf, whose destination
+            // always sits below the shared destination directory.
             if same_server && below(&plan.destination, &plan.source) {
                 return Err(RemoteTreeError::InvalidPlan);
             }
-            for leaf in leaves {
+            // Explicit entries first, then discovered children. A parent is
+            // always inspected before its children are appended, which keeps
+            // the parent-before-child ordering validate() requires.
+            let mut queue: VecDeque<(String, Option<String>)> = leaves
+                .iter()
+                .map(|leaf| {
+                    (
+                        leaf.source_name.clone(),
+                        (leaf.destination_name != leaf.source_name)
+                            .then(|| leaf.destination_name.clone()),
+                    )
+                })
+                .collect();
+            let mut bytes = 0usize;
+            while let Some((relative, destination_name)) = queue.pop_front() {
                 stopped(stop)?;
                 if plan.nodes.len() >= MAX_NODES {
                     return Err(RemoteTreeError::Capacity);
                 }
-                let path = join(&plan.source, &leaf.source_name);
+                let path = join(&plan.source, &relative);
                 let mut node = TransferNode {
-                    relative: leaf.source_name.clone(),
+                    relative: relative.clone(),
                     kind: NodeKind::Unsupported,
                     size: 0,
                     acknowledged: 0,
@@ -416,14 +437,51 @@ impl RemoteTree {
                     {
                         node.kind = NodeKind::File;
                         node.size = attrs.size.expect("checked size");
-                        if leaf.destination_name != leaf.source_name {
-                            node.destination_name = Some(leaf.destination_name);
+                        node.destination_name = destination_name;
+                    }
+                    Ok(attrs) if attrs.is_dir() && !attrs.is_symlink() => {
+                        node.kind = NodeKind::Directory;
+                        if destination_name.is_some() {
+                            // Children map to destination/<source name>/...,
+                            // so a renamed folder cannot be expressed by the
+                            // per-leaf final component alone.
+                            node.state = NodeState::Failed;
+                            node.error = Some(
+                                "批量清单中的目录只能以原名复制；请使用相同的来源与目标名称".into(),
+                            );
+                        } else {
+                            let children = directory_children(
+                                source_sftp,
+                                &path,
+                                &relative,
+                                MAX_NODES - plan.nodes.len() - queue.len() - 1,
+                                MAX_PATH_BYTES - bytes,
+                                stop,
+                            )
+                            .await;
+                            match children {
+                                Ok(children) => {
+                                    for child in children {
+                                        bytes += child.len();
+                                        queue.push_back((child, None));
+                                    }
+                                }
+                                Err(
+                                    error
+                                    @ (RemoteTreeError::Cancelled | RemoteTreeError::Capacity),
+                                ) => return Err(error),
+                                Err(error) => {
+                                    node.state = NodeState::Failed;
+                                    node.error = Some(error.to_string());
+                                }
+                            }
                         }
                     }
                     Ok(_) => {
                         node.state = NodeState::Failed;
-                        node.error =
-                            Some("批量清单只接受普通文件；不跟随符号链接或复制目录".into());
+                        node.error = Some(
+                            "批量清单只接受普通文件或目录；不跟随符号链接，不复制特殊文件".into(),
+                        );
                     }
                     Err(error) => {
                         node.state = NodeState::Failed;

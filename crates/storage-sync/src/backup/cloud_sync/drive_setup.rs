@@ -62,7 +62,8 @@ fn version(v: &Vault) -> Result<i64> {
         .map_err(Into::into)
 }
 fn encode(stored: &Stored) -> Result<Zeroizing<Vec<u8>>> {
-    let raw = Zeroizing::new(serde_json::to_vec(stored).map_err(|_| SyncError::Invalid)?);
+    let raw =
+        Zeroizing::new(serde_json::to_vec(stored).map_err(|_| invalid("drive_setup.encode"))?);
     if raw.len() > META_LIMIT {
         return Err(SyncError::Capacity);
     }
@@ -78,7 +79,8 @@ fn read(v: &Vault) -> Result<Option<Creation>> {
     match (raw, body) {
         (None, None) => Ok(None),
         (Some(raw), Some(body)) => {
-            let stored: Stored = serde_json::from_slice(&raw).map_err(|_| SyncError::Invalid)?;
+            let stored: Stored = serde_json::from_slice(&raw)
+                .map_err(|e| decode_reason(&e, "drive_setup.unknown_field", "drive_setup.shape"))?;
             if stored.version != 1
                 || !opaque(&stored.collection)
                 || !drive_oauth::valid_client_id(&stored.client_id)
@@ -90,9 +92,9 @@ fn read(v: &Vault) -> Result<Option<Creation>> {
                 || stored.digest != <[u8; 32]>::from(Sha256::digest(body.as_slice()))
                 || stored.config.is_none() && stored.secret.is_some()
             {
-                return Err(SyncError::Invalid);
+                return Err(invalid("drive_setup.fields"));
             }
-            ReservedObject::restore(&stored.id).map_err(|_| SyncError::Invalid)?;
+            ReservedObject::restore(&stored.id).map_err(|_| invalid("drive_setup.object"))?;
             Ok(Some(Creation {
                 scope: v.instance_id().into(),
                 raw,
@@ -100,7 +102,8 @@ fn read(v: &Vault) -> Result<Option<Creation>> {
                 stored,
             }))
         }
-        _ => Err(SyncError::Invalid),
+        // Metadata without its body, or a body without metadata.
+        _ => Err(invalid("drive_setup.orphan_row")),
     }
 }
 pub fn load(v: &Vault) -> Result<Option<View>> {
@@ -133,7 +136,7 @@ pub fn stage(
         trimmed
     });
     if read(v)?.is_some() || password.is_empty() || password.len() > 4096 {
-        return Err(SyncError::Invalid);
+        return Err(invalid("drive_setup.password_or_pending"));
     }
     account.ensure_current(v)?;
     route.ensure_current(v)?;
@@ -230,7 +233,7 @@ impl Creation {
         })
     }
     pub fn reserved(&self) -> Result<ReservedObject> {
-        ReservedObject::restore(&self.stored.id).map_err(|_| SyncError::Invalid)
+        ReservedObject::restore(&self.stored.id).map_err(|_| invalid("drive_setup.object"))
     }
     pub fn collection(&self) -> &str {
         &self.stored.collection
@@ -325,7 +328,7 @@ impl Creation {
         let target = settings::Target {
             enabled: self.stored.enabled,
             endpoint: drive_files::DriveFiles::object_endpoint(&self.stored.id)
-                .map_err(|_| SyncError::Invalid)?,
+                .map_err(|_| invalid("drive_setup.object_endpoint"))?,
             collection: self.stored.collection.clone(),
             authenticate: false,
             timeout_seconds: source.target.as_ref().map_or(60, |t| t.timeout_seconds),

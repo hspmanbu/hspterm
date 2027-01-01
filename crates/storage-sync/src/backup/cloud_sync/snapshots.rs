@@ -43,7 +43,7 @@ pub(super) fn bounded_history<'de, D: serde::Deserializer<'de>>(
     d.deserialize_seq(Bounded)
 }
 fn identity(items: &[Item]) -> Result<String> {
-    let bytes = Zeroizing::new(serde_json::to_vec(items).map_err(|_| SyncError::Invalid)?);
+    let bytes = Zeroizing::new(serde_json::to_vec(items).map_err(|_| invalid("snapshot.encode"))?);
     Ok(Sha256::digest(bytes.as_slice())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -61,7 +61,9 @@ impl Document {
                 || snapshot.id != identity(&snapshot.items)?
                 || !ids.insert(&snapshot.id)
             {
-                return Err(SyncError::Invalid);
+                // A retained revision no longer hashes to its own id, a zero
+                // or far-future time, or the same revision twice.
+                return Err(invalid("validate.snapshot"));
             }
             Document {
                 version: 1,
@@ -215,7 +217,7 @@ impl Exchange {
                     projection::history(historical)?,
                     projection::history(current)?,
                 )
-                .map_err(|_| SyncError::Invalid)?;
+                .map_err(|_| invalid("restore.history"))?;
                 historical.value = Some(Bundle {
                     records: BTreeMap::from([(super::super::HISTORY.into(), merged.to_vec())]),
                 });

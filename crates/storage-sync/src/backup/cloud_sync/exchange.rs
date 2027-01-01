@@ -61,6 +61,10 @@ pub struct PendingUpload {
     condition: PublicationCondition,
     summary: MergeSummary,
     folds: BTreeMap<String, String>,
+    /// Set by [`Exchange::accept_replace`]: the cloud object this replaces
+    /// could not be opened, so this publication REPLACES its content with
+    /// this device's configuration instead of merging into it.
+    replace: bool,
 }
 /// Acknowledgment capability, not a serializable payload or diagnostic record.
 /// The driver must create it ONLY after a successful conditional PUT with a
@@ -137,11 +141,19 @@ impl Exchange {
                     condition: PublicationCondition::CreateOnly,
                     summary: MergeSummary::default(),
                     folds: BTreeMap::new(),
+                    replace: false,
                 }))
             }
             RemoteRead::Present { etag, ciphertext } => {
-                self.readdress = Document::header_collection(&ciphertext).as_deref()
-                    != Some(self.local.collection());
+                // What was read, before any decryption: size and byte-shape
+                // class, for the failure detail when the decrypt below fails.
+                diag::object(&ciphertext);
+                // `Some` only for a well-formed OTHER collection in the header
+                // (a readable identifier this device does not expect); an
+                // HTML page, garbage or a truncated object is `None`.
+                let foreign = Document::header_collection(&ciphertext)
+                    .filter(|c| *c != self.local.collection());
+                self.readdress = foreign.is_some();
                 let mut remote =
                     match Document::decrypt(&ciphertext, password, self.local.collection(), now) {
                         Ok(remote) => remote,
@@ -153,7 +165,19 @@ impl Exchange {
                             // already decrypted under the expected identifier and
                             // holds a unit this version cannot read, so no second
                             // key derivation or legacy adoption applies to it.
-                            let legacy = Document::decrypt_legacy(&ciphertext, password, now)?;
+                            let legacy = Document::decrypt_legacy(&ciphertext, password, now)
+                                .map_err(|error| {
+                                    if foreign.is_some() && matches!(error, SyncError::Invalid) {
+                                        // The object is addressed to ANOTHER collection
+                                        // and this password does not open it either:
+                                        // a different dataset's password at this
+                                        // address, not a corrupt form of ours.
+                                        diag::set(|notes| {
+                                            notes.reason = Some("envelope.legacy_aead")
+                                        });
+                                    }
+                                    error
+                                })?;
                             if !adopt_legacy {
                                 return Err(SyncError::LegacyCollection);
                             }
@@ -188,6 +212,60 @@ impl Exchange {
     /// third read reports a remote race.
     pub fn reads(&self) -> u8 {
         self.reads
+    }
+    /// The explicit recovery for a stored object this device cannot open:
+    /// publish THIS device's configuration over it. The caller offers it only
+    /// after the ordinary read of the same object failed with `Invalid` and
+    /// the user, warned that the cloud's current content is replaced by this
+    /// device, asked for it; other devices read the new object under the
+    /// shared derivation afterwards and merge their pending changes against
+    /// it like any other cloud change.
+    ///
+    /// The very same bytes are read first: an object that DOES open takes the
+    /// ordinary exchange (nothing is replaced), a legacy identifier keeps its
+    /// adoption path (`LegacyCollection`) and a newer dataset keeps its
+    /// upgrade (`NewerDataset`) — only the envelope failures (another
+    /// dataset's password or derivation at this address, an empty, truncated
+    /// or replaced object) are replaced. The publication is guarded by the
+    /// validator of the bytes that were read (`If-Match` on a strong ETag,
+    /// the content comparison otherwise), so an object another device is
+    /// writing concurrently is never overwritten blindly. Nothing of the
+    /// unreadable content is retained.
+    pub fn accept_replace(
+        &mut self,
+        read: RemoteRead,
+        password: &[u8],
+        now: u64,
+    ) -> Result<ExchangeStep> {
+        let RemoteRead::Present { etag, ciphertext } = read else {
+            return self.accept_read(read, password, now, false);
+        };
+        match self.accept_read(
+            RemoteRead::Present {
+                etag: etag.clone(),
+                ciphertext,
+            },
+            password,
+            now,
+            false,
+        ) {
+            Ok(step) => Ok(step),
+            Err(SyncError::Invalid) => {
+                let document = self.local.clone();
+                let ciphertext = document.encrypt(password, now)?;
+                diag::set(|notes| notes.reason = Some("replace.unreadable_object"));
+                Ok(ExchangeStep::Upload(PendingUpload {
+                    operation: self.operation,
+                    document,
+                    ciphertext,
+                    condition: PublicationCondition::Match(etag),
+                    summary: MergeSummary::default(),
+                    folds: BTreeMap::new(),
+                    replace: true,
+                }))
+            }
+            Err(error) => Err(error),
+        }
     }
     /// Host entries the last read folded into another cloud identity with the
     /// same endpoint (diagnostic only).
@@ -244,6 +322,7 @@ impl Exchange {
             condition: PublicationCondition::Match(etag.clone()),
             summary,
             folds: self.folds.clone(),
+            replace: false,
         }))
     }
     /// Resolve an ambiguous merge by selecting one complete configuration.
@@ -255,7 +334,7 @@ impl Exchange {
         now: u64,
     ) -> Result<ExchangeStep> {
         if direction == Divergence::Unresolved {
-            return Err(SyncError::Invalid);
+            return Err(invalid("resolve.unresolved_direction"));
         }
         let (remote, etag) = match (self.remote.clone(), self.etag.clone()) {
             (Some(remote), Some(etag)) => (remote, etag),
@@ -308,7 +387,7 @@ impl Exchange {
                     projection::history(a)?,
                     projection::history(b)?,
                 )
-                .map_err(|_| SyncError::Invalid)?,
+                .map_err(|_| invalid("resolve.history"))?,
             ),
             (Some(only), None) | (None, Some(only)) => {
                 Some(Zeroizing::new(projection::history(only)?.to_vec()))
@@ -359,6 +438,7 @@ impl PendingUpload {
             condition: PublicationCondition::Match(etag),
             summary,
             folds,
+            replace: false,
         }
     }
     pub(super) fn initial(document: Document, ciphertext: Vec<u8>) -> Self {
@@ -369,6 +449,7 @@ impl PendingUpload {
             condition: PublicationCondition::CreateOnly,
             summary: MergeSummary::default(),
             folds: BTreeMap::new(),
+            replace: false,
         }
     }
     pub fn collection(&self) -> &str {
@@ -382,6 +463,11 @@ impl PendingUpload {
     }
     pub fn summary(&self) -> MergeSummary {
         self.summary.clone()
+    }
+    /// Whether this publication replaces a cloud object this device could
+    /// not open (see [`Exchange::accept_replace`]) rather than merging.
+    pub fn replaces_unreadable(&self) -> bool {
+        self.replace
     }
     /// A timeout/aborted PUT has UNKNOWN outcome, not success or confirmed
     /// precondition failure. The driver re-reads before any later publication.
@@ -407,5 +493,6 @@ pub(super) fn http_fixture_upload(condition: PublicationCondition) -> PendingUpl
         condition,
         summary: MergeSummary::default(),
         folds: BTreeMap::new(),
+        replace: false,
     }
 }

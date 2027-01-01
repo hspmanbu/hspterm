@@ -162,6 +162,43 @@ Future<void> showCloudConfigurationHistory(
   );
 }
 
+/// The strong warning before THIS device's configuration replaces a cloud
+/// object it cannot open. Nothing runs until the user confirms; the dialog
+/// is not barrier-dismissable, so an outside tap never counts as consent.
+Future<bool> confirmReplaceCloud(BuildContext context) async =>
+    await showAppDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        scrollable: true,
+        actionsOverflowButtonSpacing: 10,
+        title: const Text('用本机配置覆盖云端？'),
+        content: const SingleChildScrollView(
+          child: Text(
+            '云端现有内容将被本机配置替换；其他设备之后会按各自的待发布变更合并。\n\n'
+            '仅在云端对象无法被本机读取（同步密码或派生标识不一致、对象为空或不完整、内容不是 HSPTerm 同步对象）时替换，本机配置不变。'
+            '云端内容若可以读取，不会替换，而是进入正常的同步审阅。',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('configuration-sync-replace-cloud-confirm'),
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('覆盖云端'),
+          ),
+        ],
+      ),
+    ) ??
+    false;
+
 class ConfigurationSyncRuntimePanel extends StatelessWidget {
   const ConfigurationSyncRuntimePanel({super.key, required this.controller});
   final ConfigurationSyncController controller;
@@ -187,12 +224,30 @@ class ConfigurationSyncRuntimePanel extends StatelessWidget {
                     : '等待配置变更、定时检查或手动同步')
               : '请先保存并启用一个同步目标',
       };
+      // The structured reason of the last failure (fixed words: which check
+      // rejected, and the cloud object's size and byte-shape class when it
+      // did not open). The same words as the run-log line, so the panel and
+      // an exported log correlate; the typed label above keeps its own text.
+      final detail = state?.detail?.summary;
+      final outcome = controller.replaceOutcome;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           const Text('配置同步状态', style: TextStyle(fontWeight: FontWeight.w600)),
           const SizedBox(height: 8),
           Text(label),
+          if (detail != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: SelectableText(
+                '诊断：$detail',
+                key: const ValueKey('configuration-sync-failure-detail'),
+                style: TextStyle(
+                  fontSize: 11,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
           if (controller.error != null)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 8),
@@ -241,6 +296,22 @@ class ConfigurationSyncRuntimePanel extends StatelessWidget {
                       },
                 child: const Text('云端历史快照'),
               ),
+              // Offered only for a configured target, usable in the
+              // "无法读取云端配置" state it is the recovery for. The strong
+              // warning precedes the RPC.
+              if (state?.eligible == true)
+                OutlinedButton(
+                  key: const ValueKey('configuration-sync-replace-cloud'),
+                  onPressed: controller.canReplaceCloud
+                      ? () async {
+                          if (await confirmReplaceCloud(context) &&
+                              context.mounted) {
+                            await controller.replaceCloud();
+                          }
+                        }
+                      : null,
+                  child: const Text('用本机配置覆盖云端'),
+                ),
               if (state?.review != null)
                 OutlinedButton(
                   onPressed: controller.busy
@@ -255,6 +326,19 @@ class ConfigurationSyncRuntimePanel extends StatelessWidget {
                 ),
             ],
           ),
+          if (outcome != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: SelectableText(
+                outcome.message,
+                key: const ValueKey('configuration-sync-replace-result'),
+                style: TextStyle(
+                  color: outcome.failed
+                      ? Theme.of(context).colorScheme.error
+                      : Theme.of(context).colorScheme.primary,
+                ),
+              ),
+            ),
           const SizedBox(height: 20),
         ],
       );

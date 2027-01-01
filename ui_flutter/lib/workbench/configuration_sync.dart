@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
+    show AnyhowException;
 
 import '../src/rust/api.dart' as rust;
 import 'configuration_sync_reference_model.dart';
@@ -60,6 +62,57 @@ class SyncReview {
   bool get needsConsent => references || needsDirection;
 }
 
+/// The structured, non-secret reason of a failed operation (the Rust
+/// `Detail`): which check rejected the exchange and, for a cloud object that
+/// did not open, its size and byte-shape class. Fixed words and counts only —
+/// never a host, address, credential or record body.
+class SyncFailureDetail {
+  SyncFailureDetail(Map<String, dynamic> value)
+    : stage = value['stage'] as String?,
+      reason = value['reason'] as String?,
+      objectBytes = value['object_bytes'] as int?,
+      objectKind = value['object_kind'] as String? {
+    if ((stage != null && stage!.isEmpty) ||
+        (reason != null && reason!.isEmpty) ||
+        (objectKind != null && objectKind!.isEmpty) ||
+        (objectBytes != null && objectBytes! < 0)) {
+      throw const FormatException('同步失败诊断无效');
+    }
+  }
+  final String? stage, reason, objectKind;
+  final int? objectBytes;
+
+  /// The same `reason=… object=…` words as the run-log line, so the panel
+  /// and an exported log can be correlated. Null without a reason or an
+  /// object class (nothing to show).
+  String? get summary {
+    final parts = [
+      if (reason != null) 'reason=$reason',
+      if (objectKind != null) 'object=${objectBytes ?? 0}bytes/$objectKind',
+    ];
+    return parts.isEmpty ? null : parts.join(' ');
+  }
+}
+
+/// The public summary of a failed native call: one static literal from the
+/// Rust public-error boundary (never an inner payload). The sync panel shows
+/// it verbatim as the result of the explicit cloud replacement.
+class ConfigurationSyncPublicFailure implements Exception {
+  const ConfigurationSyncPublicFailure(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+/// Result of the explicit "replace the cloud with this device's
+/// configuration" action: the RPC's public words for a failure, or a local
+/// confirmation of what the operation did.
+class CloudReplaceOutcome {
+  const CloudReplaceOutcome(this.message, {required this.failed});
+  final String message;
+  final bool failed;
+}
+
 class ConfigurationSyncState {
   ConfigurationSyncState(Map<String, dynamic> value)
     : owner = value['owner'] as String,
@@ -69,6 +122,9 @@ class ConfigurationSyncState {
       operation = value['operation'] as String?,
       phase = value['phase'] as String,
       error = value['error'] as String?,
+      detail = value['detail'] == null
+          ? null
+          : SyncFailureDetail(value['detail'] as Map<String, dynamic>),
       commits = value['commits'] as int,
       configurationUpdates = value['configuration_updates'] as int,
       remotePublished = value['remote_published'] as bool,
@@ -107,6 +163,7 @@ class ConfigurationSyncState {
   }
   final String owner, scope, phase;
   final String? operation, error;
+  final SyncFailureDetail? detail;
   final int sequence, commits, configurationUpdates;
   final bool eligible, remotePublished, writeUnknown, authorizationUnknown;
   final SyncReview? review;
@@ -127,6 +184,7 @@ abstract interface class ConfigurationSyncGateway {
   Future<String> status(String owner);
   Future<String> reserve(String owner);
   Future<String> prepare(String owner, String operation);
+  Future<String> replaceCloud(String owner, String operation);
   Future<String> confirm(String owner, String operation, String review);
   Future<String> referenceChoices(
     String owner,
@@ -201,6 +259,20 @@ class NativeConfigurationSyncGateway
   @override
   Future<String> prepare(String owner, String operation) =>
       rust.prepareConfigurationSync(owner: owner, operation: operation);
+  @override
+  Future<String> replaceCloud(String owner, String operation) async {
+    try {
+      return await rust.replaceConfigurationSyncCloud(
+        owner: owner,
+        operation: operation,
+      );
+    } on AnyhowException catch (e) {
+      // The public-error boundary already reduced the failure to one static
+      // allowlisted literal; it is the RPC's own public summary.
+      throw ConfigurationSyncPublicFailure(e.message);
+    }
+  }
+
   @override
   Future<String> confirm(String owner, String operation, String review) =>
       rust.confirmConfigurationSync(
@@ -327,6 +399,18 @@ class ConfigurationSyncController extends ChangeNotifier {
   bool historyRead = false;
   bool _retrying = false;
   bool get retrying => _retrying;
+
+  /// Result of the last explicit "replace the cloud with this device's
+  /// configuration" action (see [replaceCloud]); cleared by the next action
+  /// or when the target is disabled.
+  CloudReplaceOutcome? replaceOutcome;
+
+  /// The replacement is offered only for a configured (eligible) target and
+  /// runs only while idle — including the failed "无法读取云端配置" state it
+  /// is the recovery for. An active exchange is cancelled through its own
+  /// button first.
+  bool get canReplaceCloud =>
+      available && !busy && state?.eligible == true && state?.active != true;
   String? _dismissedFault;
 
   /// The identity of the fault currently surfacing: the typed failure code
@@ -388,6 +472,7 @@ class ConfigurationSyncController extends ChangeNotifier {
         // The disabled target owns nothing anymore: residual failure notices
         // must not keep a banner alive and the periodic timer must stop.
         error = null;
+        replaceOutcome = null;
         _editEpoch++;
         _interruptBackoff();
         _checkTimer?.cancel();
@@ -624,6 +709,8 @@ class ConfigurationSyncController extends ChangeNotifier {
     final done = Completer<void>();
     _work = done.future;
     error = null;
+    // A new action supersedes the previous replacement's result line.
+    replaceOutcome = null;
     _notify();
     unawaited(() async {
       try {
@@ -856,6 +943,66 @@ class ConfigurationSyncController extends ChangeNotifier {
         );
         await _completeSafeCandidate(owner, operation, epoch);
       });
+
+  /// The explicit recovery for a cloud object this device cannot open, after
+  /// the UI's strong warning: the cloud's current content is replaced by THIS
+  /// device's configuration and other devices merge their pending changes
+  /// against it afterwards. The native side replaces only an object that
+  /// still does not open under this device's password and derivation; a
+  /// readable object is never replaced — the same operation hands back the
+  /// ordinary review, which then takes the normal path (a safe candidate
+  /// merges silently, a consent-needing one stays for the user's choice).
+  /// Nothing is applied locally. The RPC's public summary is kept as the
+  /// outcome, for a commit as for a failure.
+  Future<void> replaceCloud() {
+    // Acting on the fault acknowledges it: the same fault must not re-pop
+    // the banner afterwards, while a different fault still surfaces.
+    final fault = _activeFault;
+    if (fault != null) _dismissedFault = fault;
+    return _run(() async {
+      if (state?.eligible != true || state?.active == true) return;
+      historyRead = false;
+      final owner = _owner!, epoch = _editEpoch;
+      if (_operation != null) await gateway.cancel(owner, _operation!);
+      final operation = await gateway.reserve(owner);
+      _operation = operation;
+      if (_closing || epoch != _editEpoch) {
+        await gateway.cancel(owner, operation);
+        return;
+      }
+      try {
+        _accept(await gateway.replaceCloud(owner, operation));
+        if (state?.phase == 'failed') {
+          // The native side typed the failure and still returned a status
+          // (no public summary exists): a fixed local line names the result,
+          // never a generic notice.
+          replaceOutcome = const CloudReplaceOutcome(
+            '未能覆盖云端；本机配置未改变。',
+            failed: true,
+          );
+        } else if (state?.review != null) {
+          // Readable after all: nothing was replaced. The ordinary review
+          // proceeds exactly as after a manual sync.
+          await _completeSafeCandidate(owner, operation, epoch);
+          replaceOutcome = CloudReplaceOutcome(
+            state?.phase == 'committed'
+                ? '云端对象可以读取，未替换；已按正常同步合并。'
+                : '云端对象可以读取，未替换；请审阅本次同步变化。',
+            failed: false,
+          );
+        } else {
+          replaceOutcome = const CloudReplaceOutcome(
+            '已用本机配置覆盖云端。',
+            failed: false,
+          );
+        }
+      } on ConfigurationSyncPublicFailure catch (e) {
+        replaceOutcome = CloudReplaceOutcome(e.message, failed: true);
+        rethrow;
+      }
+    });
+  }
+
   Future<void> confirm(ConfigurationSyncState original) => _run(() async {
     if (state?.owner != original.owner ||
         state?.operation != original.operation ||

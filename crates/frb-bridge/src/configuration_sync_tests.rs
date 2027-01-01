@@ -262,7 +262,7 @@ fn newer_dataset_is_typed_named_and_summarized_as_an_upgrade_not_a_password_mism
     assert_eq!(typed_kind(&newer), Some("sync.newer_dataset"));
     assert_eq!(variant_name(&newer), Some("SyncError::NewerDataset"));
     assert_eq!(failure(&newer, &op), "newer_dataset");
-    let public = public_failure(newer);
+    let public = public_failure(newer, None);
     assert_eq!(public.to_string(), UPGRADE);
     assert!(
         public.source().is_none(),
@@ -271,9 +271,10 @@ fn newer_dataset_is_typed_named_and_summarized_as_an_upgrade_not_a_password_mism
     // The literal is allowlisted: the FRB boundary keeps it verbatim, both
     // as the prepare summary and as the bare error other RPCs surface.
     assert_eq!(
-        crate::public_errors::summary(&public_failure(anyhow::Error::new(
-            cloud::SyncError::NewerDataset
-        ))),
+        crate::public_errors::summary(&public_failure(
+            anyhow::Error::new(cloud::SyncError::NewerDataset),
+            None
+        )),
         UPGRADE
     );
     assert_eq!(
@@ -288,10 +289,10 @@ fn newer_dataset_is_typed_named_and_summarized_as_an_upgrade_not_a_password_mism
     assert_eq!(failure(&invalid, &op), "data");
     assert_eq!(typed_kind(&invalid), Some("sync.invalid"));
     assert_eq!(variant_name(&invalid), Some("SyncError::Invalid"));
-    assert_eq!(public_failure(invalid).to_string(), MISMATCH);
+    assert_eq!(public_failure(invalid, None).to_string(), MISMATCH);
     let first_read = anyhow::Error::new(FirstReadMismatch);
     assert_eq!(failure(&first_read, &op), "first_read_decrypt");
-    assert_eq!(public_failure(first_read).to_string(), MISMATCH);
+    assert_eq!(public_failure(first_read, None).to_string(), MISMATCH);
     // Ending the operation with it: failed, typed, no commit and no unknown
     // cloud write — the user is told to upgrade, not to retry or re-enter.
     fail(
@@ -311,4 +312,122 @@ fn newer_dataset_is_typed_named_and_summarized_as_an_upgrade_not_a_password_mism
             Some("SyncError::NewerDataset")
         );
     }
+}
+
+/// A plain `Invalid` at `prepare.accept` (the Windows shape in the field:
+/// an acknowledged ledger, pending journal stamps, not a first contact) used
+/// to be one unnamed "password or data version mismatch". The rejecting
+/// check's reason word and the object as read (size, byte-shape class) now
+/// reach the run-log line, and the public summary names the form the user
+/// can act on: a wrong password or derivation, an invalid saved password, an
+/// unreadable local baseline, an empty or truncated object, a replaced
+/// object, or damaged data.
+#[test]
+fn invalid_reason_reaches_the_run_log_line_and_picks_the_public_summary() {
+    let (root, op) = fixture();
+    op.at("prepare.accept");
+    *op.notes.lock() = Some(cloud::diag::Notes {
+        reason: Some("envelope.aead"),
+        ledger: Some(true),
+        ledger_items: Some(25),
+        journal_pending: Some(2),
+        first_contact: Some(false),
+        object_bytes: Some(3225),
+        object_kind: Some("hspsyn01"),
+        ..Default::default()
+    });
+    op.progress(|progress| {
+        progress.baseline = Some(cloud::BaselineInfo {
+            first_contact: false,
+            ledger: true,
+            ledger_items: 25,
+            journal_pending: Some(2),
+        });
+        progress.derivation = Some("v2");
+    });
+    let code = fail(&root, &op, &anyhow::Error::new(cloud::SyncError::Invalid));
+    assert_eq!(code, "data");
+    let state = root.status.lock();
+    let detail = state.detail.as_ref().expect("the failure kept its detail");
+    assert_eq!(detail.reason, Some("envelope.aead"));
+    let line = detail.line();
+    for expected in [
+        "stage=prepare.accept",
+        "reason=envelope.aead",
+        "error=SyncError::Invalid",
+        "ledger=present:25",
+        "journal_pending=2",
+        "first_contact=no",
+        "derivation=v2",
+        "object=3225bytes/hspsyn01",
+    ] {
+        assert!(line.contains(expected), "{line} lacks {expected}");
+    }
+    drop(state);
+    // The object class words: an HSPTerm object whole or truncated, nothing,
+    // a server's error page, a JSON or text body.
+    for (bytes, kind) in [
+        (b"HSPSYN01\x00\x00".as_slice(), "truncated"),
+        (b"HSPSYN01".as_slice(), "truncated"),
+        (b"!".as_slice(), "text"),
+        (b"".as_slice(), "empty"),
+        (b"<!DOCTYPE html><html><head><title>507 Insufficient Storage</title></head><body></body></html>".as_slice(), "html"),
+        (b"  <?xml version=\"1.0\"?><d:error xmlns:d=\"DAV:\">".as_slice(), "html"),
+        (b"{\"error\":\"proxy\",\"message\":\"the upstream server closed the connection while reading the response\"}".as_slice(), "json"),
+        (b"503 Service Temporarily Unavailable: the server is currently unable to handle the request".as_slice(), "text"),
+        ([b"HSPSYN01".as_slice(), &[0u8; 88]].concat().as_slice(), "hspsyn01"),
+        (vec![0xffu8; 96].as_slice(), "other"),
+    ] {
+        assert_eq!(cloud::diag::object_kind(bytes), kind, "{bytes:?}");
+    }
+    // The public summary by reason, each literal allowlisted verbatim.
+    let summary = |reason: Option<&'static str>| {
+        let public = public_failure(anyhow::Error::new(cloud::SyncError::Invalid), reason);
+        assert!(public.source().is_none());
+        let text = public.to_string();
+        assert_eq!(crate::public_errors::summary(&public), text);
+        text
+    };
+    for reason in ["envelope.aead", "envelope.legacy_aead"] {
+        assert_eq!(
+            summary(Some(reason)),
+            "无法读取云端配置：同步密码或派生标识与该数据集不一致，未修改本机配置；请核对两端同步密码与地址路径，或用本机配置覆盖云端"
+        );
+    }
+    assert_eq!(
+        summary(Some("envelope.password")),
+        "本机保存的同步密码无效（为空或过长），未修改本机配置；请重新保存同步目标"
+    );
+    for reason in ["ledger.collection", "journal.shape", "etag.parse"] {
+        assert_eq!(
+            summary(Some(reason)),
+            "本机同步基线或变更记录无法读取，未修改本机配置；请导出运行日志后排查"
+        );
+    }
+    assert_eq!(
+        summary(Some("envelope.short")),
+        "云端同步对象为空或不完整（未完成的写入、被截断或服务器返回了错误页），未修改本机配置；可用本机配置覆盖云端"
+    );
+    for reason in ["envelope.shape", "envelope.header"] {
+        assert_eq!(
+            summary(Some(reason)),
+            "云端地址上的内容不是 HSPTerm 同步对象（已损坏或被其他内容替换），未修改本机配置；可用本机配置覆盖云端"
+        );
+    }
+    for reason in [
+        "decode.shape",
+        "validate.order",
+        "validate.required_unit",
+        "merge.equal_stamp",
+        "projection.host_keys",
+    ] {
+        assert_eq!(
+            summary(Some(reason)),
+            "无法读取云端配置：数据格式损坏或版本不受支持，未修改本机配置"
+        );
+    }
+    assert_eq!(
+        summary(None),
+        "无法读取云端配置：同步密码不匹配、版本不支持或数据损坏，未修改本机配置"
+    );
 }
