@@ -67,9 +67,11 @@ pub struct PendingUpload {
     replace: bool,
 }
 /// Acknowledgment capability, not a serializable payload or diagnostic record.
-/// The driver must create it ONLY after a successful conditional PUT with a
-/// strong ETag, a PUT whose published bytes were read back and matched, or a
-/// verified GET whose plaintext already equals the merge.
+/// The driver must create it ONLY after a publication whose final path
+/// reported exactly the published length and carried a validator (the strong
+/// ETag of the HEAD after the MOVE, or of a direct PUT's answer, or a
+/// read-back GET whose bytes matched), or a verified GET whose plaintext
+/// already equals the merge.
 pub struct Acknowledged {
     pub(super) operation: u128,
     pub(super) document: Document,
@@ -227,10 +229,12 @@ impl Exchange {
     /// upgrade (`NewerDataset`) — only the envelope failures (another
     /// dataset's password or derivation at this address, an empty, truncated
     /// or replaced object) are replaced. The publication is guarded by the
-    /// validator of the bytes that were read (`If-Match` on a strong ETag,
-    /// the content comparison otherwise), so an object another device is
-    /// writing concurrently is never overwritten blindly. Nothing of the
-    /// unreadable content is retained.
+    /// validator of the bytes that were read (`If-Match` on the MOVE that
+    /// replaces the object, the content comparison otherwise), so an object
+    /// another device is writing concurrently is never overwritten blindly;
+    /// it is staged beside the object first, so the damaged object is never
+    /// made worse by a broken upload. Nothing of the unreadable content is
+    /// retained.
     pub fn accept_replace(
         &mut self,
         read: RemoteRead,
@@ -469,10 +473,11 @@ impl PendingUpload {
     pub fn replaces_unreadable(&self) -> bool {
         self.replace
     }
-    /// A timeout/aborted PUT has UNKNOWN outcome, not success or confirmed
-    /// precondition failure. The driver re-reads before any later publication.
-    /// A PUT response without an ETag is acknowledged only with the validator
-    /// of the bytes read back after it, never with a fabricated server tag.
+    /// An upload that broke off, or a MOVE whose answer was lost, has UNKNOWN
+    /// outcome, not success or confirmed precondition failure. The driver
+    /// re-reads before any later publication. A final path without an ETag
+    /// is acknowledged only with the validator of the bytes read back after
+    /// it, never with a fabricated server tag.
     pub fn acknowledge(self, etag: EntityTag) -> Acknowledged {
         Acknowledged {
             operation: self.operation,

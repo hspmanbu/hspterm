@@ -7,25 +7,35 @@ use std::io::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-/// Minimal single-object WebDAV server: GET, conditional PUT, MKCOL. When
-/// `hostile` is armed it rewrites the object (fresh ETag, same body) right
-/// AFTER serving each GET — the other device published between this client's
-/// verified read and its conditional PUT, so every PUT fails with 412.
+/// Minimal single-object WebDAV server with a real staged publication: GET,
+/// HEAD, conditional PUT, MOVE (`Overwrite` and `If-Match` on the
+/// destination), DELETE and a PROPFIND listing of the parent collection.
+/// The object's own path is `store`; a path ending in `.hsptmp-<32 hex>` is
+/// a publication temporary beside it. When `hostile` is armed it rewrites
+/// the object (fresh ETag, same body) right AFTER serving each GET — the
+/// other device published between this client's verified read and its
+/// conditional MOVE, so every MOVE fails with 412.
 struct Dav {
+    /// The final object: its ETag and bytes.
     store: std::sync::Mutex<Option<(String, Vec<u8>)>>,
+    /// Its path, as last written or read (the listing names it).
+    object: std::sync::Mutex<String>,
+    /// Publication temporaries by path: ETag and the bytes received.
+    temporaries: std::sync::Mutex<std::collections::BTreeMap<String, (String, Vec<u8>)>>,
     collection: std::sync::Mutex<bool>,
     hostile: std::sync::atomic::AtomicBool,
-    /// When armed, a PUT is stored but its response is never written: the
+    /// When armed, a MOVE is performed but its response is never written: the
     /// cloud write happened, the client only knows the outcome is unknown.
     blackhole: std::sync::atomic::AtomicBool,
     /// Validator stripping, the way a reverse proxy or tunnel in front of a
     /// WebDAV server behaves: `1` = a successful PUT carries no ETag while
-    /// GET keeps its own (conditions are still evaluated upstream); `2` =
-    /// neither PUT nor GET carries an ETag or Last-Modified, and conditional
+    /// GET and HEAD keep their own (conditions are still evaluated upstream);
+    /// `2` = nothing carries an ETag or Last-Modified, and conditional
     /// headers are not evaluated at all (a server without validators has
     /// nothing to compare).
     strip: std::sync::atomic::AtomicU8,
-    /// The precondition each PUT carried, in order: `create`, `match` or
+    /// The precondition each evaluated conditional write (MOVE, or the direct
+    /// PUT of a server without MOVE) carried, in order: `create`, `match` or
     /// `none` (a publication no server ETag could guard).
     preconditions: std::sync::Mutex<Vec<&'static str>>,
     /// Test hook for a concurrent writer: when non-zero, the request that
@@ -35,12 +45,26 @@ struct Dav {
     park: std::sync::atomic::AtomicUsize,
     parked: tokio::sync::Notify,
     release: tokio::sync::Notify,
-    /// Every request's method and target, to assert the exact object path.
-    requests: std::sync::Mutex<Vec<(String, String)>>,
+    /// Every request's method, target and — for a MOVE — its Destination.
+    requests: std::sync::Mutex<Vec<(String, String, Option<String>)>>,
+    /// MOVE answers 405: a server without MOVE.
+    no_move: std::sync::atomic::AtomicBool,
+    /// When armed, a MOVE's `If-Match` is evaluated against the SOURCE (the
+    /// temporary), so every conditional MOVE is refused with 412 while the
+    /// object itself is untouched.
+    if_match_on_source: std::sync::atomic::AtomicBool,
+    /// When non-zero, the next PUT keeps only this many bytes of its body,
+    /// stores them under the target (a server that writes what arrived) and
+    /// closes before any response: an upload that broke off halfway. `cut`
+    /// records what landed where.
+    cut: std::sync::atomic::AtomicUsize,
+    cut_landed: std::sync::Mutex<Option<(String, usize)>>,
 }
 fn new_dav() -> Dav {
     Dav {
         store: std::sync::Mutex::new(None),
+        object: std::sync::Mutex::new(String::new()),
+        temporaries: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         collection: std::sync::Mutex::new(false),
         hostile: std::sync::atomic::AtomicBool::new(false),
         blackhole: std::sync::atomic::AtomicBool::new(false),
@@ -50,12 +74,35 @@ fn new_dav() -> Dav {
         parked: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
         requests: std::sync::Mutex::new(Vec::new()),
+        no_move: std::sync::atomic::AtomicBool::new(false),
+        if_match_on_source: std::sync::atomic::AtomicBool::new(false),
+        cut: std::sync::atomic::AtomicUsize::new(0),
+        cut_landed: std::sync::Mutex::new(None),
     }
+}
+
+/// The object path and the 32-hex suffix of a publication temporary.
+fn temporary(path: &str) -> Option<(String, String)> {
+    let index = path.rfind(".hsptmp-")?;
+    let suffix = &path[index + ".hsptmp-".len()..];
+    (suffix.len() == 32
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then(|| (path[..index].to_owned(), suffix.to_owned()))
+}
+/// The path of a Destination header (an absolute URL or a path).
+fn destination_path(destination: &str) -> String {
+    destination
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|index| rest[index..].to_owned()))
+        .unwrap_or_else(|| destination.to_owned())
 }
 
 async fn read_request(
     stream: &mut TcpStream,
-) -> Result<(String, String, Vec<(String, String)>, Vec<u8>), Error> {
+    state: &Dav,
+) -> Result<(String, String, Vec<(String, String)>, Vec<u8>, bool), Error> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -82,18 +129,31 @@ async fn read_request(
         .find(|(name, _)| name == "content-length")
         .and_then(|(_, value)| value.parse().ok())
         .unwrap_or(0);
+    let method = request.split(' ').next().unwrap_or_default().to_string();
+    let target = request.split(' ').nth(1).unwrap_or_default().to_string();
+    // With `cut` armed, the next PUT's connection breaks off after that many
+    // body bytes (any other request leaves it armed).
+    let cut = if method == "PUT" {
+        state.cut.swap(0, std::sync::atomic::Ordering::SeqCst)
+    } else {
+        0
+    };
+    let broken = cut > 0 && cut < content_length;
+    let limit = if cut > 0 {
+        content_length.min(cut)
+    } else {
+        content_length
+    };
     let mut body = buffer[header_end + 4..].to_vec();
-    while body.len() < content_length {
+    while body.len() < limit {
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
             break;
         }
         body.extend_from_slice(&chunk[..n]);
     }
-    body.truncate(content_length);
-    let method = request.split(' ').next().unwrap_or_default().to_string();
-    let target = request.split(' ').nth(1).unwrap_or_default().to_string();
-    Ok((method, target, headers, body))
+    body.truncate(limit);
+    Ok((method, target, headers, body, broken))
 }
 
 async fn serve(listener: TcpListener, state: std::sync::Arc<Dav>) {
@@ -109,21 +169,43 @@ async fn serve(listener: TcpListener, state: std::sync::Arc<Dav>) {
     }
 }
 
+/// One `<D:response>` of a listing.
+fn listed(href: &str, collection: bool) -> String {
+    let resource = if collection {
+        "<D:resourcetype><D:collection/></D:resourcetype>"
+    } else {
+        ""
+    };
+    format!(
+        "<D:response><D:href>{href}</D:href><D:propstat><D:prop>{resource}<D:getlastmodified>Fri, 12 Dec 2026 12:33:16 GMT</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+    )
+}
+
 async fn handle(stream: &mut TcpStream, state: std::sync::Arc<Dav>) -> Result<(), Error> {
-    let (method, target, headers, body) = read_request(stream).await?;
-    state
-        .requests
-        .lock()
-        .unwrap()
-        .push((method.clone(), target));
+    let (method, target, headers, body, broken) = read_request(stream, &state).await?;
+    let path = target
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_string();
     let header = |name: &str| {
         headers
             .iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.clone())
     };
-    let mut payload: Vec<u8> = Vec::new();
+    state
+        .requests
+        .lock()
+        .unwrap()
+        .push((method.clone(), path.clone(), header("destination")));
+    let staging = temporary(&path);
+    let strip = state.strip.load(std::sync::atomic::Ordering::Acquire);
+    let reply = |status: &str, headers: &str| {
+        format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n{headers}Connection: close\r\n\r\n")
+    };
     let response: String;
+    let mut payload: Vec<u8> = Vec::new();
     match method.as_str() {
         "MKCOL" => {
             let mut collection = state.collection.lock().unwrap();
@@ -135,73 +217,118 @@ async fn handle(stream: &mut TcpStream, state: std::sync::Arc<Dav>) -> Result<()
                 "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n".into()
             };
         }
-        "GET" => {
-            if state
-                .park
-                .try_update(
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::SeqCst,
-                    |left| left.checked_sub(1),
-                )
-                .is_ok_and(|left| left == 1)
+        "PROPFIND" => {
+            let parent = path.trim_end_matches('/').to_owned();
+            let in_collection = |candidate: &str| {
+                candidate
+                    .rsplit_once('/')
+                    .is_some_and(|(directory, _)| directory == parent)
+            };
+            let mut xml = format!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">{}",
+                listed(&format!("{parent}/"), true)
+            );
+            let object = state.object.lock().unwrap().clone();
+            if !object.is_empty() && in_collection(&object) {
+                xml += &listed(&object, false);
+            }
+            let temporaries = state.temporaries.lock().unwrap();
+            for temporary in temporaries.keys() {
+                if in_collection(temporary) {
+                    xml += &listed(temporary, false);
+                }
+            }
+            drop(temporaries);
+            xml += "</D:multistatus>";
+            response = format!(
+                "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                xml.len()
+            );
+            payload = xml.into_bytes();
+        }
+        "GET" | "HEAD" => {
+            if method == "GET"
+                && state
+                    .park
+                    .try_update(
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                        |left| left.checked_sub(1),
+                    )
+                    .is_ok_and(|left| left == 1)
             {
                 state.parked.notify_one();
                 let released = state.release.notified();
                 tokio::pin!(released);
                 let _ = tokio::time::timeout(Duration::from_secs(30), released).await;
             }
-            let mut store = state.store.lock().unwrap();
-            let served = store.clone();
-            if state.hostile.load(std::sync::atomic::Ordering::Acquire) && served.is_some() {
-                // Serve the current body and ETag, then move the object the
-                // way a second device's successful publication would.
-                let next = format!("dav-hostile-{}", uuid());
-                if let Some((_, bytes)) = &*store {
-                    *store = Some((next, bytes.clone()));
+            let served = match &staging {
+                // A temporary is readable too: the staging is a real object.
+                Some(_) => state.temporaries.lock().unwrap().get(&path).cloned(),
+                None => {
+                    let mut store = state.store.lock().unwrap();
+                    let served = store.clone();
+                    if state.hostile.load(std::sync::atomic::Ordering::Acquire) && served.is_some()
+                    {
+                        // Serve the current body and ETag, then move the object
+                        // the way a second device's successful publication would.
+                        let next = format!("dav-hostile-{}", uuid());
+                        if let Some((_, bytes)) = &*store {
+                            *store = Some((next, bytes.clone()));
+                        }
+                    }
+                    served
                 }
-            }
+            };
             match served {
                 Some((etag, bytes)) => {
-                    payload = bytes;
-                    // Mode 2 strips every validator from GET as well.
-                    response = if state.strip.load(std::sync::atomic::Ordering::Acquire) == 2 {
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
-                            payload.len()
-                        )
+                    // Mode 2 strips every validator from GET and HEAD as well.
+                    let validator = if strip == 2 {
+                        String::new()
                     } else {
-                        format!(
-                            "HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
-                            payload.len()
-                        )
+                        format!("ETag: \"{etag}\"\r\n")
                     };
+                    response = format!(
+                        "HTTP/1.1 200 OK\r\n{validator}Content-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    if method == "GET" {
+                        payload = bytes;
+                    }
                 }
                 None => response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into(),
             }
         }
-        "PUT" if state.blackhole.load(std::sync::atomic::Ordering::Acquire) => {
-            // Store exactly like a successful conditional publication, then
-            // drop the connection without any response.
-            let allowed = if let Some(value) = header("if-none-match") {
-                !state.store.lock().unwrap().is_some() && value.trim() == "*"
+        // The upload broke off halfway: what arrived was stored under the
+        // target, and the connection closes before any response.
+        "PUT" if broken => {
+            let received = (path.clone(), body.len());
+            if staging.is_some() {
+                let etag = format!("dav-{}", uuid());
+                state.temporaries.lock().unwrap().insert(path, (etag, body));
             } else {
-                header("if-match").is_some_and(|value| {
-                    state
-                        .store
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .is_some_and(|(etag, _)| format!("\"{etag}\"") == value)
-                })
-            };
-            if allowed {
                 let etag = format!("dav-{}", uuid());
                 *state.store.lock().unwrap() = Some((etag, body));
+                *state.object.lock().unwrap() = path;
             }
+            *state.cut_landed.lock().unwrap() = Some(received);
             return Ok(());
         }
+        // A temporary has a fresh random name: it is stored unconditionally.
+        "PUT" if staging.is_some() => {
+            let etag = format!("dav-{}", uuid());
+            state
+                .temporaries
+                .lock()
+                .unwrap()
+                .insert(path, (etag.clone(), body));
+            response = if strip == 0 {
+                reply("201 Created", &format!("ETag: \"{etag}\"\r\n"))
+            } else {
+                reply("201 Created", "")
+            };
+        }
         "PUT" => {
-            let strip = state.strip.load(std::sync::atomic::Ordering::Acquire);
             let exists = state.store.lock().unwrap().is_some();
             let create = header("if-none-match");
             let r#match = header("if-match");
@@ -229,19 +356,103 @@ async fn handle(stream: &mut TcpStream, state: std::sync::Arc<Dav>) -> Result<()
             if allowed {
                 let etag = format!("dav-{}", uuid());
                 *state.store.lock().unwrap() = Some((etag.clone(), body));
+                *state.object.lock().unwrap() = path;
                 response = if strip == 0 {
-                    format!(
-                        "HTTP/1.1 204 No Content\r\nETag: \"{etag}\"\r\nContent-Length: 0\r\n\r\n"
-                    )
+                    reply("204 No Content", &format!("ETag: \"{etag}\"\r\n"))
                 } else {
                     // Stored; the proxy stripped the ETag from this answer.
-                    "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".into()
+                    reply("201 Created", "")
                 };
             } else {
-                response = "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n".into();
+                response = reply("412 Precondition Failed", "");
             }
         }
-        _ => response = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n".into(),
+        "MOVE" => {
+            if staging.is_none() || header("destination").is_none() {
+                response = reply("400 Bad Request", "");
+            } else if state.no_move.load(std::sync::atomic::Ordering::Acquire) {
+                response = reply("405 Method Not Allowed", "");
+            } else {
+                let destination = destination_path(&header("destination").unwrap());
+                if temporary(&destination).is_some() {
+                    response = reply("400 Bad Request", "");
+                } else {
+                    let overwrite = header("overwrite").is_none_or(|value| value == "T");
+                    let r#match = header("if-match");
+                    state
+                        .preconditions
+                        .lock()
+                        .unwrap()
+                        .push(match (&r#match, overwrite) {
+                            (Some(_), _) => "match",
+                            (None, false) => "create",
+                            _ => "none",
+                        });
+                    let source_tag = state
+                        .temporaries
+                        .lock()
+                        .unwrap()
+                        .get(&path)
+                        .map(|(etag, _)| etag.clone());
+                    let store = state.store.lock().unwrap();
+                    let exists = store.is_some();
+                    // Mode 2: no validator exists, so no condition can be evaluated.
+                    let etag_ok = strip == 2
+                        || match &r#match {
+                            None => true,
+                            Some(value) => {
+                                if state
+                                    .if_match_on_source
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    source_tag.is_some_and(|etag| format!("\"{etag}\"") == *value)
+                                } else {
+                                    matches!(&*store, Some((etag, _)) if format!("\"{etag}\"") == *value)
+                                }
+                            }
+                        };
+                    drop(store);
+                    if !(etag_ok && (overwrite || !exists)) {
+                        response = reply("412 Precondition Failed", "");
+                    } else {
+                        let moved = state.temporaries.lock().unwrap().remove(&path);
+                        let Some((etag, bytes)) = moved else {
+                            return Err(Error::other("MOVE of a missing temporary"));
+                        };
+                        // A rename keeps the temporary's ETag and bytes.
+                        *state.store.lock().unwrap() = Some((etag, bytes));
+                        *state.object.lock().unwrap() = destination;
+                        if state.blackhole.load(std::sync::atomic::Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        response = if exists {
+                            reply("204 No Content", "")
+                        } else {
+                            reply("201 Created", "")
+                        };
+                    }
+                }
+            }
+        }
+        "DELETE" => {
+            match &staging {
+                Some(_) => {
+                    let removed = state.temporaries.lock().unwrap().remove(&path).is_some();
+                    response = if removed {
+                        reply("204 No Content", "")
+                    } else {
+                        reply("404 Not Found", "")
+                    };
+                }
+                // No client may ever delete the object itself: a later GET
+                // would answer 404 and fail the test.
+                None => {
+                    *state.store.lock().unwrap() = None;
+                    response = reply("204 No Content", "");
+                }
+            }
+        }
+        _ => response = reply("405 Method Not Allowed", ""),
     }
     stream.write_all(response.as_bytes()).await?;
     if !payload.is_empty() {
@@ -250,7 +461,6 @@ async fn handle(stream: &mut TcpStream, state: std::sync::Arc<Dav>) -> Result<()
     stream.flush().await?;
     Ok(())
 }
-
 fn uuid() -> String {
     format!("{:032x}", rand::random::<u128>())
 }
@@ -1315,22 +1525,16 @@ async fn three_devices_one_dataset(
         }
     }
 
-    // The object path is the same for every spelling of the root.
+    // Every request stayed on the object's path, its temporaries and its
+    // collection, whatever spelling of the root the device used.
     if let Some(dav) = dav {
-        let requests = dav.requests.lock().unwrap().clone();
-        assert!(!requests.is_empty());
-        for (method, target) in &requests {
-            assert!(!target.contains("//"), "{method} {target}: doubled slash");
-            match method.as_str() {
-                "GET" | "PUT" => assert_eq!(target, "/dav/jia/hspterm/config.hspterm"),
-                "MKCOL" => assert_eq!(target, "/dav/jia/hspterm"),
-                other => panic!("unexpected {other} {target}"),
-            }
-        }
+        assert_object_requests(&dav, "/dav/jia/hspterm/config.hspterm", "/dav/jia/hspterm");
         assert_eq!(
-            requests
+            dav.requests
+                .lock()
+                .unwrap()
                 .iter()
-                .filter(|(method, _)| method == "MKCOL")
+                .filter(|(method, _, _)| method == "MKCOL")
                 .count(),
             3,
             "one MKCOL per device, not one per round"
@@ -1790,11 +1994,12 @@ async fn realistic_dataset_round_trips(
         let failed = status(&b3.owner);
         assert_eq!(failed["phase"], "failed", "round {attempt}: {failed}");
         assert_eq!(failed["write_unknown"], true, "round {attempt}: {failed}");
-        // The status names the step, the error and the transport outcome.
+        // The status names the step, the error and the transport outcome: the
+        // cloud write that went through unconfirmed is the MOVE into place.
         let detail = &failed["detail"];
         assert_eq!(detail["stage"], "confirm.publish", "{failed}");
         assert_eq!(detail["error"], "TransportError::WriteUnknown", "{failed}");
-        assert_eq!(detail["http"]["method"], "PUT", "{failed}");
+        assert_eq!(detail["http"]["method"], "MOVE", "{failed}");
         assert_eq!(detail["http"]["etag"], "not_applicable", "{failed}");
         assert!(
             detail["http"]["failure"].is_string(),
@@ -1819,7 +2024,7 @@ async fn realistic_dataset_round_trips(
         assert!(line.contains("first_contact=no"), "{line}");
         assert!(line.contains("derivation=v2"), "{line}");
         assert!(
-            line.contains("http=PUT:status=-,etag=n/a,failure="),
+            line.contains("http=MOVE:status=-,etag=n/a,failure="),
             "{line}"
         );
     }
@@ -1955,7 +2160,7 @@ async fn realistic_dataset_round_trips(
         assert_eq!(
             requests
                 .iter()
-                .filter(|(method, _)| method == "MKCOL")
+                .filter(|(method, _, _)| method == "MKCOL")
                 .count(),
             3,
             "one MKCOL per device"
@@ -2093,15 +2298,52 @@ fn tail(state: &std::sync::Arc<Dav>, count: usize) -> Vec<String> {
         .rev()
         .take(count)
         .rev()
-        .map(|(method, _)| method.clone())
+        .map(|(method, _, _)| method.clone())
         .collect()
 }
 /// Methods of the requests received since the server saw [mark] requests.
 fn since(state: &std::sync::Arc<Dav>, mark: usize) -> Vec<String> {
     state.requests.lock().unwrap()[mark..]
         .iter()
-        .map(|(method, _)| method.clone())
+        .map(|(method, _, _)| method.clone())
         .collect()
+}
+/// Whether `target` is a publication temporary of `object`.
+fn is_temporary(target: &str, object: &str) -> bool {
+    target
+        .strip_prefix(object)
+        .and_then(|rest| rest.strip_prefix(".hsptmp-"))
+        .is_some_and(|suffix| {
+            suffix.len() == 32
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+/// Every request the real driver sent stayed on the object, its temporaries
+/// and its parent collection, and every MOVE went to the object.
+fn assert_object_requests(dav: &std::sync::Arc<Dav>, object: &str, collection: &str) {
+    let requests = dav.requests.lock().unwrap().clone();
+    assert!(!requests.is_empty());
+    for (method, target, destination) in &requests {
+        assert!(!target.contains("//"), "{method} {target}: doubled slash");
+        match method.as_str() {
+            "GET" | "HEAD" => assert_eq!(target, object),
+            "MKCOL" => assert_eq!(target, collection),
+            // Every publication is staged beside the object and moved into
+            // place; only a leftover temporary is ever deleted.
+            "PUT" | "DELETE" => assert!(is_temporary(target, object), "{method} {target}"),
+            "MOVE" => {
+                assert!(is_temporary(target, object), "MOVE {target}");
+                assert_eq!(
+                    destination.as_deref().map(destination_path).as_deref(),
+                    Some(object),
+                    "MOVE {target}"
+                );
+            }
+            other => panic!("unexpected {other} {target}"),
+        }
+    }
 }
 async fn prepare_review(owner: &str, operation: &str) -> serde_json::Value {
     serde_json::from_str(
@@ -2135,12 +2377,12 @@ async fn finish_review(
 }
 
 /// The reported deployment, end to end through the real driver: a reverse
-/// proxy strips the ETag from every successful PUT (GET keeps its own). The
-/// first publication and every later one are confirmed by the read-back —
-/// never `write_unknown` again — and the ledger keeps the ETag the verifying
-/// GET returned.
+/// proxy strips the ETag from every successful PUT (GET and HEAD keep their
+/// own). The publication is staged beside the object, moved into place and
+/// confirmed by the HEAD of the final path — never `write_unknown` — and the
+/// ledger keeps the ETag that HEAD returned.
 #[tokio::test]
-async fn put_responses_without_an_etag_are_confirmed_by_read_back() {
+async fn put_responses_without_an_etag_are_confirmed_by_the_head_after_the_move() {
     let _guard = serial_guard().await;
     crate::run_log::clear();
     let dir = tempfile::tempdir().unwrap();
@@ -2163,14 +2405,19 @@ async fn put_responses_without_an_etag_are_confirmed_by_read_back() {
     assert_eq!(first["phase"], "committed", "{first}");
     assert_eq!(first["remote_published"], true, "{first}");
     assert_eq!(first["write_unknown"], false, "{first}");
-    // MKCOL, the 404, the PUT, then the GET that verified the published bytes.
-    assert_eq!(tail(&state, 4), ["MKCOL", "GET", "PUT", "GET"]);
+    // MKCOL, the 404, the staged PUT, the MOVE, then the HEAD that verified
+    // the stored length and named the object's ETag.
+    assert_eq!(tail(&state, 5), ["MKCOL", "GET", "PUT", "MOVE", "HEAD"]);
     assert_eq!(*state.preconditions.lock().unwrap(), ["create"]);
     let cloud = state.store.lock().unwrap().clone().unwrap();
     assert_eq!(
         ledger_validator().as_deref(),
         Some(cloud.0.as_str()),
-        "the ledger keeps the ETag the verifying GET returned"
+        "the ledger keeps the ETag the verifying HEAD returned"
+    );
+    assert!(
+        state.temporaries.lock().unwrap().is_empty(),
+        "nothing staged is left behind"
     );
     close(&mut a).await;
 
@@ -2191,10 +2438,10 @@ async fn put_responses_without_an_etag_are_confirmed_by_read_back() {
     assert_eq!(
         ledger_validator().as_deref(),
         Some(cloud.0.as_str()),
-        "the ledger keeps the ETag the verifying GET returned"
+        "the ledger keeps the ETag the verifying HEAD returned"
     );
     // An idle round publishes nothing; an edit publishes through the
-    // read-back again.
+    // staged MOVE again.
     let idle = sync_round(&mut b).await.unwrap();
     assert_eq!(idle["remote_published"], false, "{idle}");
     edit_host_note(&host_b, "edited on the phone");
@@ -2204,7 +2451,7 @@ async fn put_responses_without_an_etag_are_confirmed_by_read_back() {
     assert_eq!(edited["phase"], "committed", "{edited}");
     assert_eq!(edited["remote_published"], true, "{edited}");
     assert_eq!(edited["write_unknown"], false, "{edited}");
-    assert_eq!(tail(&state, 3), ["GET", "PUT", "GET"]);
+    assert_eq!(tail(&state, 4), ["GET", "PUT", "MOVE", "HEAD"]);
     assert_eq!(
         *state.preconditions.lock().unwrap(),
         ["create", "match", "match"]
@@ -2226,12 +2473,13 @@ async fn put_responses_without_an_etag_are_confirmed_by_read_back() {
     crate::run_log::clear();
 }
 
-/// A server that returns no validator at all (no ETag on PUT or GET, no
-/// Last-Modified; conditional headers unevaluated), through the real driver.
-/// A fresh device adopts; a local edit publishes as GET-compare, PUT,
-/// GET-verify; and another device's write that lands either before the
-/// comparison or right after this device's own is reported as the remote
-/// race and merged on the retry — never overwritten, never `write_unknown`.
+/// A server that returns no validator at all (no ETag on PUT, GET or HEAD,
+/// no Last-Modified; conditional headers unevaluated), through the real
+/// driver. A fresh device adopts; a local edit publishes as GET-compare,
+/// staged PUT, MOVE, HEAD, GET-verify; and another device's write that lands
+/// either before the comparison or right after this device's own is reported
+/// as the remote race and merged on the retry — never overwritten, never
+/// `write_unknown`.
 #[tokio::test]
 async fn no_validator_server_converges_and_never_overwrites_another_device() {
     let _guard = serial_guard().await;
@@ -2264,7 +2512,8 @@ async fn no_validator_server_converges_and_never_overwrites_another_device() {
         "the ledger must record a content validator"
     );
     assert_eq!(state.store.lock().unwrap().clone(), original);
-    // Its own edit publishes as compare, write, verify — with no If-Match.
+    // Its own edit publishes as compare, staged write, MOVE, verify — with
+    // no If-Match anywhere.
     state.preconditions.lock().unwrap().clear();
     edit_host_note(&shared, "edited on the phone");
     let published = sync_round(&mut phone)
@@ -2274,7 +2523,7 @@ async fn no_validator_server_converges_and_never_overwrites_another_device() {
     assert_eq!(published["remote_published"], true, "{published}");
     assert_eq!(published["write_unknown"], false, "{published}");
     assert_eq!(*state.preconditions.lock().unwrap(), ["none"]);
-    assert_eq!(tail(&state, 3), ["GET", "PUT", "GET"]);
+    assert_eq!(tail(&state, 5), ["GET", "PUT", "MOVE", "HEAD", "GET"]);
     let phone_bytes = state.store.lock().unwrap().clone();
     assert_ne!(phone_bytes, original, "the phone's edit reached the cloud");
     let idle = sync_round(&mut phone).await.unwrap();
@@ -2365,8 +2614,9 @@ async fn no_validator_server_converges_and_never_overwrites_another_device() {
     let review = prepare_review(&owner, &operation).await;
     assert_eq!(review["phase"], "review", "{review}");
     let mark = state.requests.lock().unwrap().len();
-    // The comparison passes and the write lands; the verifying GET is parked
-    // and the other device's object replaces the published bytes.
+    // The comparison passes and the write lands; the verifying GET (after
+    // the MOVE and its HEAD) is parked and the other device's object
+    // replaces the published bytes.
     state.park.store(2, std::sync::atomic::Ordering::Release);
     let token = review["review"]["token"].as_str().unwrap().to_owned();
     let confirming = tokio::spawn({
@@ -2376,15 +2626,19 @@ async fn no_validator_server_converges_and_never_overwrites_another_device() {
     tokio::time::timeout(Duration::from_secs(30), state.parked.notified())
         .await
         .unwrap();
-    assert_eq!(since(&state, mark), ["GET", "PUT", "GET"]);
+    assert_eq!(since(&state, mark), ["GET", "PUT", "MOVE", "HEAD", "GET"]);
     *state.store.lock().unwrap() = later.clone();
     state.release.notify_one();
     let after: serde_json::Value =
         serde_json::from_str(&confirming.await.unwrap().unwrap()).unwrap();
     assert_eq!(after["phase"], "review", "{after}");
     assert!(after["error"].is_null(), "{after}");
-    // Comparison, write, read-back, then the re-read of the moved object.
-    assert_eq!(since(&state, mark), ["GET", "PUT", "GET", "GET"]);
+    // Comparison, staged write, MOVE, HEAD, read-back, then the re-read of
+    // the moved object.
+    assert_eq!(
+        since(&state, mark),
+        ["GET", "PUT", "MOVE", "HEAD", "GET", "GET"]
+    );
     let settled = finish_review(&owner, &operation, after).await;
     assert_eq!(settled["phase"], "committed", "{settled}");
     assert_eq!(settled["write_unknown"], false, "{settled}");
@@ -2595,4 +2849,365 @@ fn failure_line() -> String {
         .find(|line| line.contains("configuration_sync") && line.contains("status="))
         .unwrap_or_default()
         .to_owned()
+}
+
+// ===== Atomic publication: staged temporary, MOVE, verified length =====
+const OBJECT: &str = "/dav/hspterm/config.hspterm";
+
+/// The reported failure, end to end: the upload breaks off halfway (the
+/// server received only part of the body and stored what arrived). The cloud
+/// object is exactly what it was — every device still reads it — the half
+/// object landed under the TEMPORARY's name only, that temporary is removed,
+/// the round reports an unknown write (nothing published), and the next
+/// round publishes normally.
+#[tokio::test]
+async fn an_upload_that_breaks_off_leaves_the_cloud_object_untouched() {
+    let _guard = serial_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = format!("http://127.0.0.1:{port}/dav/");
+    let state = std::sync::Arc::new(new_dav());
+    tokio::spawn(serve(listener, state.clone()));
+    let path_a = dir.path().join("device-a.vault");
+    unlock(&path_a).await;
+    let host = add_host("A host", "a-endpoint.invalid");
+    save_settings(&root);
+    let mut a = open_device().await;
+    let first = sync_round(&mut a).await.unwrap();
+    assert_eq!(first["phase"], "committed", "{first}");
+    assert_eq!(tail(&state, 5), ["MKCOL", "GET", "PUT", "MOVE", "HEAD"]);
+    let before = state.store.lock().unwrap().clone().unwrap();
+    assert!(
+        before.1.len() > 200,
+        "a real object, longer than the cut: {} bytes",
+        before.1.len()
+    );
+
+    // The next upload breaks off after 200 bytes.
+    edit_host_note(&host, "edited during the broken upload");
+    state.cut.store(200, std::sync::atomic::Ordering::Release);
+    sync_round(&mut a).await.unwrap_err();
+    let view = status(&a.owner);
+    assert_eq!(view["phase"], "failed", "{view}");
+    assert_eq!(view["write_unknown"], true, "{view}");
+    assert_eq!(view["remote_published"], false, "{view}");
+    // The object is untouched, the half object landed beside it only, and
+    // that temporary is gone.
+    assert_eq!(
+        state.store.lock().unwrap().clone().unwrap(),
+        before,
+        "the stored object is exactly what it was"
+    );
+    let (landed, received) = state.cut_landed.lock().unwrap().clone().unwrap();
+    assert!(
+        landed.starts_with(&format!("{OBJECT}.hsptmp-")),
+        "the half body landed under the temporary: {landed}"
+    );
+    assert_eq!(received, 200);
+    assert!(
+        state.temporaries.lock().unwrap().is_empty(),
+        "the half object's temporary is removed"
+    );
+    assert_eq!(tail(&state, 3), ["GET", "PUT", "DELETE"]);
+
+    // The next round reads the old object whole and lands the edit.
+    let retried = sync_round(&mut a).await.unwrap();
+    assert_eq!(retried["phase"], "committed", "{retried}");
+    assert_eq!(retried["remote_published"], true, "{retried}");
+    assert_eq!(retried["write_unknown"], false, "{retried}");
+    let cloud = state.store.lock().unwrap().clone().unwrap();
+    assert_ne!(cloud.1, before.1, "the edit reached the cloud");
+    assert_eq!(tail(&state, 4), ["GET", "PUT", "MOVE", "HEAD"]);
+    assert!(state.temporaries.lock().unwrap().is_empty());
+    close(&mut a).await;
+}
+
+/// A server without MOVE: the publication falls back to the direct
+/// conditional PUT to the object's own path, the stored length is verified
+/// by HEAD, the temporary is removed, the ledger keeps the verified ETag, and
+/// a concurrently publishing peer still surfaces as the remote race.
+#[tokio::test]
+async fn a_server_without_move_publishes_through_the_verified_direct_put() {
+    let _guard = serial_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = format!("http://127.0.0.1:{port}/dav/");
+    let state = std::sync::Arc::new(new_dav());
+    state
+        .no_move
+        .store(true, std::sync::atomic::Ordering::Release);
+    tokio::spawn(serve(listener, state.clone()));
+    let path_a = dir.path().join("device-a.vault");
+    unlock(&path_a).await;
+    let host = add_host("A host", "a-endpoint.invalid");
+    save_settings(&root);
+    let mut a = open_device().await;
+    let first = sync_round(&mut a).await.unwrap();
+    assert_eq!(first["phase"], "committed", "{first}");
+    assert_eq!(first["write_unknown"], false, "{first}");
+    assert_eq!(
+        tail(&state, 7),
+        ["MKCOL", "GET", "PUT", "MOVE", "DELETE", "PUT", "HEAD"]
+    );
+    assert_eq!(*state.preconditions.lock().unwrap(), ["create"]);
+    assert!(
+        state.temporaries.lock().unwrap().is_empty(),
+        "the unused temporary is removed"
+    );
+    let cloud = state.store.lock().unwrap().clone().unwrap();
+    assert_eq!(ledger_validator().as_deref(), Some(cloud.0.as_str()));
+
+    edit_host_note(&host, "edited without move");
+    let second = sync_round(&mut a).await.unwrap();
+    assert_eq!(second["phase"], "committed", "{second}");
+    assert_eq!(
+        tail(&state, 6),
+        ["GET", "PUT", "MOVE", "DELETE", "PUT", "HEAD"]
+    );
+    assert_eq!(*state.preconditions.lock().unwrap(), ["create", "match"]);
+    assert!(state.temporaries.lock().unwrap().is_empty());
+    let cloud = state.store.lock().unwrap().clone().unwrap();
+    assert_eq!(ledger_validator().as_deref(), Some(cloud.0.as_str()));
+
+    // A concurrently publishing peer: the direct PUT's 412 keeps the remote
+    // race semantics, and the burst's end converges.
+    edit_host_note(&host, "edited during the race");
+    state
+        .hostile
+        .store(true, std::sync::atomic::Ordering::Release);
+    let observed = loop {
+        match sync_round(&mut a).await {
+            Ok(state) if state["phase"] == "failed" => break state,
+            Err(_) => {
+                let failure = status(&a.owner);
+                if failure["phase"] == "failed" {
+                    break failure;
+                }
+            }
+            Ok(_) => panic!("a hostile peer must fail the round"),
+        }
+    };
+    assert_eq!(observed["error"], "remote_changed", "{observed}");
+    state
+        .hostile
+        .store(false, std::sync::atomic::Ordering::Release);
+    let recovered = sync_round(&mut a).await.unwrap();
+    assert_eq!(recovered["phase"], "committed", "{recovered}");
+    assert_eq!(host_note(&host), "edited during the race");
+    close(&mut a).await;
+}
+
+/// A rollback publishes the selected revision like every other publication:
+/// staged beside the object, moved into place under the frozen validator and
+/// verified by the HEAD of the final path; the restored configuration is what
+/// every device reads afterwards.
+#[tokio::test]
+async fn snapshot_rollback_is_published_atomically() {
+    let _guard = serial_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = format!("http://127.0.0.1:{port}/dav/");
+    let state = std::sync::Arc::new(new_dav());
+    tokio::spawn(serve(listener, state.clone()));
+    let path_a = dir.path().join("device-a.vault");
+    unlock(&path_a).await;
+    let host = add_host("A host", "a-endpoint.invalid");
+    edit_host_note(&host, "first version");
+    save_settings(&root);
+    let mut a = open_device().await;
+    assert_eq!(sync_round(&mut a).await.unwrap()["phase"], "committed");
+    edit_host_note(&host, "second version");
+    assert_eq!(sync_round(&mut a).await.unwrap()["phase"], "committed");
+    // The round after the publication lists the retained revision.
+    let idle = sync_round(&mut a).await.unwrap();
+    assert_eq!(idle["remote_published"], false, "{idle}");
+    let view = status(&a.owner);
+    let snapshots = view["snapshots"].as_array().cloned().unwrap_or_default();
+    assert_eq!(
+        snapshots.len(),
+        1,
+        "the previous cloud revision is retained: {view}"
+    );
+    let id = snapshots[0]["id"].as_str().unwrap().to_owned();
+
+    let owner = a.owner.clone();
+    let operation = crate::configuration_sync::reserve(&owner).unwrap();
+    a.operation = Some(operation.clone());
+    let review: serde_json::Value = serde_json::from_str(
+        &crate::configuration_sync::prepare_snapshot(owner.clone(), operation.clone(), id)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(review["phase"], "review", "{review}");
+    assert_eq!(review["review"]["uploads"], true, "{review}");
+    assert!(
+        review["review"]["summary"]["diverged"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{review}"
+    );
+    let mark = state.requests.lock().unwrap().len();
+    let token = review["review"]["token"].as_str().unwrap().to_owned();
+    let rolled: serde_json::Value = serde_json::from_str(
+        &crate::configuration_sync::confirm(owner.clone(), operation.clone(), token)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rolled["phase"], "committed", "{rolled}");
+    assert_eq!(rolled["remote_published"], true, "{rolled}");
+    assert_eq!(rolled["write_unknown"], false, "{rolled}");
+    assert_eq!(host_note(&host), "first version");
+    // The confirm publishes the frozen revision like any other publication:
+    // staged beside the object, moved into place, verified by HEAD.
+    assert_eq!(since(&state, mark), ["PUT", "MOVE", "HEAD"]);
+    assert_eq!(
+        *state.preconditions.lock().unwrap(),
+        ["create", "match", "match"]
+    );
+    assert!(state.temporaries.lock().unwrap().is_empty());
+    let cloud = state.store.lock().unwrap().clone().unwrap();
+    assert_eq!(ledger_validator().as_deref(), Some(cloud.0.as_str()));
+    a.operation = None;
+
+    // The next round reads the restored object as current.
+    let after = sync_round(&mut a).await.unwrap();
+    assert_eq!(after["phase"], "committed", "{after}");
+    assert_eq!(after["remote_published"], false, "{after}");
+    assert_eq!(host_note(&host), "first version");
+    close(&mut a).await;
+}
+
+/// A server that evaluates `If-Match` on the SOURCE of a MOVE refuses every
+/// conditional move while the object is untouched. The publication still
+/// lands: the object is read back, found unchanged, and the MOVE is repeated
+/// without a condition — never `write_unknown`, never a dialog again.
+#[tokio::test]
+async fn a_move_refused_while_the_object_is_unchanged_still_publishes() {
+    let _guard = serial_guard().await;
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = format!("http://127.0.0.1:{port}/dav/");
+    let state = std::sync::Arc::new(new_dav());
+    state
+        .if_match_on_source
+        .store(true, std::sync::atomic::Ordering::Release);
+    tokio::spawn(serve(listener, state.clone()));
+    let path_a = dir.path().join("desktop.vault");
+    let path_b = dir.path().join("laptop.vault");
+    unlock(&path_a).await;
+    add_host("Desktop host", "desktop-endpoint.invalid");
+    save_settings(&root);
+    let mut a = open_device().await;
+    assert_eq!(sync_round(&mut a).await.unwrap()["phase"], "committed");
+    close(&mut a).await;
+    unlock(&path_b).await;
+    let host_b = add_host("Laptop host", "laptop-endpoint.invalid");
+    save_settings(&root);
+    let mut b = open_device().await;
+    let joined = sync_round_toward(&mut b, "local").await.unwrap();
+    assert_eq!(joined["phase"], "committed", "{joined}");
+    assert_eq!(joined["write_unknown"], false, "{joined}");
+    assert_eq!(joined["remote_published"], true, "{joined}");
+    // The refused conditional MOVE, the GET that found the object unchanged,
+    // the unconditional MOVE and its HEAD.
+    assert_eq!(
+        tail(&state, 6),
+        ["GET", "PUT", "MOVE", "GET", "MOVE", "HEAD"]
+    );
+    assert_eq!(
+        *state.preconditions.lock().unwrap(),
+        ["create", "match", "none"]
+    );
+    let cloud = state.store.lock().unwrap().clone().unwrap();
+    assert_eq!(ledger_validator().as_deref(), Some(cloud.0.as_str()));
+    edit_host_note(&host_b, "edited again");
+    let edited = sync_round(&mut b).await.unwrap();
+    assert_eq!(edited["phase"], "committed", "{edited}");
+    assert_eq!(
+        tail(&state, 6),
+        ["GET", "PUT", "MOVE", "GET", "MOVE", "HEAD"]
+    );
+    assert_eq!(
+        *state.preconditions.lock().unwrap(),
+        ["create", "match", "none", "match", "none"]
+    );
+    assert!(state.temporaries.lock().unwrap().is_empty());
+    close(&mut b).await;
+}
+
+/// The object as the reported failure left it — the header whole, the body
+/// cut in half (`envelope.shape`) — with a leftover temporary beside it. The
+/// read is reported as the damaged object it is, the leftover is removed
+/// best-effort, and the object itself is never touched; a whole object lists
+/// nothing.
+#[tokio::test]
+async fn a_half_written_cloud_object_removes_the_temporaries_beside_it() {
+    let _guard = serial_guard().await;
+    crate::run_log::clear();
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = format!("http://127.0.0.1:{port}/dav/");
+    let state = std::sync::Arc::new(new_dav());
+    tokio::spawn(serve(listener, state.clone()));
+    let path_a = dir.path().join("device-a.vault");
+    unlock(&path_a).await;
+    add_host("A host", "a-endpoint.invalid");
+    save_settings(&root);
+    let mut a = open_device().await;
+    assert_eq!(sync_round(&mut a).await.unwrap()["phase"], "committed");
+    let (etag, bytes) = state.store.lock().unwrap().clone().unwrap();
+    let mut half = bytes.clone();
+    half.truncate(bytes.len() / 2);
+    *state.store.lock().unwrap() = Some((etag.clone(), half.clone()));
+    state.temporaries.lock().unwrap().insert(
+        format!("{OBJECT}.hsptmp-{}", "a".repeat(32)),
+        ("leftover".into(), vec![1, 2, 3]),
+    );
+
+    let failed = sync_round(&mut a).await.unwrap_err();
+    assert!(failed.contains("未修改本机配置"), "{failed}");
+    let view = status(&a.owner);
+    assert_eq!(view["phase"], "failed", "{view}");
+    let reason = view["detail"]["reason"].as_str().unwrap();
+    assert!(
+        matches!(reason, "envelope.shape" | "envelope.short"),
+        "{view}"
+    );
+    assert_eq!(view["detail"]["object_bytes"], half.len());
+    assert_eq!(tail(&state, 3), ["GET", "PROPFIND", "DELETE"]);
+    assert!(
+        state.temporaries.lock().unwrap().is_empty(),
+        "the leftover temporary is removed"
+    );
+    assert_eq!(
+        state.store.lock().unwrap().clone(),
+        Some((etag.clone(), half.clone())),
+        "the object itself is never touched"
+    );
+    let line = failure_line();
+    assert!(
+        line.contains(&format!("object={}bytes/", half.len())),
+        "{line}"
+    );
+
+    // The whole object back in place: an ordinary round, no listing.
+    *state.store.lock().unwrap() = Some((etag, bytes));
+    let mark = state.requests.lock().unwrap().len();
+    let whole = sync_round(&mut a).await.unwrap();
+    assert_eq!(whole["phase"], "committed", "{whole}");
+    assert!(
+        !since(&state, mark).contains(&"PROPFIND".to_owned()),
+        "{:?}",
+        since(&state, mark)
+    );
+    crate::run_log::clear();
+    close(&mut a).await;
 }

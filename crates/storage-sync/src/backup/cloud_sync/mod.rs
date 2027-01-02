@@ -1044,9 +1044,11 @@ fn opaque_hex(value: &str, len: usize) -> bool {
 
 /// Absence is only an authenticated successful 404, not a timeout, denied
 /// request, missing ETag or decoding failure. A write is never blind: a strong
-/// server ETag guards it atomically through `If-Match`; without one (a content
-/// validator) the transport compares the stored content by GET immediately
-/// before the PUT and reads the published bytes back after it.
+/// server ETag guards the MOVE that replaces the object atomically through
+/// `If-Match` (a first creation may not overwrite at all); without one (a
+/// content validator) the transport compares the stored content by GET
+/// immediately before the staged upload, and every publication is verified
+/// by the stored length after it.
 #[derive(Clone)]
 pub enum PublicationCondition {
     CreateOnly,

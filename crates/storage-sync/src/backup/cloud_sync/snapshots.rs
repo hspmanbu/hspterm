@@ -158,6 +158,10 @@ impl Exchange {
     }
     /// Explicit rollback publishes a new revision. Preserve durable command
     /// history deletion knowledge and snapshot the current remote before writing.
+    /// Like every other publication, the revision is staged beside the cloud
+    /// object, moved into place under the frozen ETag and verified by the
+    /// stored length (`webdav::WebDav::publish`): an upload that breaks off
+    /// halfway leaves the cloud object as it was.
     pub fn restore_snapshot(
         &mut self,
         id: &str,

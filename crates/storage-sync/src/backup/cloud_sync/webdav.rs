@@ -1,23 +1,35 @@
 //! Exact-object WebDAV GET/conditional PUT plus ONE explicit first-sync MKCOL
-//! of the object's parent collection. No directory scans, nested MKCOL trees,
-//! DELETE, redirects, ambient proxy, SSH credentials or automatic retry.
+//! of the object's parent collection. No nested MKCOL trees, redirects,
+//! ambient proxy, SSH credentials or automatic retry. The only directory
+//! listing is the bounded PROPFIND of that one collection that removes a
+//! leftover publication temporary after a half-written object was read.
 //!
-//! A strong ETag is the preferred validator: it acknowledges a PUT and guards
-//! the next one atomically through `If-Match`. A server behind a reverse proxy
-//! or tunnel that strips the ETag from a 2xx PUT is still supported: the
-//! published bytes are read back and must match exactly, and the validator
-//! recorded for the object is the one that GET returned (its strong ETag,
-//! else the digest of the content). Without a strong ETag on GET either, a
-//! later publication cannot be conditional: it compares the stored content by
-//! GET immediately before the PUT and verifies the write by GET right after,
-//! so another device's write is never replaced unnoticed.
+//! A publication never writes the object's own path directly. The ciphertext
+//! goes to a random temporary name in the same collection, a WebDAV MOVE then
+//! replaces the object under the publication's condition (`Overwrite: F` for
+//! a first creation, `If-Match` on a strong ETag), and a HEAD of the final
+//! path must report exactly the published length. An upload that breaks off
+//! halfway therefore leaves the stored object as it was — the temporary is
+//! deleted on every failure path — and a server that reports another length
+//! gets one more attempt. A server without MOVE (405/501), or one that
+//! refuses a sibling name, gets the direct conditional PUT followed by the
+//! same HEAD check and the same single retransmission.
+//!
+//! A strong ETag is the preferred validator: it guards the replacement
+//! atomically through `If-Match`. A server or reverse proxy that strips the
+//! ETag is still supported: the published bytes are read back and must match
+//! exactly, and the validator recorded for the object is the one the final
+//! path returned (its strong ETag, else the digest of the content). Without a
+//! strong ETag a later publication cannot be conditional: it compares the
+//! stored content by GET immediately before the upload, so another device's
+//! write is never replaced unnoticed.
 //! The stored endpoint stays the exact derived object
 //! `<normalized root>hspterm/config.hspterm`; users only enter a root.
 use super::{
     Acknowledged, EntityTag, MAX_ENCRYPTED_BYTES, PendingUpload, PublicationCondition, RemoteRead,
     valid_last_modified,
 };
-use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, header};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url, header};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -26,6 +38,24 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
+
+/// Suffix of a publication's temporary object, in the object's own
+/// collection: `<object>.hsptmp-<32 hex>`, random per attempt so two devices
+/// publishing at once never share one.
+const TEMPORARY: &str = ".hsptmp-";
+const TEMPORARY_HEX: usize = 32;
+/// At most this many leftover temporaries one cleanup deletes.
+const MAX_LEFTOVERS: usize = 8;
+/// Bound on the PROPFIND body a cleanup reads.
+const MAX_LISTING_BYTES: usize = 256 * 1024;
+/// The wire header of an HSPTerm object, only as far as the transport must
+/// recognize a half-written object on a read (`envelope.rs` owns the format:
+/// magic, then the sealed block's length in its last 8 bytes).
+const ENVELOPE_MAGIC: &[u8; 8] = b"HSPSYN01";
+const ENVELOPE_HEADER: usize = 76;
+const DESTINATION: header::HeaderName = header::HeaderName::from_static("destination");
+const OVERWRITE: header::HeaderName = header::HeaderName::from_static("overwrite");
+const DEPTH: header::HeaderName = header::HeaderName::from_static("depth");
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
@@ -89,14 +119,16 @@ pub struct RequestDiag {
     pub failure: Option<&'static str>,
     /// The publication check this request served, when it served one: the GET
     /// that compares the stored content right before a write no server ETag
-    /// guards (`precondition`), and the GET that reads the published bytes
-    /// back after a PUT that returned no usable ETag (`readback`). `None` for
-    /// every other request.
+    /// guards (`precondition`), the GET that reads the published bytes back
+    /// after a write whose final path returned no usable ETag (`readback`),
+    /// and the HEAD that checks the stored length after every write
+    /// (`verify`). `None` for every other request.
     pub step: Option<&'static str>,
 }
-/// Diagnostic names of the two GETs a publication without a server ETag needs.
+/// Diagnostic names of the GETs and the HEAD a publication needs.
 const PRECONDITION: &str = "precondition";
 const READBACK: &str = "readback";
+const VERIFY: &str = "verify";
 
 /// One object URL, not a base directory. Creating parent directories is an
 /// explicit server-side setup task, never an implicit sync write elsewhere.
@@ -107,15 +139,56 @@ pub struct WebDav {
     /// Outcome of the most recent request on this client (diagnostic only).
     last: Mutex<Option<RequestDiag>>,
 }
-/// `Confirmed` is returned only for a verified write: the server answered the
-/// conditional PUT with a strong ETag, or the object was read back and holds
-/// exactly the published bytes. `PreconditionFailed` means the stored content
-/// is not the one this publication was built on (a 412, or another object on
-/// the GET before or after the write): nothing is acknowledged, and the
-/// driver re-reads and merges.
+/// `Confirmed` is returned only for a verified publication: the final path
+/// reported exactly the published length by HEAD, and a validator was found
+/// for it (the strong ETag of that HEAD or of a direct PUT's answer, else the
+/// one the read-back GET returned). `PreconditionFailed` means the stored
+/// object is not the one this publication was built on (a 412 on the MOVE or
+/// PUT, or another object on a GET before or after the write): nothing is
+/// acknowledged, and the driver re-reads and merges.
 pub enum PutResponse {
     Confirmed(Acknowledged),
     PreconditionFailed,
+}
+/// What one publication attempt established: the validator of the object now
+/// at the final path (its stored length verified), or that the stored object
+/// is not the one this publication was built on.
+enum Published {
+    Confirmed(EntityTag),
+    PreconditionFailed,
+}
+/// The outcome of one staged attempt. `Unsupported`: this server offers no
+/// MOVE (405/501). `Length`: the server accepted the write, but the final
+/// path does not report the published length — one more attempt is allowed.
+enum Stage {
+    Done(Published),
+    Unsupported,
+    Length,
+}
+/// The condition a MOVE carries on the destination.
+enum MoveCondition {
+    /// A first creation: `Overwrite: F`, so an object another device created
+    /// meanwhile is reported (412), never replaced.
+    Create,
+    /// `Overwrite: T`; a strong ETag guards the destination through
+    /// `If-Match`, a content validator (compared by GET before the upload)
+    /// guards nothing here.
+    Replace(Option<EntityTag>),
+    /// `Overwrite: T` without a condition: the object was just read and is
+    /// the expected one (a server whose `If-Match` refused the MOVE itself).
+    Unconditional,
+}
+enum Move {
+    Moved,
+    Unsupported,
+    Refused,
+}
+/// What the HEAD after a write reported for the final path.
+enum Stored {
+    /// Exactly the published length; its strong ETag, if the HEAD had one.
+    Exact(Option<EntityTag>),
+    /// Another length, no Content-Length, another status or no answer.
+    Other,
 }
 /// Outcome of the single first-sync MKCOL of the object's parent collection.
 pub enum CollectionReady {
@@ -347,8 +420,98 @@ impl WebDav {
     pub async fn read(&self, cancel: &CancellationToken) -> Result<RemoteRead> {
         tokio::select! { biased;
             _ = cancel.cancelled() => Err(TransportError::Cancelled),
-            result = self.fetch(None) => result,
+            result = self.read_inner() => result,
         }
+    }
+    /// A stored object that is half an HSPTerm envelope (`envelope.short`,
+    /// `envelope.shape`): an upload that broke off halfway used to leave that
+    /// at the object's own path, and a crashed publication may have left its
+    /// temporary beside it. The leftover is removed best-effort; the object
+    /// itself is never touched (its replacement is the user's explicit
+    /// decision) and the read's own outcome is unchanged.
+    async fn read_inner(&self) -> Result<RemoteRead> {
+        let read = self.fetch(None).await?;
+        if let RemoteRead::Present { ciphertext, .. } = &read
+            && half_written(ciphertext)
+        {
+            self.discard_temporaries_inner().await;
+        }
+        Ok(read)
+    }
+    /// Best-effort removal of leftover publication temporaries beside the
+    /// object: the parent collection is listed once (PROPFIND, Depth 1) and
+    /// every entry named `<object>.hsptmp-<32 hex>` is deleted, at most
+    /// [`MAX_LEFTOVERS`] of them. No other path is ever a target, no answer
+    /// is recorded and nothing is reported: a failure here leaves things as
+    /// they are.
+    pub async fn discard_temporaries(&self, cancel: &CancellationToken) {
+        tokio::select! { biased;
+            _ = cancel.cancelled() => (),
+            () = self.discard_temporaries_inner() => (),
+        }
+    }
+    async fn discard_temporaries_inner(&self) {
+        let method = match Method::from_bytes(b"PROPFIND") {
+            Ok(method) => method,
+            Err(_) => return,
+        };
+        let mut parent = self.parent();
+        if !parent.path().ends_with('/') {
+            let path = parent.path().to_owned();
+            parent.set_path(&format!("{path}/"));
+        }
+        let sent = self
+            .authenticate(self.client.request(method, parent))
+            .header(DEPTH, "1")
+            .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+            .body(
+                r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:getlastmodified/></d:prop></d:propfind>"#,
+            )
+            .send()
+            .await;
+        let mut response = match sent {
+            Ok(response) if response.status() == StatusCode::MULTI_STATUS => response,
+            _ => return,
+        };
+        let object = self.endpoint.path();
+        let mut listing = Vec::new();
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) => return,
+            };
+            if listing.len() + chunk.len() > MAX_LISTING_BYTES {
+                return;
+            }
+            listing.extend_from_slice(&chunk);
+        }
+        let mut removed = 0;
+        for path in hrefs(&listing) {
+            if removed == MAX_LEFTOVERS {
+                break;
+            }
+            // The entry's own name never builds the URL: the object's URL
+            // plus the matched suffix does, so nothing but a temporary of
+            // THIS object can ever be the target.
+            if let Some(suffix) = temporary_suffix(path, object) {
+                let mut url = self.endpoint.clone();
+                url.set_path(&format!("{object}{TEMPORARY}{suffix}"));
+                removed += 1;
+                let _ = self.authenticate(self.client.delete(url)).send().await;
+            }
+        }
+    }
+    /// The object's parent collection.
+    fn parent(&self) -> Url {
+        let path = self.endpoint.path();
+        let parent = match path.rfind('/') {
+            Some(index) if index > 0 => &path[..index],
+            _ => "/",
+        };
+        let mut collection = self.endpoint.clone();
+        collection.set_path(parent);
+        collection
     }
     /// One explicit MKCOL of the object's PARENT collection before the first
     /// synchronization of a WebDAV target. This is the ONLY directory write:
@@ -363,13 +526,7 @@ impl WebDav {
         }
     }
     async fn ensure_collection_inner(&self) -> Result<CollectionReady> {
-        let path = self.endpoint.path().to_owned();
-        let parent = match path.rfind('/') {
-            Some(index) if index > 0 => &path[..index],
-            _ => "/",
-        };
-        let mut collection = self.endpoint.clone();
-        collection.set_path(parent);
+        let collection = self.parent();
         let method =
             reqwest::Method::from_bytes(b"MKCOL").map_err(|_| TransportError::Configuration)?;
         let sent = self
@@ -523,71 +680,299 @@ impl WebDav {
         {
             return Ok(PutResponse::PreconditionFailed);
         }
-        let mut request = self
-            .authenticate(self.client.put(self.endpoint.clone()))
-            .header(header::CONTENT_TYPE, "application/octet-stream");
-        request = match upload.condition() {
-            PublicationCondition::CreateOnly => request.header(header::IF_NONE_MATCH, "*"),
-            PublicationCondition::Match(tag) => match tag.header_value() {
-                Some(value) => request.header(header::IF_MATCH, value),
-                // A content validator is not a server ETag. Sent as If-Match
-                // it would be ignored by a server without ETags or rejected
-                // forever; the GET above guards this write instead.
-                None => request,
-            },
+        let published = match self.staged(&upload).await? {
+            Some(published) => published,
+            // No MOVE here, or no temporary name accepted beside the object:
+            // the direct conditional PUT, verified the same way.
+            None => self.direct(&upload).await?,
         };
+        Ok(match published {
+            Published::Confirmed(etag) => PutResponse::Confirmed(upload.acknowledge(etag)),
+            Published::PreconditionFailed => PutResponse::PreconditionFailed,
+        })
+    }
+    /// The atomic publication. The ciphertext goes to a random temporary name
+    /// in the object's own collection, a MOVE replaces the object under the
+    /// publication's condition, and the final path must report exactly the
+    /// published length. A server that reports another length gets one more
+    /// attempt; a temporary that still exists after an attempt is deleted.
+    /// `None`: this server offers no MOVE, or refuses the temporary name.
+    async fn staged(&self, upload: &PendingUpload) -> Result<Option<Published>> {
+        for attempt in 0..2 {
+            let temporary = self.temporary();
+            let stage = match self.put(&temporary, upload.ciphertext(), None).await {
+                Ok(response) => match response.status() {
+                    StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
+                        match self.move_into_place(&temporary, upload).await {
+                            // The MOVE consumed the temporary: whatever the
+                            // final path shows now, nothing is left to remove.
+                            Ok(None) => {
+                                match self.stored_length(upload.ciphertext().len()).await {
+                                    Stored::Exact(Some(tag)) => {
+                                        Stage::Done(Published::Confirmed(tag))
+                                    }
+                                    // The final path returned no validator:
+                                    // the published bytes are read back and
+                                    // must match exactly.
+                                    Stored::Exact(None) => self
+                                        .read_back(upload.ciphertext())
+                                        .await
+                                        .map(Stage::Done)?,
+                                    Stored::Other => Stage::Length,
+                                }
+                            }
+                            // Refused, unsupported or failed: the temporary
+                            // is still there and is removed.
+                            Ok(Some(stage)) => {
+                                self.discard(&temporary).await;
+                                stage
+                            }
+                            Err(error) => {
+                                self.discard(&temporary).await;
+                                return Err(error);
+                            }
+                        }
+                    }
+                    StatusCode::UNAUTHORIZED => return Err(TransportError::Denied),
+                    // The object's own path may be writable where a sibling
+                    // is not (a path allowlist in front of the server):
+                    // nothing was stored, the direct publication takes over.
+                    StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => return Ok(None),
+                    status => {
+                        self.note(
+                            None,
+                            "PUT",
+                            Some(status.as_u16()),
+                            EtagState::NotApplicable,
+                            Some("status"),
+                        );
+                        self.discard(&temporary).await;
+                        return Err(TransportError::WriteUnknown);
+                    }
+                },
+                // The request may have reached storage before the failure:
+                // the temporary may hold half an object.
+                Err(error) => {
+                    self.discard(&temporary).await;
+                    return Err(error);
+                }
+            };
+            match stage {
+                Stage::Done(published) => return Ok(Some(published)),
+                Stage::Unsupported => return Ok(None),
+                // The server accepted the MOVE, but the final path reports
+                // another length: once more, then the outcome is unknown.
+                Stage::Length if attempt == 0 => {}
+                Stage::Length => return Err(TransportError::WriteUnknown),
+            }
+        }
+        Err(TransportError::WriteUnknown)
+    }
+    /// The MOVE of the temporary onto the object's path, under the
+    /// publication's condition. `None`: it moved (the temporary is gone).
+    /// `Some`: the attempt ended without a move — unsupported here, or a
+    /// genuine 412 — and the temporary still exists.
+    async fn move_into_place(
+        &self,
+        temporary: &Url,
+        upload: &PendingUpload,
+    ) -> Result<Option<Stage>> {
+        let mut condition = match upload.condition() {
+            PublicationCondition::CreateOnly => MoveCondition::Create,
+            // A content validator is not a server ETag. Sent as If-Match it
+            // would be ignored by a server without ETags or rejected forever;
+            // the GET before the upload guards this write instead.
+            PublicationCondition::Match(tag) if tag.is_content() => MoveCondition::Replace(None),
+            PublicationCondition::Match(tag) => MoveCondition::Replace(Some(tag.clone())),
+        };
+        loop {
+            match self.send_move(temporary, &condition).await? {
+                Move::Moved => return Ok(None),
+                Move::Unsupported => return Ok(Some(Stage::Unsupported)),
+                Move::Refused if matches!(condition, MoveCondition::Unconditional) => {
+                    return Ok(Some(Stage::Done(Published::PreconditionFailed)));
+                }
+                Move::Refused => {
+                    // A 412 is genuine when the object is no longer the one
+                    // this publication was built on. It is spurious on a
+                    // server that evaluates `If-Match` on the SOURCE of the
+                    // MOVE (RFC 9110 reads it that way): the object is still
+                    // the expected one — checked by GET, exactly like a
+                    // content validator — and the MOVE is repeated without
+                    // a condition.
+                    if !self.destination_unchanged(upload.condition()).await? {
+                        return Ok(Some(Stage::Done(Published::PreconditionFailed)));
+                    }
+                    condition = MoveCondition::Unconditional;
+                }
+            }
+        }
+    }
+    /// Whether the object is still the one a refused MOVE's condition named:
+    /// absent for a first creation, the expected validator otherwise. A
+    /// failed read is the read's own error (nothing moved).
+    async fn destination_unchanged(&self, condition: &PublicationCondition) -> Result<bool> {
+        match condition {
+            PublicationCondition::CreateOnly => {
+                if matches!(self.fetch(Some(PRECONDITION)).await?, RemoteRead::Missing) {
+                    return Ok(true);
+                }
+                self.rejected(PRECONDITION, "exists");
+                Ok(false)
+            }
+            PublicationCondition::Match(expected) => self.unchanged(expected.clone()).await,
+        }
+    }
+    /// The publication on a server without MOVE: the direct conditional PUT
+    /// to the object's own path, the same HEAD check and the same single
+    /// retransmission. The object's previous copy is gone the moment this
+    /// PUT starts, so this path is taken only when nothing can be staged.
+    async fn direct(&self, upload: &PendingUpload) -> Result<Published> {
+        for attempt in 0..2 {
+            let response = self
+                .put(
+                    &self.endpoint,
+                    upload.ciphertext(),
+                    Some(upload.condition()),
+                )
+                .await?;
+            let status = response.status();
+            let published = match status {
+                StatusCode::PRECONDITION_FAILED => Published::PreconditionFailed,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                    return Err(TransportError::Denied);
+                }
+                StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
+                    // Stored; the validator of the PUT's answer is kept in
+                    // case the HEAD carries none (a proxy may strip it).
+                    let (tag, state) = match classify_etag(&response) {
+                        Ok(tag) => (Some(tag), EtagState::Strong),
+                        Err(state) => (None, state),
+                    };
+                    self.note(None, "PUT", Some(status.as_u16()), state, None);
+                    match self.stored_length(upload.ciphertext().len()).await {
+                        Stored::Exact(Some(tag)) => Published::Confirmed(tag),
+                        Stored::Exact(None) => match tag {
+                            Some(tag) => Published::Confirmed(tag),
+                            None => self.read_back(upload.ciphertext()).await?,
+                        },
+                        Stored::Other if attempt == 0 => continue,
+                        Stored::Other => return Err(TransportError::WriteUnknown),
+                    }
+                }
+                // Server errors/redirects can arrive after a write reached
+                // storage. Preserve the local baseline, and re-read on a
+                // future explicit run.
+                _ => {
+                    self.note(
+                        None,
+                        "PUT",
+                        Some(status.as_u16()),
+                        EtagState::NotApplicable,
+                        Some("status"),
+                    );
+                    return Err(TransportError::WriteUnknown);
+                }
+            };
+            return Ok(published);
+        }
+        Err(TransportError::WriteUnknown)
+    }
+    /// A fresh temporary name for this object, in its own collection.
+    fn temporary(&self) -> Url {
+        let mut url = self.endpoint.clone();
+        let path = url.path().to_owned();
+        url.set_path(&format!(
+            "{path}{TEMPORARY}{:0width$x}",
+            rand::random::<u128>(),
+            width = TEMPORARY_HEX
+        ));
+        url
+    }
+    /// One PUT of the ciphertext. `condition` is carried only by the direct
+    /// publication; a temporary has a fresh random name and needs none.
+    async fn put(
+        &self,
+        url: &Url,
+        ciphertext: &[u8],
+        condition: Option<&PublicationCondition>,
+    ) -> Result<Response> {
+        let mut request = self
+            .authenticate(self.client.put(url.clone()))
+            .header(header::CONTENT_TYPE, "application/octet-stream");
+        if let Some(condition) = condition {
+            request = match condition {
+                PublicationCondition::CreateOnly => request.header(header::IF_NONE_MATCH, "*"),
+                PublicationCondition::Match(tag) => match tag.header_value() {
+                    Some(value) => request.header(header::IF_MATCH, value),
+                    None => request,
+                },
+            };
+        }
         // Only ciphertext enters the HTTP library. Its internal request buffer
         // cannot contain decrypted host credentials or command history.
-        let sent = request.body(upload.ciphertext().to_vec()).send().await;
-        let response = match sent {
-            Ok(response) => response,
-            Err(error) => {
+        // A fixed-size body carries its Content-Length, so a server always
+        // knows the full length before the first byte.
+        let response = self
+            .send(None, "PUT", request.body(ciphertext.to_vec()))
+            .await
+            .map_err(|_| {
                 // The request may have reached storage before the failure:
-                // the outcome stays unknown, the class tells a timeout apart
-                // from a refused/reset connection.
-                let failure = failure_class(&error);
-                self.note(
-                    None,
-                    "PUT",
-                    error.status().map(|s| s.as_u16()),
-                    EtagState::NotApplicable,
-                    Some(failure),
-                );
-                return Err(TransportError::WriteUnknown);
-            }
-        };
-        let status = response.status();
+                // the outcome stays unknown, the class (in the note) tells a
+                // timeout apart from a refused/reset connection.
+                TransportError::WriteUnknown
+            })?;
         self.note(
             None,
             "PUT",
+            Some(response.status().as_u16()),
+            EtagState::NotApplicable,
+            None,
+        );
+        Ok(response)
+    }
+    /// One MOVE of the temporary onto the object's path. `Overwrite: F` for
+    /// a first creation (412 once the object exists), `Overwrite: T` with the
+    /// `If-Match` of a strong ETag otherwise.
+    async fn send_move(&self, temporary: &Url, condition: &MoveCondition) -> Result<Move> {
+        let method = Method::from_bytes(b"MOVE").map_err(|_| TransportError::Configuration)?;
+        let mut request = self
+            .authenticate(self.client.request(method, temporary.clone()))
+            .header(DESTINATION, self.endpoint.as_str())
+            .header(
+                OVERWRITE,
+                if matches!(condition, MoveCondition::Create) {
+                    "F"
+                } else {
+                    "T"
+                },
+            );
+        if let MoveCondition::Replace(Some(tag)) = condition
+            && let Some(value) = tag.header_value()
+        {
+            request = request.header(header::IF_MATCH, value);
+        }
+        let response = self
+            .send(None, "MOVE", request)
+            .await
+            .map_err(|_| TransportError::WriteUnknown)?;
+        let status = response.status();
+        self.note(
+            None,
+            "MOVE",
             Some(status.as_u16()),
             EtagState::NotApplicable,
             None,
         );
         match status {
-            StatusCode::PRECONDITION_FAILED => Ok(PutResponse::PreconditionFailed),
-            StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
-                match classify_etag(&response) {
-                    Ok(tag) => {
-                        self.note(None, "PUT", Some(status.as_u16()), EtagState::Strong, None);
-                        Ok(PutResponse::Confirmed(upload.acknowledge(tag)))
-                    }
-                    Err(state) => {
-                        // Stored, but the response carries no usable
-                        // validator (a reverse proxy or tunnel may strip
-                        // it): confirm by reading the published bytes back.
-                        self.note(None, "PUT", Some(status.as_u16()), state, None);
-                        self.read_back(upload).await
-                    }
-                }
-            }
+            StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => Ok(Move::Moved),
+            StatusCode::PRECONDITION_FAILED => Ok(Move::Refused),
+            StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => Ok(Move::Unsupported),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(TransportError::Denied),
-            // Server errors/redirects can arrive after a write reached storage.
-            // Preserve the local baseline, and re-read on a future explicit run.
             _ => {
                 self.note(
                     None,
-                    "PUT",
+                    "MOVE",
                     Some(status.as_u16()),
                     EtagState::NotApplicable,
                     Some("status"),
@@ -596,7 +981,108 @@ impl WebDav {
             }
         }
     }
-    /// Whether the stored object is still the content a content validator was
+    /// The HEAD of the final path after a write: `Exact` when it reports
+    /// exactly the published length, with its strong ETag if it has one. Any
+    /// other length, a missing Content-Length, another status or a failed
+    /// request is `Other`: the write is not verified.
+    async fn stored_length(&self, len: usize) -> Stored {
+        let response = match self
+            .authenticate(self.client.head(self.endpoint.clone()))
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                let failure = failure_class(&error);
+                self.note(
+                    Some(VERIFY),
+                    "HEAD",
+                    None,
+                    EtagState::NotApplicable,
+                    Some(failure),
+                );
+                return Stored::Other;
+            }
+        };
+        let status = response.status();
+        self.note(
+            Some(VERIFY),
+            "HEAD",
+            Some(status.as_u16()),
+            EtagState::NotApplicable,
+            None,
+        );
+        if status != StatusCode::OK {
+            self.note(
+                Some(VERIFY),
+                "HEAD",
+                Some(status.as_u16()),
+                EtagState::NotApplicable,
+                Some("status"),
+            );
+            return Stored::Other;
+        }
+        // The header describes the object a GET would return; the HEAD's own
+        // (empty) body is not the stored length.
+        let declared = response
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        if declared != Some(len as u64) {
+            self.note(
+                Some(VERIFY),
+                "HEAD",
+                Some(200),
+                EtagState::NotApplicable,
+                Some("length"),
+            );
+            return Stored::Other;
+        }
+        match classify_etag(&response) {
+            Ok(tag) => {
+                self.note(Some(VERIFY), "HEAD", Some(200), EtagState::Strong, None);
+                Stored::Exact(Some(tag))
+            }
+            Err(state) => {
+                self.note(Some(VERIFY), "HEAD", Some(200), state, None);
+                Stored::Exact(None)
+            }
+        }
+    }
+    /// One request; a transport failure is noted with its class and is the
+    /// caller's to classify.
+    async fn send(
+        &self,
+        step: Option<&'static str>,
+        method: &'static str,
+        request: RequestBuilder,
+    ) -> Result<Response> {
+        match request.send().await {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                let failure = failure_class(&error);
+                self.note(
+                    step,
+                    method,
+                    error.status().map(|s| s.as_u16()),
+                    EtagState::NotApplicable,
+                    Some(failure),
+                );
+                Err(TransportError::Network)
+            }
+        }
+    }
+    /// Deletes a leftover temporary. Best effort: the answer, whatever it is,
+    /// is ignored and never recorded (the failure that leads here keeps its
+    /// own note). The object's own path is never the target.
+    async fn discard(&self, temporary: &Url) {
+        let _ = self
+            .authenticate(self.client.delete(temporary.clone()))
+            .send()
+            .await;
+    }
+    /// Whether the stored object is still the content a validator was
     /// derived from. A failed read is the read's own error (nothing was sent
     /// yet); a 404 or other content reports a moved remote exactly like a 412.
     async fn unchanged(&self, expected: EntityTag) -> Result<bool> {
@@ -610,28 +1096,90 @@ impl WebDav {
         self.rejected(PRECONDITION, "mismatch");
         Ok(false)
     }
-    /// A 2xx PUT that returned no usable validator: the write is confirmed
+    /// A write whose final path returned no usable validator: it is confirmed
     /// only by reading the object back and finding exactly the published
     /// bytes. The validator recorded for it is the one that GET returned.
-    async fn read_back(&self, upload: PendingUpload) -> Result<PutResponse> {
+    async fn read_back(&self, ciphertext: &[u8]) -> Result<Published> {
         match self.fetch(Some(READBACK)).await {
-            Ok(RemoteRead::Present { etag, ciphertext }) if ciphertext == upload.ciphertext() => {
-                Ok(PutResponse::Confirmed(upload.acknowledge(etag)))
-            }
+            Ok(RemoteRead::Present {
+                etag,
+                ciphertext: stored,
+            }) if stored == ciphertext => Ok(Published::Confirmed(etag)),
             // The object is gone, or another writer replaced it between this
             // write and the read-back. The published bytes are not the stored
             // content, so nothing is acknowledged: the driver re-reads and
             // merges, exactly as after a lost If-Match.
             Ok(_) => {
                 self.rejected(READBACK, "mismatch");
-                Ok(PutResponse::PreconditionFailed)
+                Ok(Published::PreconditionFailed)
             }
-            // The server accepted the PUT, so the write may have landed; only
-            // its verification failed. The read's own class stays in the note.
+            // The server accepted the write, so it may have landed; only its
+            // verification failed. The read's own class stays in the note.
             Err(_) => Err(TransportError::WriteUnknown),
         }
     }
 }
+/// Whether a stored object is half an HSPTerm envelope: shorter than one
+/// sealed block, or a header whose declared length is not what followed it.
+fn half_written(bytes: &[u8]) -> bool {
+    if bytes.len() < ENVELOPE_HEADER + 16 {
+        return true;
+    }
+    let declared: [u8; 8] = match bytes[ENVELOPE_HEADER - 8..ENVELOPE_HEADER].try_into() {
+        Ok(declared) => declared,
+        Err(_) => return true,
+    };
+    bytes.starts_with(ENVELOPE_MAGIC)
+        && u64::from_be_bytes(declared) != (bytes.len() - ENVELOPE_HEADER) as u64
+}
+/// The 32-hex suffix when `path` is `<object>.hsptmp-<32 hex>`, the name this
+/// client gives a publication temporary (and nothing else).
+fn temporary_suffix<'a>(path: &'a str, object: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(object)?.strip_prefix(TEMPORARY)?;
+    (rest.len() == TEMPORARY_HEX
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then_some(rest)
+}
+/// Path of every `<...href>` element in a WebDAV multistatus body: the text
+/// of each element named `href` under any namespace prefix.
+fn hrefs(xml: &[u8]) -> impl Iterator<Item = &str> {
+    xml.iter()
+        .enumerate()
+        .filter_map(move |(start, byte)| {
+            if *byte != b'<' {
+                return None;
+            }
+            let rest = &xml[start..];
+            let open = rest.iter().skip(1).position(|b| *b == b'>' || *b == b' ')? + 1;
+            let name = std::str::from_utf8(&rest[1..open]).ok()?;
+            if !name
+                .rsplit(':')
+                .next()
+                .is_some_and(|n| n.eq_ignore_ascii_case("href"))
+            {
+                return None;
+            }
+            let text = std::str::from_utf8(&rest[open + 1..])
+                .ok()?
+                .split_once('<')?
+                .0
+                .trim();
+            (!text.is_empty()).then_some(text)
+        })
+        .map(href_path)
+}
+/// Path of a listing's href: an absolute URL is reduced to its path, and a
+/// query or fragment is dropped.
+fn href_path(href: &str) -> &str {
+    let path = match href.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("", |index| &rest[index..]),
+        None => href,
+    };
+    path.split(['?', '#']).next().unwrap_or(path)
+}
+
 /// The response's Last-Modified, kept only as a recorded attribute of a
 /// content validator. An HTTP date is printable ASCII; anything else is
 /// ignored.
